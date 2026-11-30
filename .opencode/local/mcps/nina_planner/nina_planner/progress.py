@@ -17,7 +17,11 @@ from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
-from .imaging import canonical_file_identity, deduplicate_imaging_rows
+from .imaging import (
+    _detected_stars_count,
+    canonical_file_identity,
+    deduplicate_imaging_rows,
+)
 from .models.plan import ObservationPlan
 from .nina_utils import to_local_display
 
@@ -341,14 +345,14 @@ def _quality_accepted(
         if not math.isfinite(value) or value == 0 or value > limit:
             return False
     if min_detected_stars is not None:
-        raw_stars = row.get("detected_stars")
-        if raw_stars is None or raw_stars == "":
-            return False
-        try:
-            stars = int(raw_stars)
-        except (TypeError, ValueError):
-            return False
-        if stars == 0 or stars < min_detected_stars:
+        # The same exact parser imaging uses to fingerprint duplicate rows:
+        # Decimal-based, so every equivalent integral spelling ("100",
+        # "100.0", "1e2") is the same count, while fractional, non-finite,
+        # negative, blank, and malformed values are never truncated into a
+        # passing reading. This gate is fail-closed: an unparseable count
+        # cannot satisfy it.
+        stars = _detected_stars_count(row.get("detected_stars"))
+        if stars is None or stars == 0 or stars < min_detected_stars:
             return False
     return True
 

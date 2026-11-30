@@ -55,6 +55,21 @@ class PlanProgressTest(unittest.TestCase):
         self.assertEqual(lights["acquired_count"], 2)
         self.assertEqual(lights["remaining_count"], 18)
 
+    def test_filter_name_token_does_not_steal_attribution(self):
+        """A filter-like path token never outvotes the plan's real token."""
+        # The consumed-delimiter attribution parser finds "plan-abc123" even
+        # though "L-Extreme" and the timestamp sit beside it; the broad
+        # fingerprint parser is deliberately not used here.
+        plan = _plan(plan_id="plan-abc123")
+        path = (
+            "/NINA/2026-09-20/LIGHT/"
+            "2026-09-20_21-59-36_L-Extreme_M31 _plan-abc123__60.00s_0000.fits"
+        )
+        self.assertEqual(classify_plan_token(path, "plan-abc123"), "own_token")
+        lights = plan_progress(plan, [_row(file_path=path)])["light"][0]
+        self.assertEqual(lights["acquired_count"], 1)
+        self.assertEqual(lights["remaining_count"], 19)
+
     def test_legacy_bracket_and_paren_tokens_still_attributed(self):
         """Legacy [id] and (id) target tokens still count; other pointings' do not."""
         # Frames shot before the token switched to underscores carry the
@@ -591,6 +606,130 @@ class QualityFilterTest(unittest.TestCase):
         rows = [self._hfr_row(2.0, stars=3), self._hfr_row(2.0, stars=50)]
         lights = plan_progress(plan, rows, min_detected_stars=10)["light"][0]
         self.assertEqual(lights["acquired_count"], 1)
+
+    def test_min_detected_stars_accepts_equivalent_integral_spellings(self):
+        """Every integral spelling of the threshold is the same passing count."""
+        # The gate shares imaging's exact Decimal parser, so "100", "100.0",
+        # and "1e2" denote the SAME count rather than 100 vs 100 vs 1.
+        plan = _plan()
+        for stars in ("100", "100.0", "1e2", " 100 ", 100):
+            with self.subTest(stars=stars):
+                row = _row()
+                row["hfr"] = "2.0"
+                row["detected_stars"] = stars
+                lights = plan_progress(plan, [row], min_detected_stars=100)["light"][0]
+                self.assertEqual(lights["acquired_count"], 1)
+
+    def test_min_detected_stars_integral_below_threshold_fails(self):
+        """An integral count below the threshold fails in every spelling."""
+        plan = _plan()
+        for stars in ("99", "99.0", "9.9e1", 99):
+            with self.subTest(stars=stars):
+                row = _row()
+                row["hfr"] = "2.0"
+                row["detected_stars"] = stars
+                lights = plan_progress(plan, [row], min_detected_stars=100)["light"][0]
+                self.assertEqual(lights["acquired_count"], 0)
+
+    def test_min_detected_stars_rejects_non_integral_and_invalid(self):
+        """Fractional, non-finite, negative, blank, and malformed counts fail."""
+        # Fail-closed: the parser never truncates 100.5 to 100, never reads
+        # NaN/inf as a large value, and never invents a passing count.
+        plan = _plan()
+        bad = (
+            "100.5",
+            "NaN",
+            "nan",
+            "Infinity",
+            float("inf"),
+            float("-inf"),
+            "abc",
+            "-5",
+            "-100.0",
+            "",
+            "   ",
+        )
+        for stars in bad:
+            with self.subTest(stars=stars):
+                row = _row()
+                row["hfr"] = "2.0"
+                row["detected_stars"] = stars
+                lights = plan_progress(plan, [row], min_detected_stars=100)["light"][0]
+                self.assertEqual(lights["acquired_count"], 0)
+        # A missing column is equally unusable under an active gate.
+        missing = _row()
+        missing["hfr"] = "2.0"
+        lights = plan_progress(plan, [missing], min_detected_stars=100)["light"][0]
+        self.assertEqual(lights["acquired_count"], 0)
+
+    def test_min_detected_stars_rejects_unbounded_magnitudes(self):
+        """Absurd exponents and thousands-of-digits literals fail, not crash."""
+        # The shared parser bounds magnitude before any int conversion, so
+        # these spellings are simply unparseable counts: the gate is
+        # fail-closed and plan_progress returns normally.
+        plan = _plan()
+        huge = ("1e5000", "1" + "0" * 5000, "1e100000000")
+        for label, stars in enumerate(huge):
+            with self.subTest(huge=label):
+                row = _row()
+                row["hfr"] = "2.0"
+                row["detected_stars"] = stars
+                lights = plan_progress(plan, [row], min_detected_stars=100)["light"][0]
+                self.assertEqual(lights["acquired_count"], 0)
+
+    def test_min_detected_stars_zero_still_rejected(self):
+        """A zero-star sentinel fails the gate even when the floor is zero."""
+        plan = _plan()
+        rows = [
+            self._hfr_row(2.0, stars=0),
+            self._hfr_row(2.0, stars=0.0),
+            self._hfr_row(2.0, stars="0e19"),
+            self._hfr_row(2.0, stars="-0"),
+        ]
+        lights = plan_progress(plan, rows, min_detected_stars=0)["light"][0]
+        self.assertEqual(lights["acquired_count"], 0)
+
+    def test_zero_star_spellings_count_without_a_star_floor(self):
+        """Without an active star gate, every zero spelling counts the frame."""
+        plan = _plan()
+        rows = [self._hfr_row(2.0, stars=s) for s in ("0", "0.0", "0e19", "-0")]
+        lights = plan_progress(plan, rows)["light"][0]
+        self.assertEqual(lights["acquired_count"], 4)
+
+    def test_star_count_spellings_dedup_identically_in_both_orders(self):
+        """Duplicate rows for one identity progress the same in either order."""
+        # "100", "100.0" and "1e2" fingerprint as the same canonical count, so
+        # which alias happens to come first cannot change the answer.
+        plan = _plan()
+        first = _row(file_path="/tmp/_plan-abc123_/dup-frame.fits")
+        first["hfr"] = "2.0"
+        first["detected_stars"] = "100"
+        for alias in ("100.0", "1e2"):
+            duplicate = {
+                **first,
+                "file_path": "/tmp/./_plan-abc123_/dup-frame.fits",
+                "detected_stars": alias,
+            }
+            for rows in ([first, duplicate], [duplicate, first]):
+                with self.subTest(
+                    alias=alias,
+                    order=[row["detected_stars"] for row in rows],
+                ):
+                    lights = plan_progress(plan, rows, min_detected_stars=100)["light"][
+                        0
+                    ]
+                    self.assertEqual(lights["acquired_count"], 1)
+
+    def test_fractional_stars_still_count_without_a_star_floor(self):
+        """With no star floor, fractional values count as before (no gate)."""
+        plan = _plan()
+        rows = []
+        for stars in ("100.5", "NaN", ""):
+            row = _row()
+            row["detected_stars"] = stars
+            rows.append(row)
+        lights = plan_progress(plan, rows)["light"][0]
+        self.assertEqual(lights["acquired_count"], 3)
 
     def test_missing_quality_field_excluded_when_filtered(self):
         """A frame missing a filtered metric is excluded, not passed."""
@@ -1465,6 +1604,14 @@ class PrivateHelperDefensivePathsTest(unittest.TestCase):
         self.assertFalse(_light_target_matches(plan, other, pointing_index=1))
         self.assertFalse(_light_target_matches(plan, other_bracket, pointing_index=1))
 
+    def test_audit_parser_stays_conservative_for_leading_punctuation(self):
+        """The audit heuristic rejects leading punctuation the fingerprint keeps."""
+        from nina_planner.imaging import _parsed_plan_tokens
+        from nina_planner.progress import _path_plan_ids
+
+        self.assertEqual(_path_plan_ids("_.foo_"), [])
+        self.assertEqual(_parsed_plan_tokens("_.foo_"), (".foo",))
+
     # ---- _quality_accepted ----
 
     def test_quality_unparseable_metric_strings_return_false(self):
@@ -1513,8 +1660,8 @@ class PrivateHelperDefensivePathsTest(unittest.TestCase):
         """Zero detected stars fails even a star floor of zero."""
         from nina_planner.progress import _quality_accepted
 
-        # detected_stars is in imaging._QUALITY_METRICS too: 0 stars is the
-        # unmeasured sentinel, so it fails a star floor even of 0.
+        # 0 stars is the unmeasured sentinel, so it fails a star floor even
+        # of 0: the shared star gate is fail-closed.
         self.assertFalse(_quality_accepted({"detected_stars": 0}, None, 0))
         self.assertTrue(_quality_accepted({"detected_stars": 1}, None, 0))
 

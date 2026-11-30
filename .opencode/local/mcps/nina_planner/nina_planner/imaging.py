@@ -12,9 +12,11 @@ from __future__ import annotations
 import csv
 import logging
 import os
+import re
 import sys
 from collections.abc import Iterator
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path, PureWindowsPath
 from typing import Any, Literal, overload
 
@@ -33,6 +35,29 @@ _PRUNED_DIR_NAMES = frozenset({"node_modules", "__pycache__"})
 # does not ask for one specific type matches exactly these, in one pass.
 FRAME_TYPES = ("light", "dark", "bias", "flat")
 _FRAME_TYPES_UPPER = tuple(t.upper() for t in FRAME_TYPES)
+
+# A detected-star count is a real per-frame star count, so its magnitude is
+# bounded. ``Decimal.adjusted()`` is the exponent of the most significant
+# digit: requiring it to stay below this many decimal digits admits every
+# plausible count (including adjacent large integers beyond float precision,
+# such as 9007199254740993) while rejecting absurd exponents and
+# thousands-of-digits literals BEFORE ``to_integral_value``/``int`` would
+# materialize an enormous integer or digit string.
+_MAX_DETECTED_STARS_DIGITS = 19
+
+# Fingerprint-only plan-token parser for duplicate-attribution comparison. It is
+# deliberately broader than progress._PLAN_TOKEN_RE, which stays conservative
+# for attribution and audit ownership: this parser accepts the whole plan-ID
+# schema alphabet (``[A-Za-z0-9.\-]+``), so an ID whose first character is
+# ``.`` or ``-`` is a real token, and its wrapper characters are zero-width
+# lookarounds that are never consumed, so two tokens sharing one delimiter
+# (``_M31.center_2026plan_``) both surface. Its output only feeds duplicate
+# comparison in this module and never decides ownership or progress credit.
+_FINGERPRINT_PLAN_TOKEN_RE = re.compile(
+    r"(?<=_)([A-Za-z0-9.\-]+)(?=_)"
+    r"|(?<=\[)([A-Za-z0-9.\-]+)(?=\])"
+    r"|(?<=\()([A-Za-z0-9.\-]+)(?=\))"
+)
 
 
 def _prunable_dir(name: str) -> bool:
@@ -187,15 +212,95 @@ def _normalized_number(value: Any) -> str:
         return str(value).strip()
 
 
+def _detected_stars_count(value: Any) -> int | None:
+    """Parse an exact detected-star count, or ``None`` when not a valid count.
+
+    Only finite, non-negative integers are counts. ``Decimal`` (not ``float``)
+    keeps adjacent large integers distinct, while equivalent integral decimal
+    and exponent spellings (``"100"``, ``"100.0"``, ``"1e2"``) denote the same
+    count. Fractional, non-finite, negative, blank, and malformed values are
+    rejected rather than truncated or rounded. A count is also bounded in
+    magnitude (``_MAX_DETECTED_STARS_DIGITS``), so an absurd exponent or a
+    thousands-of-digits literal is rejected instead of being materialized as
+    an enormous integer.
+    """
+    if value is None:
+        return None
+    try:
+        text = str(value).strip()
+    except Exception:
+        return None
+    if not text:
+        return None
+    try:
+        parsed = Decimal(text)
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    if not parsed.is_finite() or parsed < 0:
+        return None
+    # Exact zero is one count however the exponent is spelled: "0", "0.0",
+    # "0e19" and "-0" all compare equal, and a huge zero exponent must not hit
+    # the magnitude bound below ("0e19".adjusted() is 19).
+    if parsed == 0:
+        return 0
+    # Bound the magnitude before integral conversion: a finite exponent can
+    # still be astronomically large ("1e5000") or a literal can carry
+    # thousands of digits, and both must be rejected without allocating a
+    # huge int/str (or raising) further down.
+    if parsed.adjusted() >= _MAX_DETECTED_STARS_DIGITS:
+        return None
+    integral = parsed.to_integral_value()
+    if parsed != integral:
+        return None
+    return int(integral)
+
+
+def _normalized_detected_stars(value: Any) -> str:
+    """Canonical fingerprint for ``detected_stars`` across duplicate rows.
+
+    Valid counts canonicalize to their exact integer string. Missing or blank
+    values keep the existing empty-string fingerprint, and invalid non-empty
+    values get an ``invalid:``-prefixed form that can never equal a valid
+    count, so they compare deterministically instead of raising or becoming a
+    falsified zero.
+    """
+    if value is None:
+        return ""
+    try:
+        text = str(value).strip()
+    except Exception:
+        return "invalid:<unprintable>"
+    if not text:
+        return ""
+    count = _detected_stars_count(text)
+    if count is not None:
+        return str(count)
+    return f"invalid:{text}"
+
+
 def _parsed_plan_tokens(path: str | None) -> tuple[str, ...]:
-    """Extract delimited plan-like tokens for duplicate-attribution checks."""
+    """Extract complete delimited plan tokens for duplicate-attribution checks.
+
+    Token values are normalized to a sorted, unique tuple so a token's wrapper
+    form (underscore, bracket, or parenthesis) and its position in the path
+    cannot make otherwise identical metadata compare unequal. This is a
+    fingerprint-only parser: it accepts the full plan-ID schema alphabet, so
+    schema-valid IDs such as ``.foo``, ``-foo``, ``M31.center`` and
+    ``2026plan`` are fingerprinted, pane tokens (``M31.center-1``) stay
+    distinct, and two tokens sharing one delimiter are both captured. It never
+    decides plan ownership or progress credit — ``progress`` keeps its own
+    conservative attribution parser.
+    """
     if not path:
         return ()
-    # Import locally to keep imaging independent of the progress engine at
-    # module import time. The parser returns complete, delimited token values.
-    from .progress import _path_plan_ids
-
-    return tuple(_path_plan_ids(path))
+    return tuple(
+        sorted(
+            {
+                next(value for value in match.groups() if value is not None)
+                for match in _FINGERPRINT_PLAN_TOKEN_RE.finditer(path)
+            }
+        )
+    )
 
 
 def _matching_metadata(row: dict[str, Any]) -> dict[str, str | tuple[str, ...]]:
@@ -207,7 +312,7 @@ def _matching_metadata(row: dict[str, Any]) -> dict[str, str | tuple[str, ...]]:
         "exposure_start_utc": _normalized_timestamp(row.get("exposure_start_utc")),
         "hfr": _normalized_number(row.get("hfr")),
         "hfr_st_dev": _normalized_number(row.get("hfr_st_dev")),
-        "detected_stars": _normalized_number(row.get("detected_stars")),
+        "detected_stars": _normalized_detected_stars(row.get("detected_stars")),
         "guiding_rms_arc_sec": _normalized_number(row.get("guiding_rms_arc_sec")),
         "plan_tokens": _parsed_plan_tokens(row.get("file_path")),
     }
