@@ -22,6 +22,7 @@ from .progress import (
     _within_age,
     allocate_group_rows,
     filter_metadata_rows,
+    group_verdict,
     plan_progress,
 )
 
@@ -116,8 +117,15 @@ class PlanCompletion:
         return [group for group in groups if group.verdict != "complete"]
 
     def counts(self) -> dict[str, dict[str, int]]:
-        """Expected/acquired (plus calibration diagnostics) per frame type."""
-        return self.counts_by_type
+        """Expected/acquired (plus calibration diagnostics) per frame type.
+
+        Returns a copy: ``archive._archive_one`` fills in ``archived`` on its
+        own dict, and callers must not be able to mutate this report.
+        """
+        return {
+            frame_type: dict(values)
+            for frame_type, values in self.counts_by_type.items()
+        }
 
 
 def _normalize_now(now: datetime) -> datetime:
@@ -125,15 +133,6 @@ def _normalize_now(now: datetime) -> datetime:
     if now.tzinfo is not None:
         return now.astimezone(UTC).replace(tzinfo=None)
     return now
-
-
-def _diagnostic_verdict(acquired: int, expected: int, window_open: Any) -> str:
-    """The per-pane calibration verdict ``group_verdict`` would give."""
-    if acquired >= expected:
-        return "complete"
-    if window_open is False:
-        return "expired_with_deficit"
-    return "incomplete"
 
 
 def _light_group(
@@ -170,7 +169,7 @@ def _diagnostic_group(
         expected=expected,
         acquired=acquired,
         deficit=max(expected - acquired, 0),
-        verdict=_diagnostic_verdict(acquired, expected, item.get("window_open")),
+        verdict=group_verdict(item),
         window_open=item.get("window_open"),
         window_end=item.get("window_end"),
     )

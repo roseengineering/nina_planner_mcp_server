@@ -101,7 +101,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from . import config, metadata, plan_utils
-from .completion import PlanCompletion, plan_done
+from .completion import GroupCompletion, PlanCompletion, plan_done
 from .imaging import (
     _read_imaging_csv_detailed,
     canonical_file_identity,
@@ -115,9 +115,7 @@ from .progress import (
     _calibration_source_counts,
     classify_plan_token,
     filter_metadata_rows,
-    group_verdict,
     is_junk_row,
-    plan_progress,
 )
 
 _ARCHIVE_TYPES = ("LIGHT", "FLAT", "DARK", "BIAS")
@@ -415,44 +413,51 @@ def _eligibility_facts(
     pointings: list[dict[str, Any]] = []
     for completion_pointing in report.pointings:
         index = completion_pointing.pointing_index
-        progress = plan_progress(
-            plan,
-            rows,
-            pointing_index=index,
-            now=now,
-            inventory=inventory,
-        )
         groups: list[dict[str, Any]] = []
-        for frame_type in ("light", "flat", "dark", "bias"):
-            source_counts = (
-                _calibration_source_counts(
-                    plan,
-                    rows,
-                    frame_type,
-                    pointing_index=index,
-                    now=now,
-                    inventory=inventory,
-                )
-                if frame_type != "light"
-                else []
+        for light in completion_pointing.light_groups:
+            groups.append(
+                {
+                    "frame_type": "light",
+                    "group_index": light.group_index,
+                    "expected": light.expected,
+                    "acquired": light.acquired,
+                    "deficit": light.deficit,
+                    "remaining": light.deficit,
+                    "verdict": light.verdict,
+                    "blocks_gate": light.verdict != "complete",
+                }
             )
-            for group_index, item in enumerate(progress[frame_type], start=1):
-                verdict = group_verdict(item)
+        diagnostics_by_type: dict[str, list[GroupCompletion]] = {}
+        for diagnostic in completion_pointing.calibration_diagnostic_groups:
+            diagnostics_by_type.setdefault(diagnostic.frame_type, []).append(diagnostic)
+        for frame_type in ("flat", "dark", "bias"):
+            source_counts = _calibration_source_counts(
+                plan,
+                rows,
+                frame_type,
+                pointing_index=index,
+                now=now,
+                inventory=inventory,
+            )
+            for group_index, diagnostic in enumerate(
+                diagnostics_by_type.get(frame_type, []), start=1
+            ):
                 group: dict[str, Any] = {
                     "frame_type": frame_type,
                     "group_index": group_index,
-                    "expected": int(item["total_count"]),
-                    "acquired": int(item["acquired_count"]),
-                    "deficit": max(
-                        int(item["total_count"]) - int(item["acquired_count"]), 0
+                    "expected": diagnostic.expected,
+                    "acquired": diagnostic.acquired,
+                    "deficit": diagnostic.deficit,
+                    # plan_progress zeroes remaining once the window closes.
+                    "remaining": (
+                        0 if diagnostic.window_open is False else diagnostic.deficit
                     ),
-                    "remaining": int(item["remaining_count"]),
-                    "verdict": verdict,
-                    "blocks_gate": frame_type == "light" and verdict != "complete",
+                    "verdict": diagnostic.verdict,
+                    "blocks_gate": False,
+                    "window_open": diagnostic.window_open,
+                    "window_end": diagnostic.window_end,
                 }
-                if frame_type != "light":
-                    group["window_open"] = item.get("window_open")
-                    group["window_end"] = item.get("window_end")
+                if group_index <= len(source_counts):
                     group.update(source_counts[group_index - 1])
                 groups.append(group)
         diagnostic_groups = [
@@ -565,7 +570,11 @@ def _print_eligibility(
     natural = "complete" if facts["complete"] else "incomplete"
     done = "true" if facts["done"] else "false"
     lights = "complete" if facts["lights_complete"] else "incomplete"
-    calibration = "complete" if facts["calibration_complete"] else "incomplete"
+    calibration = (
+        "n/a (never shot)"
+        if facts["never_shot"]
+        else ("complete" if facts["calibration_complete"] else "incomplete")
+    )
     override = "; --all supplied" if all_supplied else ""
     print(
         f"📊 {plan_file.name}: natural completion={natural}; done={done}; "
@@ -1554,7 +1563,7 @@ def _print_outcome(entry: dict[str, Any]) -> None:
             f"  🔍 would upgrade {name} → {folder}/ (previous archive was incomplete)"
         )
     elif outcome == "already_archived":
-        print(f"  ✅ already  {name}")
+        print(f"  ✅ already  {name} → {folder}/")
     elif outcome == "not_done":
         print(
             f"  ⏭  not done {name}: incomplete ({entry['reason']}) "
@@ -1642,7 +1651,6 @@ async def run(args: argparse.Namespace) -> int:
 
     now = datetime.now(UTC).replace(microsecond=0)
     archived: list[dict[str, Any]] = []
-    skipped: list[tuple[Path, str]] = []
     errors: list[tuple[Path, str]] = []
     outcomes: list[dict[str, Any]] = []
     ignored = 0
@@ -1726,9 +1734,6 @@ async def run(args: argparse.Namespace) -> int:
                 _print_eligibility(plan_file, facts, decision, all_supplied=args.all)
             if report.never_shot:
                 reason = _light_deficit_text(facts)
-                skipped.append(
-                    (plan_file, f"never shot (no light frames attributed: {reason})")
-                )
                 outcomes.append(
                     _outcome_entry(
                         plan_file,
@@ -1741,13 +1746,6 @@ async def run(args: argparse.Namespace) -> int:
                 )
             else:
                 reason = _deficit_text(facts)
-                skipped.append(
-                    (
-                        plan_file,
-                        f"incomplete ({reason}) — pass --all to archive "
-                        f"(decision={decision})",
-                    )
-                )
                 outcomes.append(
                     _outcome_entry(
                         plan_file,
@@ -1799,12 +1797,6 @@ async def run(args: argparse.Namespace) -> int:
             _print_eligibility(plan_file, facts, decision, all_supplied=args.all)
 
         if decision == "already_archived":
-            skipped.append(
-                (
-                    plan_file,
-                    f"already archived at {final} (decision={decision})",
-                )
-            )
             outcomes.append(
                 _outcome_entry(
                     plan_file,
@@ -1977,16 +1969,17 @@ async def run(args: argparse.Namespace) -> int:
     already = sum(1 for entry in outcomes if entry["outcome"] == "already_archived")
     not_done = sum(1 for entry in outcomes if entry["outcome"] == "not_done")
     never_shot = sum(1 for entry in outcomes if entry["outcome"] == "never_shot")
+    skipped_count = already + not_done + never_shot
     if args.dry_run:
         print(
             f"\n🔍 dry run: {len(archived)} plan(s) would be archived to "
-            f"{dest}, {len(skipped)} skipped, {len(errors)} error(s) — "
+            f"{dest}, {skipped_count} skipped, {len(errors)} error(s) — "
             "nothing written"
         )
     else:
         print(
             f"\n✅ {len(archived)} plan(s) archived to {dest}, "
-            f"{len(skipped)} skipped, {len(errors)} error(s)"
+            f"{skipped_count} skipped, {len(errors)} error(s)"
             + (f", {ignored} unrelated JSON file(s) ignored" if ignored else "")
         )
     print(

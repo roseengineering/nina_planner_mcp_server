@@ -534,5 +534,20 @@ class CreditAllocationTest(unittest.TestCase):
                 self.assertEqual(paths, sorted(paths))
 
 
+class CountsContractTest(unittest.TestCase):
+    """``counts()`` exposes a copy, not the report's mutable internals."""
+
+    def test_counts_returns_a_copy(self):
+        """Filling ``archived`` in a returned dict must not touch the report."""
+        report = plan_done(_plan(), [*_lights(2), *_complete_calibration()], now=_now())
+
+        counts = report.counts()
+        counts["light"]["archived"] = 99
+        counts["dark"]["archived"] = 99
+
+        self.assertEqual(report.counts()["light"]["archived"], 0)
+        self.assertEqual(report.counts()["dark"]["archived"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
