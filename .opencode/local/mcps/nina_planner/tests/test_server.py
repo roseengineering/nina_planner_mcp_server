@@ -1795,6 +1795,157 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("window_open", pane["frame_types"]["light"][0])
         self.assertEqual(pane["frame_types"]["light"][0]["deficit_count"], 0)
 
+    async def test_get_plan_progress_adds_done_for_archive_without_changing_complete(
+        self,
+    ):
+        """Out-of-window calibration: done_for_archive true, complete still false.
+
+        The lights are a month old so the 7-day calibration window closed
+        around every frame, and `plan_progress` therefore credits nothing
+        (`complete: false`, `expired_with_deficit: true` — unchanged). The
+        archive predicate is age-independent: the matching flats/darks/bias
+        exist, so the plan is done for nina-archive/purge. That difference is
+        the whole point of the separate field — one answers "may this be
+        archived", the other "what is left to shoot".
+        """
+        from nina_planner.server import get_plan_progress
+
+        plan_dict = {
+            "plan_id": "plan-test123",
+            "target": "M31",
+            "pointings": [{"ra_hours": 5.0, "dec_deg": 10.0}],
+            "light_frames": [
+                {"filter_name": "L", "exposure_time_seconds": 60.0, "total_count": 1}
+            ],
+            "flat_frames": [{"filter_name": "L", "total_count": 1}],
+            "dark_frames": [{"exposure_time_seconds": 60.0, "total_count": 1}],
+            "bias_frames": [{"total_count": 1}],
+        }
+        old = (datetime.now(UTC) - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        now_stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rows = [
+            {
+                "image_type": "LIGHT",
+                "file_path": "C:/NINA/LIGHT/M31 _plan-test123__60.00s_0000.fits",
+                "duration": "60.0",
+                "filter_name": "L",
+                "hfr": "1.50",
+                "detected_stars": "100",
+                "exposure_start_utc": old,
+            },
+            # Calibration shot long after the light session: outside the
+            # window for `complete`, but present for `done_for_archive`.
+            {
+                "image_type": "FLAT",
+                "file_path": "C:/NINA/FLAT/M31 _plan-test123__0.10s_0000.fits",
+                "filter_name": "L",
+                "exposure_start_utc": now_stamp,
+            },
+            {
+                "image_type": "DARK",
+                "file_path": "C:/NINA/DARK/M31 _plan-test123__60.00s_0000.fits",
+                "duration": "60.0",
+                "exposure_start_utc": now_stamp,
+            },
+            {
+                "image_type": "BIAS",
+                "file_path": "C:/NINA/BIAS/M31 _plan-test123__0.00s_0000.fits",
+                "duration": "0.00",
+                "exposure_start_utc": now_stamp,
+            },
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_path = Path(tmp) / "plan.json"
+            plan_path.write_text(json.dumps(plan_dict))
+
+            with patch(
+                "nina_planner.metadata.read_metadata",
+                AsyncMock(return_value=rows),
+            ):
+                result = await get_plan_progress(str(plan_path))
+
+        pane = result["pointings"][0]
+        dark = pane["frame_types"]["dark"][0]
+        # The acquisition verdict is untouched: window closed, frames
+        # uncredited, nothing to re-shoot.
+        self.assertFalse(result["complete"])
+        self.assertTrue(result["expired_with_deficit"])
+        self.assertEqual(pane["status"], "expired_with_deficit")
+        self.assertEqual(dark["acquired_count"], 0)
+        self.assertEqual(dark["deficit_count"], 1)
+        self.assertEqual(dark["remaining_count"], 0)
+        # The archive verdict is age-independent and complete.
+        self.assertTrue(result["done_for_archive"])
+        completion = result["archive_completion"]
+        self.assertTrue(completion["done"])
+        self.assertTrue(completion["lights_complete"])
+        self.assertTrue(completion["calibration_complete"])
+        self.assertFalse(completion["never_shot"])
+        self.assertTrue(completion["calibration_expired"])
+        self.assertFalse(completion["window"]["any_open"])
+        self.assertEqual(completion["window"]["out_of_window_credited"], 3)
+        self.assertEqual(completion["deficits"], [])
+
+    async def test_get_plan_progress_quality_failure_still_archive_done(self):
+        """A quality-failing light blocks `complete` but never `done_for_archive`.
+
+        Quality is the sequencing/watchdog concern: one light over the plan's
+        `max_hfr` keeps `complete: false` so the deficit is re-acquired. Every
+        frame the plan asked for exists, so the archive predicate is done —
+        archive-done is about acquisition presence, not image quality.
+        """
+        from nina_planner.server import get_plan_progress
+
+        plan_dict = self._quality_plan_dict(quality={"max_hfr": 2.5})
+        stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rows = self._quality_light_rows([1.5, 4.0])
+        rows += [
+            {
+                "image_type": "FLAT",
+                "file_path": "C:/NINA/FLAT/M31 _plan-test123__0.10s_0000.fits",
+                "filter_name": "L",
+                "exposure_start_utc": stamp,
+            },
+            {
+                "image_type": "DARK",
+                "file_path": "C:/NINA/DARK/M31 _plan-test123__60.00s_0000.fits",
+                "duration": "60.0",
+                "exposure_start_utc": stamp,
+            },
+            {
+                "image_type": "BIAS",
+                "file_path": "C:/NINA/BIAS/M31 _plan-test123__0.00s_0000.fits",
+                "duration": "0.00",
+                "exposure_start_utc": stamp,
+            },
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_path = Path(tmp) / "plan.json"
+            plan_path.write_text(json.dumps(plan_dict))
+
+            with patch(
+                "nina_planner.metadata.read_metadata",
+                AsyncMock(return_value=rows),
+            ):
+                result = await get_plan_progress(str(plan_path))
+
+        light = result["pointings"][0]["frame_types"]["light"][0]
+        # Quality-aware acquisition verdict: the bad frame does not count.
+        self.assertEqual(result["quality"], {"max_hfr": 2.5})
+        self.assertEqual(light["acquired_count"], 1)
+        self.assertEqual(light["remaining_count"], 1)
+        self.assertFalse(result["complete"])
+        # Archive verdict: both attributed lights exist, so the plan is done.
+        self.assertTrue(result["done_for_archive"])
+        completion = result["archive_completion"]
+        self.assertTrue(completion["done"])
+        self.assertTrue(completion["lights_complete"])
+        self.assertTrue(completion["calibration_complete"])
+        self.assertFalse(completion["calibration_expired"])
+        self.assertEqual(completion["deficits"], [])
+
     async def test_get_plan_progress_open_window_deficit_stays_incomplete(self):
         """The same deficit inside an open window reads `incomplete`.
 

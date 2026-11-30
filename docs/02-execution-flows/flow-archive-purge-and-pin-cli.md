@@ -123,7 +123,7 @@ sequenceDiagram
 
     Note over Run,FS: Pass 3: Eligibility gate, read-only/live recovery decision, diversion & staging
     loop For each ((plan_file, plan), selected)
-        Run->>Prog: Compute eligibility + _progress_facts with shared inventory
+        Run->>Prog: Compute eligibility + plan_done with shared inventory
         alt Incomplete and no --all
             Run->>Run: decision = skip_incomplete (before destination handling)
         else Eligible or --all supplied
@@ -179,7 +179,7 @@ sequenceDiagram
 
 Implemented in `nina_planner/purge.py:1-1091`. `nina-purge` frees space in the N.I.N.A. imaging root only when every frame in a top-level directory is both **released** (claimed only by completed plans, or unclaimed by any live plan) and **preserved** (listed by source `file_path` in a committed `<dest>/*/manifest.json`).
 
-Purge builds the same project-wide token inventory with `--dest` excluded, then scopes it around archive `_select_frames` and `_progress_facts` without changing those helper signatures or return values. A `finally`-reset context restores any previous inventory even when selection or progress raises. Ambiguous tokens remain unclaimed, and the existing deletion/manifest gates are otherwise unchanged.
+Purge builds the same project-wide token inventory with `--dest` excluded, then scopes it around archive `_select_frames` and `completion.plan_done` without changing those helper signatures or return values. A `finally`-reset context restores any previous inventory even when selection or progress raises. Ambiguous tokens remain unclaimed, and the existing deletion/manifest gates are otherwise unchanged.
 
 When a manifest includes the additive `archive_integrity` receipt, purge validates its counts and unique source identities and confirms every listed archive-relative file exists at the recorded size before trusting its `files[].source` paths as preserved. Legacy v2 manifests without that field remain readable; an invalid new receipt is ignored with a warning, so its sources stay held.
 
@@ -190,7 +190,7 @@ sequenceDiagram
     participant Run as purge.run<br/>(purge.py:761-1077)
     participant Gates as _read_manifests / _plan_file_gate / _classify<br/>(purge.py:174-409)
     participant PUtil as plan_utils.py<br/>(load_plan_token_inventory)
-    participant Prog as archive.py<br/>(_select_frames / _progress_facts)
+    participant Prog as archive.py<br/>(_select_frames / plan_done)
     participant Idle as _idle_state<br/>(purge.py:226-244)
     participant Mut as _quarantine / _purge_quarantine / _sweep_plan_files<br/>(purge.py:415-698)
     participant FS as Filesystem (<imaging_root>, <dest>, <project_dir>)
@@ -202,7 +202,7 @@ sequenceDiagram
     PUtil-->>Run: project-wide inventory
     Run->>Gates: _read_manifests(dest) -> (by_plan, preserved, manifest_warnings) (250-296, 805)
     Run->>Gates: Load all project plans outside dest (abort on any broken plan-shaped JSON) (822-832, 871-881)
-    Run->>Prog: _select_frames / _progress_facts inside scoped inventory context
+    Run->>Prog: _select_frames / plan_done inside scoped inventory context
     Run->>Gates: Check _plan_file_gate & build claims across all plans (174-219, 836-870)
     Run->>Gates: Compute released set & scan BAD_ twins from dropped_rows (900-940)
     Run->>Gates: _classify(root, rows, rejects, claims, released, preserved, ...) (302-409, 942-944)

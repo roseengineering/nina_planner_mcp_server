@@ -31,7 +31,7 @@ flowchart TD
 
     subgraph Phase2["2. Portable Archival (nina-archive)"]
         ROOT -->|"read_imaging_csv(report_dropped=True)<br/>+ read_weather_rows()"| ARCH["nina-archive"]
-        ARCH -->|"Atomically builds .&lt;folder&gt;.partial<br/>then renames to &lt;dest&gt;/&lt;stem&gt;__&lt;plan-id&gt;/"| DEST["Archive Destination (--dest, default ./.archive)<br/>├── plan.json (verbatim)<br/>├── manifest.json (v2)<br/>├── lights/  flats/  darks/  biases/<br/>├── junk/ (degenerate + uncredited)<br/>└── archive-index.jsonl"]
+        ARCH -->|"Atomically builds .&lt;folder&gt;.partial<br/>then renames to &lt;dest&gt;/&lt;stem&gt;__&lt;plan-id&gt;/"| DEST["Archive Destination (--dest, default ./.archive)<br/>├── plan.json (verbatim)<br/>├── manifest.json (v3)<br/>├── lights/  flats/  darks/  biases/<br/>├── junk/ (degenerate + uncredited)<br/>└── archive-index.jsonl"]
     end
 
     subgraph Phase3["3. Cloud Transfer & Human Verification"]
@@ -55,14 +55,14 @@ The three CLI modules and `tools/plans.py` (`audit_plans`, `get_plan_progress`) 
 - A plan with an empty `plan_id` derives a deterministic 12-hex-character ID (`plan-<hex12>`) via `ObservationPlan._base_plan_id()` (`models/plan.py:377-382`) by hashing the plan JSON minus `plan_id`.
 - N.I.N.A. embeds `_{plan_id}_` (or pane-suffixed `_{plan_id}-<N>_`) into every captured light frame path.
 - Editing any field of an unpinned plan changes its derived hash, severing attribution for already-captured frames. Running `nina-pin-id` before editing stamps the derived hash into `plan_id` (`pin_id.py:74-83`), making it immutable across subsequent edits.
-- Both `nina-archive` and `nina-purge` call `archive._select_frames` (`archive.py:469-507`), which delegates to `progress.filter_metadata_rows` (`progress.py:683-760`). Selection and progress collapse duplicate metadata by canonical source-path identity; distinct paths with the same basename stay distinct. Light selection is exact-token based (all valid frames carrying the plan's token, regardless of filter/exposure or surplus count), whereas calibration frames (`FLAT`, `DARK`, `BIAS`) remain eligible from the shared pool by type+filter, type+exposure, or type alone within `plan.calibration_window_days` of each pointing's session start.
+- Both `nina-archive` and `nina-purge` call `archive._select_frames`, which delegates to `progress.filter_metadata_rows`. Selection and progress collapse duplicate metadata by canonical source-path identity; distinct paths with the same basename stay distinct. Light selection is exact-token based (all valid frames carrying the plan's token, regardless of filter/exposure or surplus count), whereas calibration frames (`FLAT`, `DARK`, `BIAS`) are the credited set from `completion.plan_done` **plus** every in-window matching surplus frame (in-window by `plan.calibration_window_days` around any pointing's session start); out-of-window surplus is not copied, and a never-shot plan (no token light) selects no calibration at all.
 
 ### 3.2 Completeness Verdict & `--all` Waiver
-- `archive._progress_facts` (`archive.py:306-344`, imported directly by `purge.py:102`) evaluates plan completeness using `progress.plan_progress` and `progress.progress_verdict` (`progress.py:663-687`) across all pointings (`1..len(plan.pointings)`).
-- Acquired counts use unique canonical source files and first-fit allocation, not metadata-row occurrences. It checks `acquired_count` vs `total_count` and calibration window state—**never** `remaining_count` (which `plan_progress` zeroes when a calibration window expires).
-- By default, `nina-archive` refuses incomplete plans (`archive.py:1043-1052`). Passing `--all` overrides this gate and records `"complete": false` in `manifest.json` (`archive.py:781`).
+- `completion.plan_done` (imported directly by both `archive.py` and `purge.py`) is the single archive-done predicate: every pointing's light groups satisfied and every flat/dark/bias group satisfiable from the shared pool, **independent of calibration age**. It is not a window-aware acquisition verdict.
+- Acquired counts use unique canonical source files and first-fit allocation, not metadata-row occurrences. It checks `acquired_count` vs `total_count`; calibration age and window state are reported as diagnostics, never gates.
+- By default, `nina-archive` refuses incomplete plans. Passing `--all` overrides this gate and records `"complete": false` in `manifest.json`.
 - Incomplete `--all` warnings name groups with positive deficits and their natural verdicts. An expired deficit is reported as `expired_with_deficit` even when its `remaining_count` is zero; mixed open and expired deficits are reported separately.
-- At purge time, `nina-purge` recomputes `_progress_facts` against live rows (`purge.py:916`): a plan releases its claims if and only if its archive gates pass **and** either it is still complete on disk now **or** its `manifest.json` carries the explicit `"complete": false` (`--all`) waiver (`purge.py:915-918`).
+- At purge time, `nina-purge` recomputes `completion.plan_done` against live rows: a plan releases its claims if and only if its archive gates pass **and** either it is still archive-done on disk now (age-independent) **or** its `manifest.json` carries the explicit `"complete": false` (`--all`) waiver.
 
 ### 3.3 The `junk/` Diversion Invariant & `manifest.json` v2
 - `nina-archive` enforces the invariant that **every live own-token CSV row lands in `manifest.files[]`** (`archive.py:48-51`).
@@ -217,7 +217,7 @@ Appended by `purge._append_index` (`purge.py:137-139`) across three action types
 ## 5. Module Documentation Index
 
 1. **[`archive.py` — `nina-archive` Specification](./archive.md)**
-   Complete specification of `ArchiveError` and all 26 functions (`_using_token_inventory`, `_human_bytes`, `_sha256`, `_inside`, `_looks_like_plan_file`, `_folder_name`, `_dest_child`, `_recover_replaced`, `_merge_weather`, `_write_image_metadata_csv`, `_progress_facts`, `_eligibility_facts`, `_manifest_eligibility`, `_eligibility_decision`, `_print_eligibility`, `_select_frames`, `_without_degenerate`, `_divert_frames`, `disk_report`, `_archive_source_identities`, `_copy_file`, `_archive_one`, `_build_parser`, `_resolve_root`, `run`, `main`).
+   Complete specification of `ArchiveError` and all archive CLI functions (`_using_token_inventory`, `_human_bytes`, `_sha256`, `_inside`, `_looks_like_plan_file`, `_folder_name`, `_dest_child`, `_recover_replaced`, `_merge_weather`, `_write_image_metadata_csv`, `_eligibility_facts`, `_manifest_eligibility`, `_eligibility_decision`, `_print_eligibility`, `_select_frames`, `_without_degenerate`, `_divert_frames`, `disk_report`, `_archive_source_identities`, `_copy_file`, `_archive_one`, `_build_parser`, `_resolve_root`, `run`, `main`).
 2. **[`purge.py` — `nina-purge` Specification](./purge.md)**
    Complete specification of `PurgeError` and all 19 functions (`_now`, `_norm`, `_append_index`, `_tree_size`, `_unrecorded_count`, `_unique_join`, `_plan_file_gate`, `_resolve_root`, `_idle_state`, `_read_manifests`, `_archive_integrity_issue`, `_classify`, `_quarantine`, `_purge_quarantine`, `_quarantine_gates`, `_sweep_plan_files`, `_build_parser`, `run`, `main`).
 3. **[`pin_id.py` — `nina-pin-id` Specification](./pin_id.md)**

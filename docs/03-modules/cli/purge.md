@@ -15,11 +15,11 @@ Completes the observation-plan storage lifecycle by retiring archived frames and
   1. **Quarantine (`--apply`):** Moves prunable top-level directories under the imaging root into `<imaging-root>/.quarantine/<dir>` (a dot-directory automatically skipped by `imaging._prunable_dir`, hiding its frames and `ImageMetaData.csv` from `get_plan_progress` and `audit_plans` while keeping recovery a single `mv` away).
    2. **Permanent Deletion (`--purge`):** Re-evaluates the three plan-file archive gates against `<imaging-root>/purge-index.jsonl`, unlinks released directories inside `.quarantine/`, removes the empty `.quarantine/` container, and—as the final step once all frames of a plan are confirmed gone—unlinks the project's original `plan.json` file (whose verbatim copy is preserved in `<dest>/<stem>__<plan-id>/plan.json`).
 
-   For collision resolution, purge builds the same full project token inventory as archive and excludes `--dest` plus descendants. The inventory is scoped around archive `_select_frames` and `_progress_facts` calls and reset on success or exception; these helper signatures and purge's deletion semantics remain unchanged.
+   For collision resolution, purge builds the same full project token inventory as archive and excludes `--dest` plus descendants. The inventory is scoped around archive `_select_frames` and `completion.plan_done` calls and reset on success or exception; these helper signatures and purge's deletion semantics remain unchanged.
 
   A recorded frame $F$ is prunable if and only if:
   $$\text{prunable}(F) \iff \text{preserved}(F) \land \forall P \in \text{claims}(F),\ \text{released}(P)$$
-   where $\text{preserved}(F)$ means $F$'s source path appears in at least one committed `<dest>/*/manifest.json` (`files[].source`, including `junk/` frames), and $\text{released}(P)$ requires that plan $P$'s archive folder passes all 3 plan-file gates **and** either $P$ still reads complete on live rows now (`_progress_facts`) or its `manifest.json` carries the explicit `--all` waiver (`"complete": false`). For new manifests that include `archive_integrity`, purge also verifies the receipt counts, unique source identities, archived relative paths, and recorded byte sizes before using any source path as preserved. Legacy v2 manifests without that additive field remain readable. Top-level directories are the unit of quarantine: a directory is `PRUNE` only if **every** recorded frame inside it is prunable (an `AND` verdict; `BAD_` reject twins ride along and never block, while directories with zero recorded frames are held).
+   where $\text{preserved}(F)$ means $F$'s source path appears in at least one committed `<dest>/*/manifest.json` (`files[].source`, including `junk/` frames), and $\text{released}(P)$ requires that plan $P$'s archive folder passes all 3 plan-file gates **and** either $P$ still reads archive-done on live rows now (`completion.plan_done`, age-independent: every light group satisfied and every calibration group satisfiable from the shared pool regardless of window age) or its `manifest.json` carries the explicit `--all` waiver (`"complete": false`). For new manifests that include `archive_integrity`, purge also verifies the receipt counts, unique source identities, archived relative paths, and recorded byte sizes before using any source path as preserved. Legacy v2 manifests without that additive field remain readable. Top-level directories are the unit of quarantine: a directory is `PRUNE` only if **every** recorded frame inside it is prunable (an `AND` verdict; `BAD_` reject twins ride along and never block, while directories with zero recorded frames are held).
 
 ### 1.1 Inbound Callers
 - **CLI Entrypoint:** Invoked as `nina-purge` (`pyproject.toml:62`) or `python -m nina_planner.purge` (`purge.py:1090-1091`).
@@ -32,7 +32,7 @@ Completes the observation-plan storage lifecycle by retiring archived frames and
   - `argparse` (`86`), `asyncio` (`87`), `json` (`88`), `shutil` (`89`), `sys` (`90`), `from datetime import UTC, datetime` (`91`), `from pathlib import Path` (`92`), `from typing import Any` (`93`)
 - **Internal Package Imports (`purge.py:95-108`):**
   - `from . import config, metadata, plan_utils` (`95`)
-  - `from .archive import _MANIFEST_NAME, ArchiveError, _folder_name, _human_bytes, _inside, _looks_like_plan_file, _progress_facts, _select_frames` (`96-105`)
+  - `from .archive import _MANIFEST_NAME, ArchiveError, _folder_name, _human_bytes, _inside, _looks_like_plan_file, _select_frames` (`96-105`) and `from .completion import plan_done` (`107`)
   - `from .client import _sequence_is_running` (`106`)
   - `from .imaging import _prunable_dir, canonical_file_identity, read_imaging_csv` (`107`)
   - `from .models.plan import ObservationPlan` (`108`)
@@ -80,7 +80,7 @@ Completes the observation-plan storage lifecycle by retiring archived frames and
 ### 3.1 `_now` (`purge.py:128-129`)
 
 1. **Purpose & Architectural Role**
-   Returns the current UTC timestamp truncated to whole seconds (`microsecond=0`), used for calibration-window age checks (`_select_frames`, `_progress_facts`) and ISO-8601 `"at"` timestamps in `purge-index.jsonl`.
+   Returns the current UTC timestamp truncated to whole seconds (`microsecond=0`), used for calibration-window preference (`_select_frames`) and ISO-8601 `"at"` timestamps in `purge-index.jsonl`.
 
 2. **Signature, Decorators & Inputs**
    ```python
@@ -802,7 +802,7 @@ Completes the observation-plan storage lifecycle by retiring archived frames and
       - If `any(r["stale"] for r in records)`: records `notes[plan_id] = "archive is stale..."` and continues.
       - If `by_plan.get(plan_id) is None`: records `notes[plan_id] = "not archived"` and continues.
       - If no record for `plan_id` has `archive_ok=True`: records `notes[plan_id] = records[0]["gate_reason"]` and continues.
-      - Checks `waived = manifest.get("complete") is False` and `complete_now, counts = _progress_facts(passing[0]["plan"], rows, now)`. If `waived or complete_now`, adds `plan_id` to `released`; else records `notes[plan_id] = f"archived, incomplete now ({deficit})"`.
+      - Checks `waived = manifest.get("complete") is False` and `report = plan_done(passing[0]["plan"], rows, now=now, inventory=inventory)`. If `waived or report.done`, adds `plan_id` to `released`; else records `notes[plan_id] = f"archived, incomplete now ({deficit})"`. `report.done` is the age-independent archive-done predicate, so an archive that leaned on out-of-window calibration still releases its frames.
    6. **Lines 930-975 (`BAD_` Twins & Verdict Table):** Resolves `BAD_` twins from `dropped_rows` into `rejects` (or increments `gone`), calls `dirs, outside = _classify(...)`, and prints the `🔍` directory verdict table (`✂️ ` `PRUNE` vs. `🔒` `HOLD`).
    7. **Lines 979-988 (Idle Sequence Gate):** If `root_wants_mutation = (args.apply and prunable) or args.purge` is `True`, awaits `allowed, message = await _idle_state()`. If `not allowed`, prints `✗ {message}` to `stderr` and sets `errors_occurred = True`.
    8. **Lines 989-1014 (`--apply` Execution):** If `args.apply and prunable and not errors_occurred`, calls `moved = _quarantine(root, prunable)`, adds `actionable += len(moved)`, and prints the `✅` quarantine summary and `📌` `NEVER_SHOT` plan-file hint.
@@ -819,7 +819,7 @@ Completes the observation-plan storage lifecycle by retiring archived frames and
        INIT --> LOAD["Discover &amp; load all project plans outside dest<br/>Run _plan_file_gate() &amp; _select_frames() -> claims, plan_records<br/>(lines 814-870)"]
        LOAD --> ERR_CHK{"Any broken plan-shaped JSON<br/>or bad folder name? (line 871)"}
        ERR_CHK -->|Yes| ABORT["Print ✗ purge refuses to guess claims &amp; return 1 (lines 872-881)"]
-       ERR_CHK -->|No| REL["Compute released plan_ids:<br/>not stale AND manifest exists AND archive_ok<br/>AND (manifest complete==False OR _progress_facts complete_now)<br/>(lines 900-926)"]
+       ERR_CHK -->|No| REL["Compute released plan_ids:<br/>not stale AND manifest exists AND archive_ok<br/>AND (manifest complete==False OR plan_done done)<br/>(lines 1002-1027)"]
        REL --> CLASS["_classify() top-level dirs &amp; print ✂️ PRUNE / 🔒 HOLD table<br/>(lines 930-975)"]
        CLASS --> IDLE{"(args.apply and prunable)<br/>or args.purge? (line 980)"}
        IDLE -->|Yes| IDLE_CHK["await _idle_state()<br/>If sequence RUNNING -> errors_occurred = True (lines 982-988)"]

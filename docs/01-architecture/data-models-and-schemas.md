@@ -646,9 +646,9 @@ Written inside `staging / "manifest.json"` before the atomic rename of `.<folder
 | `"intent"` | `778` | `str` | `plan.intent`. |
 | `"pointing_count"` | `779` | `int` | `len(plan.pointings)`. |
 | `"imaging_root"` | `780` | `str` | Resolved imaging root path (`str(imaging_root)`). |
-| `"complete"` | `781` | `bool` | Completeness verdict from `_progress_facts` (`True` when complete; `False` when archived under `--all`, which acts as the explicit completeness waiver in `purge.py:915`). |
-| `"eligibility"` | — | `dict[str, Any]` | Additive v2 details: natural completion, whether `--all` overrode an incomplete verdict, the shared-pool policy, and per-pointing/group expected, acquired, positive deficit, remaining, verdict, calibration-window, and source-attribution facts. Deficit warnings derive from these group facts, not `remaining`, because an expired group can have `remaining: 0` and a positive deficit. |
-| `"archive_integrity"` | — | `dict[str, Any]` | Additive v2 copy receipt: `status: "verified"`, distinct canonical `selected_source_count` and `copied_source_count`, and `unverified_source_count: 0`. `manifest.complete` remains natural acquisition eligibility; `--all` may yield `complete: false` with a verified copy receipt. |
+| `"complete"` | `781` | `bool` | Completeness verdict from `completion.plan_done` (`True` when complete; `False` when archived under `--all`, which acts as the explicit completeness waiver in `purge.py:915`). |
+| `"eligibility"` | — | `dict[str, Any]` | Additive v3 archive-done details: `complete`/`done` (identical — `manifest.complete == eligibility.done`), `override_applied`/`override_flag`, the shared-pool policy, plan-level `calibration` groups, `window`, and per-pointing/group expected, acquired, positive deficit, remaining, verdict, calibration-window, and source-attribution facts. Deficit warnings derive from these group facts, not `remaining`, because an expired group can have `remaining: 0` and a positive deficit. A never-shot plan's calibration groups carry `blocks_gate: false` — its lights are the blocker. |
+| `"archive_integrity"` | — | `dict[str, Any]` | Additive v2 copy receipt: `status: "verified"`, distinct canonical `selected_source_count` and `copied_source_count`, and `unverified_source_count: 0`. In v3 `manifest.complete` equals `eligibility.done` (archive-done, not a copy verdict): `--all` may yield `complete: false` with a verified copy receipt. |
 | `"counts"` | `782` | `dict[str, dict[str, int]]` | Keyed by `"light"`, `"flat"`, `"dark"`, `"bias"`. Each value is `{"expected": int, "acquired": int, "archived": int}` (`archive.py:335-343, 722-723`), where `"archived"` counts only frames shipped into the four type folders (excluding `junk/`). |
 | `"files"` | `783` | `list[dict[str, Any]]` | Every file copied into the archive folder:<br>• **Type-folder entries (`archive.py:648-655`):** `{"type": "LIGHT" \| "FLAT" \| "DARK" \| "BIAS", "path": "lights/<name>", "source": "<abs_src_path>", "bytes": <int>}`.<br>• **Diverted junk entries (`archive.py:690-701`):** `{"type": "JUNK", "path": "junk/<name>", "source": "<abs_src_path>", "bytes": <int>, "frame_type": "<UPPER>", "reason": "degenerate" \| "uncredited"}`. |
 | `"file_count"` | `784` | `int` | `copied + junk_copied` (total files in `"files"`, including `junk/`). |
@@ -668,7 +668,7 @@ Append-only JSON Lines log written after each archive folder is atomically commi
 | `"plan_file"` | `823` | `str` | `str(plan_file)`. |
 | `"folder"` | `824` | `str` | Archive folder basename (`_folder_name(plan_file, plan)`). |
 | `"target"` | `825` | `str` | `plan.target`. |
-| `"complete"` | `826` | `bool` | `complete` boolean from `_progress_facts`. |
+| `"complete"` | `826` | `bool` | `complete` boolean from `completion.plan_done`. |
 | `"archive_integrity"` | — | `dict[str, Any]` | Same verified selected/copied source-count receipt as `manifest.json`. |
 | `"counts"` | `827` | `dict[str, dict[str, int]]` | Same per-type `{"expected", "acquired", "archived"}` map as `manifest.json`. |
 | `"file_count"` | `828` | `int` | `copied + junk_copied`. |

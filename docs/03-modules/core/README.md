@@ -96,6 +96,7 @@ Every module in the root `nina_planner/` package (excluding the CLI engines docu
 | **[`metadata.md`](./metadata.md)** | `nina_planner/metadata.py` | 66 | `resolve_imaging_root`, `resolve_cli_root`, `read_metadata`. |
 | **[`imaging.md`](./imaging.md)** | `nina_planner/imaging.py` | 222 | `_prunable_dir`, `_walk_visible`, `visible_rglob`, `windows_to_local`, `read_weather_rows`, `_read_csv`, `_resolve_image_path`, `_resolve_existing_file`, `_require_root`, `read_imaging_csv`. |
 | **[`progress.md`](./progress.md)** | `nina_planner/progress.py` | 728 | `_path_components`, `path_has_id`, `_exposure_matches`, `is_junk_row`, `_light_target_matches`, `_quality_accepted`, `_exposure_instant`, `_session_start`, `_within_age`, `_row_matches`, `frame_group_constraints`, `_select_matching`, `filter_metadata_rows`, `plan_progress`, `group_verdict`, `progress_verdict`, `plan_with_remaining`. |
+| **[`completion.md`](./completion.md)** | `nina_planner/completion.py` | 433 | `GroupCompletion`, `PointingCompletion`, `WindowReport`, `PlanCompletion` (`deficits`, `counts`), `plan_done`, `credited_calibration_rows` — the single age-independent archive-done predicate shared by archive, purge and audit. |
 | **[`sequence_state.md`](./sequence_state.md)** | `nina_planner/sequence_state.py` | 241 | `_walk`, `_find`, `_target_area`, `_issues`, `_children`, `_counts_exposures`, `_exposure_groups`, `_exposure`, `_horizon`, `project_sequence_state`. |
 
 ---

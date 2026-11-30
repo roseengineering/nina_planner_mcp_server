@@ -11,12 +11,12 @@
 - **Console Script Entrypoint:** `nina-archive = "nina_planner.archive:main"` (`pyproject.toml:60`)
 - **Architectural Layer:** CLI Archival Engine (`nina_planner` CLI layer; also exports shared selection/completeness helpers consumed by `nina_planner/purge.py`)
 - **Purpose & Module Docstring (`archive.py:1-75`):**
-  Copies completed observation plans—attributed light frames, pooled calibration frames (`FLAT`, `DARK`, `BIAS`), diverted own-token `junk/` frames (`degenerate` and `uncredited`), per-type `ImageMetaData.csv` sidecars (with `WeatherData.csv` joined into light and junk rows), a verbatim `plan.json` copy, and a `manifest.json` (v2) receipt—into a self-contained directory `<dest>/<plan-file-stem>__<plan-id>/` outside the N.I.N.A. imaging root. Originals in the imaging root are always **copied, never moved**. Each archive folder is assembled in a hidden `.<folder>.partial` staging sibling and atomically swapped into place (using `.<folder>.replaced` when replacing an existing folder under `--force`), and an append-only receipt is written to `<dest>/archive-index.jsonl`.
+  Copies archive-done observation plans—attributed light frames, pooled calibration frames (`FLAT`, `DARK`, `BIAS`), diverted own-token `junk/` frames (`degenerate` and `uncredited`), per-type `ImageMetaData.csv` sidecars (with `WeatherData.csv` joined into light and junk rows), a verbatim `plan.json` copy, and a `manifest.json` (v3) receipt—into a self-contained directory `<dest>/<plan-file-stem>__<plan-id>/` outside the N.I.N.A. imaging root. Originals in the imaging root are always **copied, never moved**. Each archive folder is assembled in a hidden `.<folder>.partial` staging sibling and atomically swapped into place (using `.<folder>.replaced` when replacing an existing folder under `--force` or auto-upgrading a stale incomplete one), and an append-only receipt is written to `<dest>/archive-index.jsonl`.
 
 ### 1.1 Inbound Callers
 - **CLI Entrypoint:** Invoked as `nina-archive` (`pyproject.toml:60`) or `python -m nina_planner.archive` (`archive.py:1203-1204`).
 - **Internal Python Callers:**
-  - `nina_planner/purge.py:96-105` imports `_MANIFEST_NAME`, `ArchiveError`, `_folder_name`, `_human_bytes`, `_inside`, `_looks_like_plan_file`, `_progress_facts`, and `_select_frames`.
+  - `nina_planner/purge.py:96-105` imports `_MANIFEST_NAME`, `ArchiveError`, `_folder_name`, `_human_bytes`, `_inside`, `_looks_like_plan_file`, and `_select_frames`.
 - **Agent Skills:** Invoked by `.agents/skills/archive-lifecycle/` (run via `uv run --project .opencode/local/mcps/nina_planner`).
 - **Automated Test Suite:** `.opencode/local/mcps/nina_planner/tests/test_archive.py` (1,932 lines, 11 test classes).
 
@@ -24,11 +24,13 @@
 - **Python Standard Library (`archive.py:77-88`):**
   - `from __future__ import annotations` (`77`)
   - `argparse` (`79`), `asyncio` (`80`), `csv` (`81`), `hashlib` (`82`), `json` (`83`), `shutil` (`84`), `sys` (`85`), `from datetime import UTC, datetime` (`86`), `from pathlib import Path` (`87`), `from typing import Any` (`88`)
-- **Internal Package Imports (`archive.py:90-99`):**
-  - `from . import config, metadata, plan_utils` (`90`)
-  - `from .imaging import _read_imaging_csv_detailed, canonical_file_identity, deduplicate_imaging_rows, read_weather_rows` (`90-95`)
-  - `from .models.plan import ObservationPlan` (`92`)
-  - `from .progress import classify_plan_token, filter_metadata_rows, is_junk_row, plan_progress, plan_token_inventory, progress_verdict` (`96-106`)
+- **Internal Package Imports (`archive.py:90-110`):**
+  - `from . import config, metadata, plan_utils` (`93`)
+  - `from .completion import PlanCompletion, plan_done` (`94`)
+  - `from .imaging import _read_imaging_csv_detailed, canonical_file_identity, deduplicate_imaging_rows, read_weather_rows` (`95-100`)
+  - `from .models.plan import ObservationPlan` (`101`)
+  - `from .nina_utils import to_local_display` (`102`)
+  - `from .progress import PlanTokenInventory, _calibration_source_counts, classify_plan_token, filter_metadata_rows, group_verdict, is_junk_row, plan_progress` (`103-111`)
 
 ### 1.3 Module Constants & Globals (`archive.py:101-115`)
 
@@ -48,19 +50,40 @@
 | `--dest` | `default=".archive"` | `".archive"` (`./.archive` relative to `cwd`) | Archive destination directory (must resolve outside `--imaging-root`). |
 | `--imaging-root` | `default=None` | `None` (queries N.I.N.A. site profile) | N.I.N.A. image save path override so archiving works while N.I.N.A. is offline. |
 | `--project-dir` | `default=None` | `None` (`config.PROJECT_DIR`) | Project directory holding plan JSON files. |
-| `--all` | `action="store_true"` | `False` | Also stage incomplete plans; top-level `complete` remains false and the applied override is recorded in `eligibility`. |
-| `--force` | `action="store_true"` | `False` | Rebuild archive folders that already exist in `--dest`; does not bypass the completion gate. |
+| `--all` | `action="store_true"` | `False` | Explicit acquisition override: also archive plans that are **NOT** archive-done (missing lights or a real calibration deficit). Done plans are always archived without it; `--all` never waives copy integrity, never turns top-level `complete` true, and is recorded as `eligibility.override_applied`/`override_flag`. |
+| `--force` | `action="store_true"` | `False` | Rebuild archive folders that already exist in `--dest`; does not bypass the not-done gate. |
 | `--dry-run` | `action="store_true"` | `False` | Report what would be archived without creating directories or writing files. |
-| `--explain-progress` | `action="store_true"` | `False` | Print natural completion and the gate decision, then every pointing/group's expected, acquired, deficit, remaining, verdict, and calibration window/source attribution. |
+| `--explain-progress` | `action="store_true"` | `False` | Print natural completion and the gate decision, then every pointing/group's expected, acquired, deficit, remaining, verdict, plus the plan-level calibration groups (in-window/out-of-window/source counts) and the calibration-window report. |
+| `--report-json` | `default=None`, `metavar="PATH"` | `None` (no report) | Write a machine-readable per-plan archive report atomically (`tool`, `version`, `generated_at`, `dest`, `imaging_root`, `dry_run`, `plans[]`, `summary`). Relative paths resolve against the working directory; a write failure warns and never changes the exit code. |
 | `--checksum` | `action="store_true"` | `False` | Compute and verify SHA-256 digests (`_sha256`) of every copied frame in addition to byte-size verification. |
 | `--no-image-metadata` | `action="store_true"` | `False` | Skip writing per-type `ImageMetaData.csv` sidecars inside `lights/`, `flats/`, `darks/`, `biases/`, and `junk/`. |
 | `--no-weather` | `dest="weather"`, `action="store_false"`, `default=True` | `args.weather = True` | Skip merging `WeatherData.csv` columns into `LIGHT` rows before selection/archival. |
 
 ### 1.5 Progress, staging, and upload semantics
 
-- The default gate requires the shared progress verdict for every requested
-  group at every pointing. Calibration groups may be satisfied by matching
-  rows from the shared pool even when `own_token_acquired` is zero.
+- The default gate is the **archive-done** verdict, defined once in
+  `nina_planner/completion.py:plan_done` (see
+  [`completion.md`](../core/completion.md)) and shared with `nina-purge` and
+  `tools/plans.py`:
+  - Lights: every pointing's every light group has `acquired >= total`, with no
+    quality thresholds passed — a quality-failing or degenerate light still
+    counts for acquisition presence.
+  - Calibration: every flat/dark/bias group is satisfiable from the shared
+    pool (flats by type+filter, darks by type+exposure ±0.05 s, bias by type),
+    **independent of calibration age**. Calibration is plan-level: a frame is
+    in-window when inside *any* pointing's ±`calibration_window_days` window
+    (union of anchors), in-window frames are preferred, and out-of-window
+    matching frames are claimed only to fill a deficit. Every credited frame
+    is copied into its type folder, so out-of-window calibration ships to
+    `darks/`/`flats/`/`biases/`, never to `junk/`. Selection also copies every
+    in-window matching surplus frame, so pooled surplus beyond every group's
+    `total_count` is preserved rather than stranded; out-of-window surplus is
+    not copied.
+  - `never_shot` is reported distinctly and is never done (`--all` cannot
+    create a folder from nothing).
+  Calibration rows missing a usable path or an `ExposureStartUTC` stamp never
+  credit. Per-pane calibration-window diagnostics remain for mosaics but do
+  not gate.
 - Progress, selection, shipped/diverted bookkeeping, and disk classifications
   deduplicate by canonical source-file identity. Identical duplicate metadata
   keeps the first stable row; duplicates that disagree on match or attribution
@@ -74,18 +97,33 @@
   `_<base-id>-` prefix is not enough to claim ownership; ambiguous base/pane
   collisions are `unknown`. This does not narrow the shared calibration pool:
   a source can still match another plan's calibration group.
-- `--explain-progress` shows natural completion separately from the local
-  decision (`stage`, `skip_incomplete`, `stage_with_all_override`,
-  `already_archived`, or `rebuild_with_force`). It reports every mosaic
-  pointing and lists each calibration group's `window_open`, `window_end`,
-  `own_token_acquired`, `shared_pool_acquired`, and `unknown_source_acquired`.
-  `remaining` is not the completion gate: a closed-window deficit remains
-  incomplete even when its remaining value is zero.
-- New manifests keep version 2 and all existing top-level fields. Their
-  additive `eligibility` object records the natural `complete` verdict,
-  whether `--all` actually overrode a deficit, `override_flag`, the
-  `shared_calibration_pool` policy, and per-pointing group facts. Top-level
-  `complete` remains the natural verdict; `--all` does not turn it true.
+- `--explain-progress` shows natural completion (`complete`, `done`, `lights`,
+  `calibration`, `never_shot`) separately from the local decision — `stage`,
+  `skip_incomplete`, `stage_with_all_override`, `already_archived`,
+  `rebuild_upgrade`, or `rebuild_with_force` — plus the window report
+  (`any_open`, `expired_with_deficit`, `calibration_expired`,
+  `out_of_window_credited`). It reports every mosaic pointing and lists each
+  plan-level calibration group's `in_window`/`out_of_window` counts and
+  `own_token_acquired`/`shared_pool_acquired`/`unknown_source_acquired`;
+  per-pane calibration lines stay as `diagnostic (not a gate)`. `remaining` is
+  not the completion gate.
+- New manifests are version 3 and keep all v2 fields. Their additive
+  `eligibility` object records `done` (an alias of top-level `complete`),
+  `lights_complete`, `calibration_complete`, `never_shot`, the plan-level
+  `calibration` groups, the `window` report, whether `--all` actually
+  overrode a deficit (`override_applied`/`override_flag`), the
+  `shared_calibration_pool` policy, and per-pointing group facts (including
+  `blocks_gate`). Top-level `complete` equals `eligibility.done`; `--all` does
+  not turn it true.
+- `--report-json PATH` writes the per-plan report documented in
+  [`completion.md`](../core/completion.md) §4.2
+  (`plans[]` entries carry `outcome`, `done`, `lights_complete`,
+  `calibration_complete`, `never_shot`, `calibration_expired`, `window`,
+  `deficits`, folder/file/byte totals and `error`; `summary` carries the
+  partitioned counts including `would_archive`/`would_upgrade` and
+  `calibration_expired`). Outcomes are `archived`, `upgraded`, `would_archive`,
+  `would_upgrade`, `already_archived`, `not_done`, `never_shot`, `error`;
+  ignored JSON is not listed. Report writing never changes the exit code.
 - Each committed new manifest adds `archive_integrity` with
   `status: "verified"`, distinct `selected_source_count`,
   `copied_source_count`, and `unverified_source_count: 0`. The counts include
@@ -95,32 +133,41 @@
   copy verification.
 - Shared-pool calibration affects eligibility, not token ownership or
   destination layout: a matching dark from another target is copied into this
-  plan's `darks/` folder when it satisfies the plan. The `archive_integrity`
-  receipt distinguishes that verified copy from `manifest.complete`, which
-  continues to describe natural acquisition completion.
+  plan's `darks/` folder when it satisfies the plan, and an out-of-window
+  matching dark is copied too (with `eligibility.window.calibration_expired`
+  true and a warning naming the credit). The `archive_integrity` receipt
+  distinguishes that verified copy from `manifest.complete`, which now means
+  archive-done.
 - A committed manifest also carries additive `archive_integrity` metadata:
   `status: "verified"`, distinct `selected_source_count` and
   `copied_source_count`, and `unverified_source_count: 0`. These counts cover
   unique canonical image sources, including files diverted to `junk/`; the
   archive is not committed if they do not agree. The `archive-index.jsonl`
-  record carries the same receipt.
-- A shared-pool calibration row can make a group naturally complete without
-  an own-plan token, but the selected source is still materialized in that
-  plan's corresponding type folder. The CLI distinguishes selected distinct
-  sources from successfully copied-and-verified sources; dry-run reports only
-  the selected count and does not claim copy verification.
-- `--all` is the only acquisition-completeness override. It cannot bypass
+  record carries the same receipt plus `done` and `calibration_expired`.
+- A shared-pool or out-of-window calibration row can make a group complete
+  without an own-plan token, but the selected source is still materialized in
+  that plan's corresponding type folder. The CLI distinguishes selected
+  distinct sources from successfully copied-and-verified sources; dry-run
+  reports only the selected count and does not claim copy verification.
+- `--all` is the only acquisition override: it archives plans that are NOT
+  done (missing lights or a real calibration deficit). It cannot bypass
   selected-file copy failures or an empty selection. The incomplete warning
-  lists positive group deficits and their natural verdicts, including expired
-  groups whose `remaining` is zero. `--force` only rebuilds an existing local
-  folder and does not waive completion.
+  lists the real plan-level deficits (`FLAT/DARK/BIAS group N deficit=X`,
+  lights per pointing/group). `--force` only rebuilds an existing local
+  folder and does not waive the not-done gate.
 - A live run recovers `.replaced` before deciding whether an archive exists:
   final-only is existing; replaced-only is restored and existing; both-present
   keeps final and removes the stale sibling; neither-present is absent. Dry-run
-  predicts the same states without mutation. It labels eligible existing
-  folders `already_archived` or `rebuild_with_force`; an incomplete plan
-  without `--all` is `skip_incomplete` before destination handling. Dry-run
-  leaves final, `.replaced`, and `archive-index.jsonl` byte-for-byte unchanged.
+  predicts the same states without mutation. The decision order is: not done
+  and no `--all` → `skip_incomplete`; `--force` on an existing folder →
+  `rebuild_with_force`; existing with `manifest.complete: true` →
+  `already_archived`; not done with `--all` → `stage_with_all_override` (or
+  `already_archived` when a folder exists and `--force` is absent); existing
+  with `manifest.complete: false` and a now-done plan → `rebuild_upgrade`; else
+  `stage`. `rebuild_upgrade` is the automatic repair of a folder left by an
+  earlier `--all` run: it rebuilds atomically through the `.replaced` swap and
+  appends one index record, with no `--force` needed. Dry-run leaves final,
+  `.replaced`, and `archive-index.jsonl` byte-for-byte unchanged.
 - Missing-at-read-time rows are classified as `disk.rejected` or `disk.gone`.
   A selected file that passes the existence probe but disappears or raises
   during copying aborts that plan, removes staging, and commits neither a
@@ -142,9 +189,9 @@ ignored with a warning, which leaves its source frames held.
 
 | Exit Code | Condition | Source |
 |---:|---|---|
-| `0` | No errors occurred (`not errors`) **and** either at least one plan was newly archived (`len(archived) > 0`, or would be under `--dry-run`) **or** at least one plan was skipped as `"already archived at ..."` (`already > 0`). | `run` (`archive.py:1183-1188`) |
-| `1` | Explicit plan file not found (`950`); no plan files found under `--project-dir` (`964`); `--imaging-root` resolution failed (`970`); `--dest` is inside `--imaging-root` (`979`); `read_imaging_csv` raised `FileNotFoundError` (`994`); any per-plan load, folder-name, swap-recovery, zero-frame, or copy error occurred (`errors` non-empty at `1184`); or `not archived and already == 0` (e.g., all plans skipped as incomplete, `1185-1187`). | `run` (`archive.py:949-1188`) |
-| `2` | Invalid CLI arguments (`argparse` usage error). | `_build_parser().parse_args(argv)` (`archive.py:1199`) |
+| `0` | No errors occurred (`not errors`) **and** at least one plan was archived (`len(archived) > 0`, or would be under `--dry-run`), upgraded (`rebuild_upgrade`), or skipped as `"already archived at ..."`. Plans legitimately `not_done`/`never_shot` do **not** by themselves turn a successful sweep into `1`. | `run` |
+| `1` | Explicit plan file not found (`950`); no plan files found under `--project-dir` (`964`); `--imaging-root` resolution failed (`970`); `--dest` is inside `--imaging-root` (`979`); `read_imaging_csv` raised `FileNotFoundError` (`994`); any per-plan load, folder-name, swap-recovery, zero-frame, or copy error occurred (`errors` non-empty at `1184`); or nothing was archived/upgraded/already archived (e.g., every plan legitimately not done or never shot). | `run` |
+| `2` | Invalid CLI arguments (`argparse` usage error). | `_build_parser().parse_args(argv)` |
 
 ---
 
@@ -467,96 +514,62 @@ ignored with a warning, which leaves its source frames held.
 
 ---
 
-### 3.10 `_progress_facts` (`archive.py:306-344`)
+### 3.10 `_progress_facts` (removed)
 
-1. **Purpose & Architectural Role**
-   Evaluates whether `plan` is complete across all pointings using the shared `progress.progress_verdict` rule and aggregates expected vs. credited (`acquired`) frame counts per frame type (`light`, `flat`, `dark`, `bias`). Also imported and called directly by `nina_planner/purge.py` (`purge.py:102`, `916`).
-
-2. **Signature, Decorators & Inputs**
-   ```python
-   def _progress_facts(
-       plan: ObservationPlan, rows: list[dict[str, Any]], now: datetime
-   ) -> tuple[bool, dict[str, dict[str, int]]]:
-   ```
-   - **Decorators:** None.
-   - **Parameters:**
-     - `plan: ObservationPlan` — Loaded observation plan.
-     - `rows: list[dict[str, Any]]` — Live imaging metadata rows from `read_imaging_csv`.
-     - `now: datetime` — Reference UTC timestamp for calibration window evaluation.
-
-3. **Outputs & Return Semantics**
-   - **Returns:** `tuple[bool, dict[str, dict[str, int]]]` — `(complete, counts)` where:
-     - `complete: bool` is `True` iff `progress_verdict(progress)["complete"]` is `True` for every pointing `1..len(plan.pointings)`.
-     - `counts: dict[str, dict[str, int]]` has keys `"light"`, `"flat"`, `"dark"`, `"bias"`, each mapping to `{"expected": int, "acquired": int}` (note: `_archive_one` later mutates each sub-dict in place to add `"archived": int` at `archive.py:723`).
-
-4. **Step-by-Step Internal Logic**
-   1. **Lines 322-325:** Initializes `complete = True`, `light_expected = 0`, `light_acquired = 0`, and `plan_level: dict[str, list[dict[str, Any]]] | None = None`.
-   2. **Lines 326-333:** Loops `for index in range(1, len(plan.pointings) + 1):`:
-      - Calls `progress = plan_progress(plan, rows, pointing_index=index, now=now)`.
-      - Captures `plan_level = progress` on `index == 1`.
-      - If `not progress_verdict(progress)["complete"]:`, sets `complete = False`.
-      - Adds `sum(g["total_count"] for g in progress["light"])` to `light_expected` and `sum(g["acquired_count"] for g in progress["light"])` to `light_acquired`.
-   3. **Line 334:** Asserts `assert plan_level is not None` (guaranteed by `ObservationPlan` validation requiring $\ge 1$ pointing).
-   4. **Lines 335-343:** Initializes `counts = {"light": {"expected": light_expected, "acquired": light_acquired}}` and populates `"flat"`, `"dark"`, and `"bias"` from `plan_level[image_type]` (calibration is plan-level, read from pointing 1 just like `audit_plans`).
-   5. **Line 344:** Returns `complete, counts`.
-
-5. **Side Effects & I/O**
-   - None (pure in-memory computation).
-
-6. **Error Handling & Edge Cases**
-   - Crucially checks `progress_verdict(progress)["complete"]` rather than `remaining_count == 0`, because `plan_progress` zeroes `remaining_count` when a calibration window expires (`window_closed`), whereas an expired unfulfilled calibration window must still read `complete = False` unless overridden by `--all`.
-
-7. **Complexity & Risk Notes**
-   - $O(P \cdot R)$ where $P = \text{len}(\text{plan.pointings})$ and $R = \text{len}(\text{rows})$.
+`_progress_facts` was a thin compatibility wrapper around
+`completion.plan_done` and had no remaining callers (`nina-purge` now calls
+`plan_done` directly). It was deleted; `completion.plan_done` is the
+authoritative predicate for both archiving and purging.
 
 ---
 
-### 3.11 `_select_frames` (`archive.py:347-384`)
+### 3.11 `_select_frames` (`archive.py:623-699`)
 
 1. **Purpose & Architectural Role**
-   Selects all metadata rows attributed to `plan` across all pointings, grouped by lowercase frame type (`"light"`, `"flat"`, `"dark"`, `"bias"`), deduplicated by canonical source-path identity, and sorted deterministically by original `file_path`. Also imported and called by `nina_planner/purge.py` (`purge.py:104`, `848`) to compute plan claims.
+   Chooses, per frame type, the metadata rows this plan ships into its type folders. Lights are selected on the plan token **alone** — every attributed frame of every pointing, any filter/exposure, surplus included — so the selection is a deliberate superset of the per-group credit `get_plan_progress` reports. Calibration is the union of the rows `completion.plan_done` credits (age-independent, possibly out-of-window) and every row `filter_metadata_rows` matches inside the calibration window of any pointing, so in-window pool surplus beyond every group's `total_count` is preserved rather than stranded. Out-of-window surplus is not copied. Also shared with `nina-purge` (it imports this function to compute claims verbatim).
 
 2. **Signature, Decorators & Inputs**
    ```python
    def _select_frames(
-       plan: ObservationPlan, rows: list[dict[str, Any]], now: datetime
+       plan: ObservationPlan,
+       rows: list[dict[str, Any]],
+       now: datetime,
+       *,
+       report: PlanCompletion | None = None,
    ) -> dict[str, list[dict[str, Any]]]:
    ```
    - **Decorators:** None.
    - **Parameters:**
-     - `plan: ObservationPlan` — Target plan.
-     - `rows: list[dict[str, Any]]` — All live rows from `read_imaging_csv`.
-     - `now: datetime` — Reference UTC timestamp passed to calibration window matching.
-   - **Inner Helper (`add`, `archive.py:363-366`):**
-     ```python
-     def add(image_type: str, row: dict[str, Any]) -> None:
-     ```
-     Strips `str(row.get("file_path") or "")`, derives `canonical_file_identity(file_path)`, and inserts one row per identity while preserving the original path in the selected row for copying and manifest provenance.
+     - `plan: ObservationPlan` — Plan being archived.
+     - `rows: list[dict[str, Any]]` — All live rows from the detailed imaging reader.
+     - `now: datetime` — Reference clock for the calibration-window pass.
+     - `report: PlanCompletion | None` — A completion report already computed for this plan; recomputed with `plan_done` when omitted. The token inventory comes from the `_TOKEN_INVENTORY` context variable.
 
 3. **Outputs & Return Semantics**
-   - **Returns:** `dict[str, list[dict[str, Any]]]` — Dictionary with keys `"light"`, `"flat"`, `"dark"`, `"bias"`, each mapping to a list of row dicts sorted by `str(r.get("file_path"))`.
+   - **Returns:** `dict[str, list[dict[str, Any]]]` keyed by lowercase `light`/`flat`/`dark`/`bias`, each a path-sorted list deduped by `canonical_file_identity`.
+   - **Never-shot plans:** no LIGHT row carries any pane token, so no calibration is selected — its `report.never_shot` flag skips the FLAT/DARK/BIAS pass. Crediting pool frames there would let `--all` stage a calibration-only folder and let `nina-purge` read pool frames as its claim. The token-only LIGHT pass still runs for every plan: a plan whose captured lights match no configured group was shot, so `--all` must still archive those frames. A truly frameless plan therefore ends with zero selected rows and the caller's `no frames on disk match this plan` refusal.
 
 4. **Step-by-Step Internal Logic**
-   1. **Lines 359-361:** Initializes `selected: dict[str, dict[str, dict[str, Any]]] = {t.lower(): {} for t in _ARCHIVE_TYPES}`.
-   2. **Lines 485-489:** Deduplicates input rows defensively, then defines inner helper `add(image_type, row)` to key rows by canonical file identity (deduplicating aliases and pooled calibration matches across mosaic pointings).
-   3. **Lines 368-380:** Loops `for index in range(1, len(plan.pointings) + 1):`:
-      - Calls `filter_metadata_rows(plan, rows, "LIGHT", pointing_index=index)` and passes each row to `add("light", row)`.
-      - For `image_type in ("FLAT", "DARK", "BIAS")`, calls `filter_metadata_rows(plan, rows, image_type, pointing_index=index, max_age_days=plan.calibration_window_days, now=now)` and passes each row to `add(image_type.lower(), row)`.
-   4. **Lines 381-384:** Returns `{image_type: sorted(bucket.values(), key=lambda r: str(r.get("file_path"))) for image_type, bucket in selected.items()}`.
+   1. Deduplicate `rows` once (`deduplicate_imaging_rows`) and read the token inventory from `_TOKEN_INVENTORY`.
+   2. `add(image_type, row)` records each row under `canonical_file_identity(row["file_path"])`, ignoring pathless rows; the dict key is the canonical identity, so a repeated row cannot ship twice.
+   3. For every pointing index `1..len(plan.pointings)`, add every row from `filter_metadata_rows(plan, rows, "LIGHT", pointing_index=index)`.
+   4. When `not report.never_shot`, for each of `flat`/`dark`/`bias`: add `report.credited[image_type]`, then add every row from `filter_metadata_rows(..., max_age_days=plan.calibration_window_days, now=now)` for each pointing.
+   5. Return every bucket sorted by `str(row["file_path"])`.
 
 5. **Side Effects & I/O**
-   - None (pure in-memory selection).
+   - None (pure; reads the context variable and the in-memory rows only).
 
 6. **Error Handling & Edge Cases**
-   - Rows with empty/missing `file_path` are ignored; distinct source paths with the same basename remain distinct, while canonical aliases collapse.
-   - Note that `_select_frames` includes degenerate light frames if they carry the plan's token; `archive.run` immediately pipes `_select_frames` into `_without_degenerate` (`archive.py:1029-1030`), whereas `purge.run` uses `_select_frames` directly (`purge.py:848`) so a plan claims all of its own-token frames (including degenerate ones archived under `junk/`).
+   - Rows without a usable `file_path` are dropped: they can never be copied and never reach `junk/`.
+   - A calibration row outside every window is still selected when credited; age is not a selection gate.
+   - Degenerate frames are selected here and removed by `_without_degenerate`, so they can be diverted to `junk/` instead of shipping into a type folder.
 
 7. **Complexity & Risk Notes**
-   - $O(P \cdot R + S \log S)$ where $P$ is pointing count, $R$ is total CSV rows, and $S$ is selected frame count.
+   - $O(P \cdot R)$ over pointings $P$ and rows $R$ (each `filter_metadata_rows` pass deduplicates internally).
 
 ---
 
-### 3.12 `_without_degenerate` (`archive.py:387-403`)
+### 3.12 `_without_degenerate` (`archive.py:700-716`)
 
 1. **Purpose & Architectural Role**
    Filters out degenerate captures (`progress.is_junk_row(plan, row, image_type)`) from the dictionary returned by `_select_frames` so degenerate light captures (e.g., 0.00003s Smart Exposure frames carrying the plan's token) never ship into `lights/` where a stacking pipeline would ingest them, allowing `_divert_frames` to route them into `junk/` instead.
@@ -754,7 +767,7 @@ ignored with a warning, which leaves its source frames held.
 ### 3.16 `_archive_one` (`archive.py:542-836`)
 
 1. **Purpose & Architectural Role**
-   Core transactional builder for a single observation plan's archive directory. Assembles `<dest>/.<folder>.partial` containing the four type folders (`lights/`, `flats/`, `darks/`, `biases/`), optional `junk/` folder, per-folder `ImageMetaData.csv` sidecars, verbatim `plan.json`, and `manifest.json` (v2); atomically swaps the staging directory into `<dest>/<folder>` (using `.<folder>.replaced` if `<dest>/<folder>` already exists); and appends a summary record to `<dest>/archive-index.jsonl`. The receipt keeps natural acquisition eligibility separate from verified source-copy integrity.
+   Core transactional builder for a single observation plan's archive directory. Assembles `<dest>/.<folder>.partial` containing the four type folders (`lights/`, `flats/`, `darks/`, `biases/`), optional `junk/` folder, per-folder `ImageMetaData.csv` sidecars, verbatim `plan.json`, and `manifest.json` (v3); atomically swaps the staging directory into `<dest>/<folder>` (using `.<folder>.replaced` if `<dest>/<folder>` already exists); and appends a summary record to `<dest>/archive-index.jsonl`. The receipt keeps archive-done eligibility (`complete` == `eligibility.done`) separate from verified source-copy integrity (`archive_integrity`).
 
 2. **Signature, Decorators & Inputs**
    ```python
@@ -781,7 +794,7 @@ ignored with a warning, which leaves its source frames held.
      - `plan: ObservationPlan` — Loaded observation plan model.
      - `selected: dict[str, list[dict[str, Any]]]` — Selected non-degenerate rows per lowercase type (`light`, `flat`, `dark`, `bias`).
      - `dest: Path` (keyword-only) — Archive destination root directory.
-     - `complete: bool` (keyword-only) — Completeness verdict from `_progress_facts`.
+     - `complete: bool` (keyword-only) — Completeness verdict from `completion.plan_done`.
      - `counts: dict[str, dict[str, int]]` (keyword-only) — Per-type `{"expected": int, "acquired": int}` dict (mutated in-place at line 723 to add `"archived"`).
      - `disk: dict[str, list[dict[str, Any]]]` (keyword-only) — Output of `disk_report`.
      - `divert: list[tuple[dict[str, Any], str]]` (keyword-only) — Output of `_divert_frames`.

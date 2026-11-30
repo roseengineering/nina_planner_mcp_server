@@ -2108,5 +2108,120 @@ class FirstFitCreditTest(unittest.TestCase):
         )
 
 
+class AllocateGroupRowsTest(unittest.TestCase):
+    """The shared first-fit allocator, including the completion prefer hook."""
+
+    def test_prefer_orders_in_window_first(self):
+        """In-window rows are sorted ahead before the group claims its total."""
+        from nina_planner.progress import _within_age, allocate_group_rows
+
+        plan = _plan(dark_frames=[{"exposure_time_seconds": 60.0, "total_count": 2}])
+        anchor = datetime(2026, 9, 20, 21, 0, 0)
+        stamp = "%Y-%m-%dT%H:%M:%SZ"
+        rows = [
+            _row(
+                image_type="DARK",
+                filter_name=None,
+                target="Calibration pool",
+                file_path="/tmp/pool/old-dark.fits",
+                exposure_start=(anchor + timedelta(days=30)).strftime(stamp),
+            ),
+            _row(
+                image_type="DARK",
+                filter_name=None,
+                target="Calibration pool",
+                file_path="/tmp/pool/new-dark.fits",
+                exposure_start=(anchor + timedelta(days=1)).strftime(stamp),
+            ),
+        ]
+
+        # max_age_days=None keeps both frames matched (completion's usage);
+        # prefer alone decides which one is claimed first.
+        groups = allocate_group_rows(
+            plan,
+            rows,
+            "DARK",
+            max_age_days=None,
+            session_start=None,
+            prefer=lambda row: _within_age(row, 7, anchor),
+        )
+
+        self.assertEqual(
+            [row["file_path"] for row in groups[0]],
+            ["/tmp/pool/new-dark.fits", "/tmp/pool/old-dark.fits"],
+        )
+
+    def test_prefer_none_preserves_claim_order(self):
+        """Without prefer, matches stay in input order exactly as before."""
+        from nina_planner.progress import allocate_group_rows
+
+        plan = _plan(dark_frames=[{"exposure_time_seconds": 60.0, "total_count": 2}])
+        anchor = datetime(2026, 9, 20, 21, 0, 0)
+        stamp = "%Y-%m-%dT%H:%M:%SZ"
+        rows = [
+            _row(
+                image_type="DARK",
+                filter_name=None,
+                target="Calibration pool",
+                file_path="/tmp/pool/first-dark.fits",
+                exposure_start=anchor.strftime(stamp),
+            ),
+            _row(
+                image_type="DARK",
+                filter_name=None,
+                target="Calibration pool",
+                file_path="/tmp/pool/second-dark.fits",
+                exposure_start=anchor.strftime(stamp),
+            ),
+        ]
+
+        groups = allocate_group_rows(
+            plan, rows, "DARK", max_age_days=7, session_start=anchor
+        )
+
+        self.assertEqual(
+            [row["file_path"] for row in groups[0]],
+            ["/tmp/pool/first-dark.fits", "/tmp/pool/second-dark.fits"],
+        )
+
+    def test_surplus_flows_to_later_group(self):
+        """Rows beyond one group's total stay unclaimed for later groups."""
+        from nina_planner.progress import allocate_group_rows
+
+        plan = _plan(
+            flat_frames=[
+                {"filter_name": "LP", "total_count": 1},
+                {"filter_name": "LP", "total_count": 1},
+            ]
+        )
+        anchor = datetime(2026, 9, 20, 21, 0, 0)
+        stamp = "%Y-%m-%dT%H:%M:%SZ"
+        rows = [
+            _row(
+                image_type="FLAT",
+                filter_name="LP",
+                target="Calibration pool",
+                file_path=f"/tmp/pool/flat-{index}.fits",
+                exposure_start=anchor.strftime(stamp),
+            )
+            for index in range(3)
+        ]
+
+        first, second = allocate_group_rows(
+            plan, rows, "FLAT", max_age_days=7, session_start=anchor
+        )
+
+        # Group 1 sees all three but claims only its total; group 2 sees the
+        # two it did not claim, so the surplus still satisfies the ask.
+        self.assertEqual(
+            [row["file_path"] for row in first],
+            [f"/tmp/pool/flat-{index}.fits" for index in range(3)],
+        )
+        self.assertEqual(
+            [row["file_path"] for row in second],
+            [f"/tmp/pool/flat-{index}.fits" for index in range(1, 3)],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
