@@ -366,6 +366,16 @@ class DuplicateFingerprintTest(unittest.TestCase):
         base.update(extra)
         return base
 
+    def _tokens(self, file_path: str) -> tuple[str, ...]:
+        """Parse tokens below the temp root.
+
+        ``tempfile`` generates names containing underscores, which the
+        fingerprint parser reads as delimiters; a random ``_ab12_`` segment
+        in the temporary directory would otherwise become a phantom token.
+        """
+        relative = Path(file_path).relative_to(self.root)
+        return _parsed_plan_tokens("/" + relative.as_posix())
+
     def test_custom_id_alias_conflict_excludes_rows(self):
         """_M31.center_ vs _2026plan_ on one canonical file is a conflict."""
         # Both IDs are schema-valid but fail the legacy alphabetic/hyphen
@@ -393,12 +403,8 @@ class DuplicateFingerprintTest(unittest.TestCase):
             str(self.root / "_2026plan_" / "[M31.center]" / "frame.fits")
         )
 
-        self.assertEqual(
-            _parsed_plan_tokens(first["file_path"]), ("2026plan", "M31.center")
-        )
-        self.assertEqual(
-            _parsed_plan_tokens(second["file_path"]), ("2026plan", "M31.center")
-        )
+        self.assertEqual(self._tokens(first["file_path"]), ("2026plan", "M31.center"))
+        self.assertEqual(self._tokens(second["file_path"]), ("2026plan", "M31.center"))
         unique, diagnostics = deduplicate_imaging_rows([first, second])
 
         self.assertEqual(len(unique), 1)
@@ -412,8 +418,8 @@ class DuplicateFingerprintTest(unittest.TestCase):
         forward = self._alias("_M31.center_2026plan_")
         reverse = self._alias("_2026plan_M31.center_")
 
-        self.assertEqual(_parsed_plan_tokens(forward), ("2026plan", "M31.center"))
-        self.assertEqual(_parsed_plan_tokens(reverse), ("2026plan", "M31.center"))
+        self.assertEqual(self._tokens(forward), ("2026plan", "M31.center"))
+        self.assertEqual(self._tokens(reverse), ("2026plan", "M31.center"))
 
         unique, diagnostics = deduplicate_imaging_rows(
             [self._row(forward), self._row(reverse)]
@@ -430,8 +436,8 @@ class DuplicateFingerprintTest(unittest.TestCase):
         first = self._row(self._alias("_.foo_"))
         second = self._row(self._alias("_.bar_"))
 
-        self.assertEqual(_parsed_plan_tokens(first["file_path"]), (".foo",))
-        self.assertEqual(_parsed_plan_tokens(second["file_path"]), (".bar",))
+        self.assertEqual(self._tokens(first["file_path"]), (".foo",))
+        self.assertEqual(self._tokens(second["file_path"]), (".bar",))
         unique, diagnostics = deduplicate_imaging_rows([first, second])
 
         self.assertEqual(unique, [])
@@ -442,8 +448,8 @@ class DuplicateFingerprintTest(unittest.TestCase):
         first = self._row(self._alias("_-foo_"))
         second = self._row(self._alias("_.bar_"))
 
-        self.assertEqual(_parsed_plan_tokens(first["file_path"]), ("-foo",))
-        self.assertEqual(_parsed_plan_tokens(second["file_path"]), (".bar",))
+        self.assertEqual(self._tokens(first["file_path"]), ("-foo",))
+        self.assertEqual(self._tokens(second["file_path"]), (".bar",))
         unique, diagnostics = deduplicate_imaging_rows([first, second])
 
         self.assertEqual(unique, [])
