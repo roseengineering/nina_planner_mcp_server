@@ -18,7 +18,7 @@
 `imaging.py` is the filesystem ingestion layer for N.I.N.A.'s Session Metadata plugin outputs (`ImageMetaData.csv` and `WeatherData.csv`) and cross-platform path translation. It enforces three core guarantees across the system:
 1. **Pruned Tree Traversal (`_prunable_dir`, `_walk_visible`, `visible_rglob`):** Every directory walk skips hidden dot-directories (`.git`, `.opencode`, `.venv`, `.quarantine`, SMB `.snapshot`, macOS `.Trashes`) and dependency/cache trees (`node_modules`, `__pycache__`) in place, preventing snapshot/quarantine copies from duplicating CSV rows or inflating frame counts, and avoiding symlink cycles (`followlinks=False`).
 2. **Windows-to-Host Drive Rebasing (`windows_to_local`):** Translates Windows drive-rooted paths (`Z:\landing\...`) written by N.I.N.A. onto POSIX/WSL/macOS mount points via `NINA_DRIVE_MOUNT` (defaulting to `/mnt/<drive>`).
-3. **Existence-Gated Frame Attribution (`read_imaging_csv`):** Drops any `ImageMetaData.csv` row whose recorded `file_path` no longer exists on disk (such as frames N.I.N.A. later rejected and renamed to `BAD_<name>`), while optionally returning those dropped rows (`report_dropped=True`) so `nina-archive` and `nina-purge` can distinguish `BAD_` twins from missing files.
+3. **Existence-Gated, Unique-Path Attribution (`read_imaging_csv`):** Drops any row whose recorded `file_path` no longer exists, then deduplicates surviving metadata by `canonical_file_identity` across CSVs and frame types. Identical rows keep the first stable traversal occurrence; conflicting matching or ownership metadata excludes the entire source identity and is returned by the internal detailed reader as a metadata-conflict diagnostic, not as a missing file. `report_dropped=True` still exposes genuinely absent/`BAD_` rows to `nina-archive` and `nina-purge`.
 
 ### Inbound Callers
 
@@ -29,7 +29,7 @@
 | `nina_planner/models/profile.py` | `windows_to_local` (`11`) | `ObservatoryProfile.local_image_save_path` (`128`) translates `self.image_save_path`. |
 | `nina_planner/system_time.py` | `windows_to_local` (`18`) | `get_launcher_paths` (`110`) maps Windows `%TEMP%` into a WSL-local path. |
 | `nina_planner/tools/plans.py` | `_prunable_dir`, `_walk_visible` (`15-18`) | `_count_fits` (`462`) and `audit_plans` (`994`, `1006`) prune hidden/tool dirs during orphan and `BAD_` FITS scans. |
-| `nina_planner/archive.py` | `read_imaging_csv`, `read_weather_rows` (`91`) | `_merge_weather` calls `read_weather_rows` (`260`); `run` calls `read_imaging_csv(root=imaging_root, image_type=None, report_dropped=True)` (`984-985`). |
+| `nina_planner/archive.py` | `_read_imaging_csv_detailed`, `read_weather_rows` | `_merge_weather` calls `read_weather_rows`; `run` consumes active rows, dropped rows, and conflict diagnostics from the detailed reader. |
 | `nina_planner/purge.py` | `_prunable_dir`, `read_imaging_csv` (`107`) | `_classify` calls `_prunable_dir` (`349`); `run` calls `read_imaging_csv(root=root, image_type=None, report_dropped=True)` (`797-798`). |
 
 ### Outbound Imports
@@ -92,8 +92,11 @@
 | [`_read_csv`](#36-_read_csv) | `def` | `106-108` | Reads a UTF-8/BOM CSV file via `csv.DictReader` and converts column keys with `to_snake`. |
 | [`_resolve_image_path`](#37-_resolve_image_path) | `def` | `111-124` | Maps `file_path` via `windows_to_local` and resolves relative paths against candidate `bases`. |
 | [`_resolve_existing_file`](#38-_resolve_existing_file) | `def` | `127-136` | Resolves `file_path` via `_resolve_image_path` and returns it only if `Path(resolved).is_file()` is `True`. |
-| [`_require_root`](#39-_require_root) | `def` | `139-152` | Raises `FileNotFoundError` with an operator hint if `root.is_dir()` is `False`. |
-| [`read_imaging_csv`](#310-read_imaging_csv) | `def` | `155-222` | Walks all visible `ImageMetaData.csv` files under `root`, filters by `image_type`, verifies file existence, and returns attributed rows (plus optional dropped rows). |
+| [`canonical_file_identity`](#39-canonical_file_identity) | `def` | — | Produces a normalized absolute host path identity after Windows mapping and relative-path resolution. |
+| [`deduplicate_imaging_rows`](#310-deduplicate_imaging_rows) | `def` | — | Collapses matching canonical-path rows and returns conflicts with source-path diagnostics. |
+| [`_require_root`](#311-_require_root) | `def` | `139-152` | Raises `FileNotFoundError` with an operator hint if `root.is_dir()` is `False`. |
+| [`_read_imaging_csv_detailed`](#312-_read_imaging_csv_detailed) | `def` | — | Internal archive interface returning `(rows, dropped, diagnostics)`. |
+| [`read_imaging_csv`](#313-read_imaging_csv) | `def` | `155-222` | Walks visible CSVs, verifies file existence, deduplicates unique source identities, and returns attributed rows (plus optional dropped rows). |
 
 ---
 
@@ -379,7 +382,32 @@ def _resolve_existing_file(
 
 ---
 
-### 3.9 `_require_root`
+### 3.9 `canonical_file_identity` and `deduplicate_imaging_rows`
+
+`canonical_file_identity(path, bases=())` applies Windows-to-local mapping and the reader's relative-path resolution, then returns `os.path.normcase(str(Path(path).resolve(strict=False)))`. Identity is path-based: symlink aliases resolve together, distinct directories with the same basename remain distinct, and hard-link paths remain distinct.
+
+`deduplicate_imaging_rows(rows, *, image_type=None)` returns `(unique_rows, diagnostics)`. It compares all recognized frame types before applying the optional type filter. Matching metadata includes type, filter, exposure, normalized UTC capture time, light quality metrics (`hfr`, `hfr_st_dev`, `detected_stars`, `guiding_rms_arc_sec`), and parsed delimited plan tokens. Identical duplicates keep the first stable input row. A disagreement excludes every row for that canonical identity and adds a diagnostic with `source_path`, `identity`, `conflicting_fields`, and a readable `message`. Rows without a usable path have no identity and remain individual rows; progress separately excludes pathless calibration rows.
+
+---
+
+### 3.10 `_read_imaging_csv_detailed`
+
+The archive-facing internal helper has signature:
+
+```python
+def _read_imaging_csv_detailed(
+    root: Path,
+    image_type: str | None = None,
+    *,
+    report_dropped: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+```
+
+It returns active rows, read-time missing/dropped rows, and metadata-conflict diagnostics. This lets archive reporting distinguish a conflict from a file absent at read time or renamed to `BAD_`. The public `read_imaging_csv` remains backward-compatible: it returns either `rows` or `(rows, dropped)` exactly as before.
+
+---
+
+### 3.11 `_require_root`
 
 **Location:** `nina_planner/imaging.py:139-152`
 
@@ -411,12 +439,12 @@ def _require_root(root: Path) -> None:
 
 ---
 
-### 3.10 `read_imaging_csv`
+### 3.13 `read_imaging_csv`
 
 **Location:** `nina_planner/imaging.py:155-222` (overloads at `155-158`, `161-164`; implementation at `167-222`)
 
 #### 1. Purpose & Architectural Role
-Discovers and reads all visible `ImageMetaData.csv` files under `root` in a single pruned directory walk (`visible_rglob`), filters rows by `image_type` (or matches all four `FRAME_TYPES` when `image_type=None`), resolves Windows/relative `file_path` entries against `(csv_dir, parent_dir, root)`, drops rows whose image file no longer exists on disk, and stamps surviving rows with `"frame_type"` and `"source": "image_metadata"`. When `report_dropped=True` (used by `nina-archive` and `nina-purge`), returns `(rows, dropped)` so callers can inspect dropped rows for `BAD_<name>` rejected files or missing frames.
+Discovers visible CSVs in one pruned walk, resolves Windows/relative paths, drops rows whose source file is absent, and deduplicates active metadata by canonical path across CSVs and frame types before applying the requested type filter. It stamps surviving rows with `"frame_type"` and `"source": "image_metadata"`. Conflicting duplicates are excluded, not arbitrarily selected. The public `report_dropped=True` return remains `(rows, dropped)` for compatibility.
 
 #### 2. Signature, Decorators & Inputs
 ```python
@@ -450,64 +478,42 @@ def read_imaging_csv(
 - **When `report_dropped=True`:** Returns `(rows, dropped)` where `dropped` is a `list[dict[str, Any]]` of rows that matched the `image_type` filter and had a non-empty `file_path`, but whose file did not exist on disk. Each dropped row has `"file_path"` rewritten to `_resolve_image_path(raw_path, bases)` (best-effort mapped path without existence requirement) and does **not** have `"frame_type"` or `"source"` added.
 
 #### 4. Step-by-Step Internal Logic
-1. **Validate root exists (`193`):** Calls `_require_root(root)`.
-2. **Initialize accumulators and normalize filter (`194-196`):**
-   - `rows: list[dict[str, Any]] = []` (`194`)
-   - `dropped: list[dict[str, Any]] = []` (`195`)
-   - `image_type_upper = image_type.upper() if image_type is not None else None` (`196`)
-3. **Locate all visible `ImageMetaData.csv` files (`197-200`):**
-   - Loops `for meta_path in visible_rglob(root, "ImageMetaData.csv"):` (`197`).
-   - Computes candidate resolution bases `csv_dir = meta_path.parent`, `parent_dir = csv_dir.parent`, `bases = (csv_dir, parent_dir, root)` (`198-200`).
-4. **Parse and filter each CSV row (`201-219`):**
-   - Loops `for row in _read_csv(meta_path):` (`201`).
-   - Normalizes `row_image_type = (row.get("image_type") or "").upper()` (`202`).
-   - **Type filter (`203-207`):**
-     - If `image_type_upper is None`: skips row if `row_image_type not in _FRAME_TYPES_UPPER` (`203-205`, filtering out e.g. `SNAPSHOT` or blank rows).
-     - Else: skips row if `row_image_type != image_type_upper` (`206-207`).
-   - **Resolve and verify file existence (`208-216`):**
-     - Reads `raw_path = row.get("file_path")` (`208`) and resolves `resolved = _resolve_existing_file(raw_path, bases=bases)` (`209`).
-     - If `raw_path and resolved is None` (`210`, file missing on disk):
-       - If `report_dropped` is `True` (`211`), sets `row["file_path"] = _resolve_image_path(raw_path, bases)` (`212`) and appends `row` to `dropped` (`213`).
-       - Continues to next row (`214`).
-     - If `resolved` is truthy (`215`), updates `row["file_path"] = resolved` (`216`).
-   - **Enrich and keep row (`217-219`):** Sets `row["frame_type"] = row_image_type` (`217`), `row["source"] = "image_metadata"` (`218`), and appends `row` to `rows` (`219`).
-5. **Return result (`220-222`):** Returns `(rows, dropped)` if `report_dropped` (`220-221`), else `rows` (`222`).
+1. **Validate root exists:** Calls `_require_root(root)`.
+2. **Collect and resolve every recognized frame type:** For each visible CSV, resolves every LIGHT/DARK/BIAS/FLAT path against `(csv_dir, parent_dir, root)` and separates rows missing at read time.
+3. **Deduplicate before filtering:** `deduplicate_imaging_rows` compares all frame types; identical rows collapse and conflicting identities are excluded with diagnostics.
+4. **Apply the optional frame-type filter:** The requested type is applied only after duplicate conflict detection, so cross-type conflicts cannot be hidden.
+5. **Return the compatibility shape:** The internal detailed helper returns `(rows, dropped, diagnostics)`; `read_imaging_csv` returns the historic list or `(rows, dropped)` pair.
 
 ```mermaid
 flowchart TD
     A["read_imaging_csv(root, image_type=None, *, report_dropped=False)"] --> B["_require_root(root)"]
-    B --> C["image_type_upper = image_type.upper() if image_type else None"]
-    C --> D["For each meta_path in visible_rglob(root, 'ImageMetaData.csv')"]
-    D --> E["bases = (meta_path.parent, meta_path.parent.parent, root)"]
-    E --> F["For each row in _read_csv(meta_path)"]
-    F --> G{"image_type_upper is None?"}
-    G -- Yes --> H{"row_image_type in _FRAME_TYPES_UPPER?"}
-    G -- No --> I{"row_image_type == image_type_upper?"}
-    H -- No --> F
-    I -- No --> F
-    H -- Yes --> J["raw_path = row.get('file_path')<br/>resolved = _resolve_existing_file(raw_path, bases)"]
-    I -- Yes --> J
-    J --> K{"raw_path and resolved is None?"}
-    K -- Yes (File Missing / BAD_) --> L{"report_dropped?"}
-    L -- Yes --> M["row['file_path'] = _resolve_image_path(raw_path, bases)<br/>dropped.append(row)"]
-    L -- No --> F
-    M --> F
-    K -- No --> N{"resolved is truthy?"}
-    N -- Yes --> O["row['file_path'] = resolved"]
-    N -- No (raw_path empty/None) --> P["Stamp row['frame_type'] & row['source'] = 'image_metadata'<br/>rows.append(row)"]
-    O --> P
-    P --> F
-    D -- Done --> Q{"report_dropped?"}
-    Q -- Yes --> R(["Return (rows, dropped)"])
-    Q -- No --> S(["Return rows"])
+    B --> C["For each visible ImageMetaData.csv"]
+    C --> D["Read every recognized frame type"]
+    D --> E["Resolve path and check file existence"]
+    E --> F{"Missing source file?"}
+    F -- Yes --> G{"report_dropped?"}
+    G -- Yes --> H["Append mapped row to dropped"]
+    G -- No --> I["Exclude from active rows"]
+    F -- No --> J["Stamp resolved path / frame_type / source"]
+    H --> K["Continue CSV traversal"]
+    I --> K
+    J --> K
+    K --> C
+    C -- Done --> L["Deduplicate across frame types by canonical identity"]
+    L --> M["Exclude conflicts; collect path/field diagnostics"]
+    M --> N["Apply optional image_type filter"]
+    N --> O{"report_dropped?"}
+    O -- Yes --> P(["Public: (rows, dropped)<br/>Detailed: (rows, dropped, diagnostics)"])
+    O -- No --> Q(["Return rows"])
 ```
 
 #### 5. Side Effects & I/O
 - Walks visible directories under `root`, reads every discovered `ImageMetaData.csv`, and calls `Path.is_file()` on every matching row's `file_path`.
 
 #### 6. Error Handling & Edge Cases
-- **Rows with empty or missing `file_path` (`raw_path` is `""` or `None`):** Notice line `210` checks `if raw_path and resolved is None:`. When `raw_path` is empty/absent (common in synthetic unit test fixtures for calibration rows that only test duration/filter/timestamp matching), the row is **not** dropped—it proceeds to lines `217-219` and is included in `rows`! Downstream light attribution (`progress._light_target_matches`) still requires a non-empty `file_path` with the plan token, while calibration rows without `file_path` can still be matched in unit tests.
+- **Rows with empty or missing `file_path`:** They have no canonical identity. Lights cannot match without a path token, and calibration progress excludes pathless rows because they cannot be selected for copying.
+- **Duplicate/conflicting paths:** Identical matching metadata collapses to the first stable row. Differences in matching fields, light-quality values, or parsed plan tokens exclude that identity and produce a metadata-conflict diagnostic; this is not a gone-file classification.
 - **`BAD_` renamed files:** When N.I.N.A. marks a frame bad on disk, it renames `frame.fits` $\rightarrow$ `BAD_frame.fits` without updating `ImageMetaData.csv`. `_resolve_existing_file` returns `None`, so the rejected frame is automatically excluded from `rows` and placed in `dropped` when `report_dropped=True`.
 
 #### 7. Complexity & Risk Notes
-- **Time Complexity:** $O(D + M \times |bases|)$ where $D$ is visible directory entries under `root`, $M$ is total CSV rows matching `image_type`, and $|bases| = 3$. Single-walk design (`image_type=None`) avoids scanning the directory tree 4 separate times.
+- **Time Complexity:** $O(D + M \times |bases|)$ where $D$ is visible directory entries under `root`, $M$ is all recognized CSV rows, and $|bases| = 3$. Single-walk design avoids scanning the directory tree separately for each frame type.

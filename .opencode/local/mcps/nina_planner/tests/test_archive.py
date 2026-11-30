@@ -21,8 +21,10 @@ import csv
 import hashlib
 import io
 import json
+import shutil
 import tempfile
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -248,9 +250,86 @@ class ArchiveBase(unittest.TestCase):
             return []
         return [line for line in index.read_text().splitlines() if line.strip()]
 
+    @staticmethod
+    def path_snapshot(path: Path):
+        """Byte-preserving snapshot of one file or a directory tree."""
+        if not path.exists():
+            return None
+        if path.is_file():
+            return path.read_bytes()
+        return {
+            child.relative_to(path).as_posix(): (
+                child.is_dir(),
+                child.read_bytes() if child.is_file() else None,
+            )
+            for child in sorted(path.rglob("*"))
+        }
+
 
 class ArchiveHappyPathTest(ArchiveBase):
     """A complete plan archives with structure, sidecars, and manifest."""
+
+    def test_explicit_external_selection_uses_unselected_project_collision(self):
+        """Inventory includes the project, while only the named plan archives."""
+        mosaic_id = "plan-archive123"
+        collision_id = f"{mosaic_id}-1"
+        mosaic = _plan(
+            plan_id=mosaic_id,
+            target="Mosaic",
+            pointings=[
+                {"ra_hours": 0.71, "dec_deg": 41.27},
+                {"ra_hours": 0.72, "dec_deg": 41.28},
+            ],
+            light_frames=[
+                {"filter_name": "L", "exposure_time_seconds": 60.0, "total_count": 1}
+            ],
+        )
+        self.write_plan(
+            _plan(plan_id=collision_id, target="Collision"), "collision.json"
+        )
+        external_dir = self.proj.parent / "external"
+        external_dir.mkdir()
+        external_plan = external_dir / "selected.json"
+        external_plan.write_text(mosaic.model_dump_json(indent=2), encoding="utf-8")
+
+        pane_one = self.root / f"Mosaic _{collision_id}_" / "2026-09-20" / "LIGHT"
+        pane_two = self.root / f"Mosaic _{mosaic_id}-2_" / "2026-09-20" / "LIGHT"
+        pane_one.mkdir(parents=True)
+        pane_two.mkdir(parents=True)
+        ambiguous_frame = pane_one / "ambiguous.fits.fz"
+        owned_frame = pane_two / "owned.fits.fz"
+        ambiguous_frame.write_bytes(b"ambiguous")
+        owned_frame.write_bytes(b"owned")
+        self.write_metadata(
+            "LIGHT",
+            [
+                {
+                    "ImageType": "LIGHT",
+                    "FilePath": str(ambiguous_frame),
+                    "FilterName": "L",
+                    "Duration": "60.0",
+                    "ExposureStartUTC": "2026-09-21T01:00:00Z",
+                },
+                {
+                    "ImageType": "LIGHT",
+                    "FilePath": str(owned_frame),
+                    "FilterName": "L",
+                    "Duration": "60.0",
+                    "ExposureStartUTC": "2026-09-21T01:00:00Z",
+                },
+            ],
+        )
+
+        code, _out, err = self.run_cli("--all", str(external_plan))
+
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.folders()), 1, "explicit scope archives one plan")
+        manifest_path = self.dest / self.folders()[0] / archive_mod._MANIFEST_NAME
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["plan_id"], mosaic_id)
+        self.assertEqual(
+            [entry["source"] for entry in manifest["files"]], [str(owned_frame)]
+        )
 
     def test_complete_plan_archived_with_structure_and_sidecars(self):
         """A complete plan archives every credited frame with sidecars and manifest."""
@@ -295,6 +374,34 @@ class ArchiveHappyPathTest(ArchiveBase):
         self.assertEqual(manifest["plan_id"], "plan-abc123")
         self.assertEqual(manifest["target"], "M31")
         self.assertTrue(manifest["complete"])
+        self.assertEqual(
+            manifest["archive_integrity"],
+            {
+                "status": "verified",
+                "selected_source_count": 50,
+                "copied_source_count": 50,
+                "unverified_source_count": 0,
+            },
+        )
+        self.assertIn("50 distinct source(s) selected, 50 copied+verified", out)
+        self.assertEqual(manifest["eligibility"]["policy"], "shared_calibration_pool")
+        self.assertFalse(manifest["eligibility"]["override_applied"])
+        self.assertIsNone(manifest["eligibility"]["override_flag"])
+        [pointing] = manifest["eligibility"]["pointings"]
+        self.assertEqual(pointing["pointing_index"], 1)
+        self.assertEqual(pointing["label"], "M31 core")
+        dark = next(g for g in pointing["groups"] if g["frame_type"] == "dark")
+        self.assertEqual(
+            {
+                key: dark[key]
+                for key in ("expected", "acquired", "deficit", "remaining")
+            },
+            {"expected": 10, "acquired": 10, "deficit": 0, "remaining": 0},
+        )
+        self.assertEqual(dark["verdict"], "complete")
+        self.assertEqual(dark["own_token_acquired"], 10)
+        self.assertEqual(dark["shared_pool_acquired"], 0)
+        self.assertEqual(dark["unknown_source_acquired"], 0)
         self.assertEqual(manifest["counts"]["light"]["expected"], 20)
         self.assertEqual(manifest["counts"]["light"]["archived"], 20)
         self.assertEqual(manifest["counts"]["flat"]["archived"], 10)
@@ -602,6 +709,33 @@ class ArchiveGateTest(ArchiveBase):
         self.assertIn("incomplete", out)
         self.assertIn("12/20", out)  # LIGHT acquired/expected in the reason
 
+    def test_force_does_not_bypass_incomplete_gate(self):
+        """--force rebuilds an archive only after acquisition eligibility passes."""
+        self.seed_full(light_count=20, write_light_files=12)
+
+        code, out, err = self.run_cli("--force", "--explain-progress")
+
+        self.assertEqual(code, 1, err)
+        self.assertIn("decision=skip_incomplete", out)
+        self.assertEqual(self.folders(), [])
+
+    def test_incomplete_gate_precedes_existing_destination_in_dry_run(self):
+        """An incomplete plan skips before existing-folder/force decisions."""
+        plan = self.seed_full(light_count=20, write_light_files=12)
+        folder = archive_mod._folder_name(self.proj / "m31.json", plan)
+        final = self.dest / folder
+        final.mkdir(parents=True)
+        (final / "marker.txt").write_text("existing", encoding="utf-8")
+        before = (final / "marker.txt").read_bytes()
+
+        code, out, err = self.run_cli("--dry-run", "--force", "--explain-progress")
+
+        self.assertEqual(code, 1, err)
+        self.assertIn("decision=skip_incomplete", out)
+        self.assertNotIn("rebuild_with_force", out)
+        self.assertEqual((final / "marker.txt").read_bytes(), before)
+        self.assertEqual(self.index_lines(), [])
+
     def test_all_flag_forces_incomplete_plan_with_warning(self):
         """The --all flag forces an incomplete plan in, flagged incomplete."""
         self.seed_full(light_count=20, write_light_files=12)
@@ -614,9 +748,51 @@ class ArchiveGateTest(ArchiveBase):
             (self.dest / self.folders()[0] / archive_mod._MANIFEST_NAME).read_text()
         )
         self.assertFalse(manifest["complete"])
+        self.assertTrue(manifest["eligibility"]["override_applied"])
+        self.assertEqual(manifest["eligibility"]["override_flag"], "--all")
         self.assertTrue(any("incomplete" in w for w in manifest["warnings"]))
         self.assertTrue(
             any("LIGHT: 12 archived of 20" in w for w in manifest["warnings"])
+        )
+        self.assertIn("stage_with_all_override", out)
+
+    def test_duplicate_metadata_path_counts_and_archives_once(self):
+        """Repeated rows for one dark source cannot fill a two-frame group."""
+        plan = _plan(
+            light_frames=[
+                {"filter_name": "L", "exposure_time_seconds": 60.0, "total_count": 1}
+            ],
+            flat_frames=[{"filter_name": "L", "total_count": 1}],
+            dark_frames=[{"exposure_time_seconds": 60.0, "total_count": 2}],
+            bias_frames=[{"total_count": 1}],
+        )
+        self.seed_full(
+            plan=plan, light_count=1, flat_count=1, dark_count=1, bias_count=1
+        )
+        dark_row = self.csv_rows()["DARK"][0]
+        self.write_metadata("DARK", [dark_row, dict(dark_row)])
+
+        code, out, err = self.run_cli("--explain-progress")
+
+        self.assertEqual(code, 1, err)
+        self.assertIn("DARK group 1: expected=2 acquired=1", out)
+        self.assertIn("decision=skip_incomplete", out)
+        self.assertEqual(self.folders(), [])
+
+        code, out, err = self.run_cli("--all", "--explain-progress")
+
+        self.assertEqual(code, 0, err)
+        self.assertIn("decision=stage_with_all_override", out)
+        base = self.dest / self.folders()[0]
+        manifest = json.loads((base / archive_mod._MANIFEST_NAME).read_text())
+        self.assertEqual(manifest["counts"]["dark"]["acquired"], 1)
+        self.assertEqual(manifest["counts"]["dark"]["archived"], 1)
+        self.assertEqual(len([path for path in (base / "darks").glob("*.fits")]), 1)
+        self.assertEqual(manifest["archive_integrity"]["selected_source_count"], 4)
+        self.assertEqual(manifest["archive_integrity"]["copied_source_count"], 4)
+        self.assertEqual(
+            len([item for item in manifest["files"] if item["type"] == "DARK"]),
+            1,
         )
 
     def test_never_shot_plan_never_archives(self):
@@ -662,6 +838,68 @@ class ArchiveGateTest(ArchiveBase):
         )
         self.assertFalse(manifest["complete"])
         self.assertTrue(any("incomplete" in w for w in manifest["warnings"]))
+        incomplete_warning = next(
+            warning
+            for warning in manifest["warnings"]
+            if warning.startswith("archived with --all while incomplete:")
+        )
+        self.assertIn(
+            "DARK group 1 deficit=10 (expired_with_deficit)", incomplete_warning
+        )
+        self.assertNotIn("remaining counts were nonzero", incomplete_warning)
+
+    def test_all_warning_describes_open_and_expired_deficits(self):
+        """The --all warning distinguishes open-window and expired deficits."""
+        plan = _plan(
+            pointings=[
+                {"ra_hours": 0.71, "dec_deg": 41.27, "label": "M31 West"},
+                {"ra_hours": 0.72, "dec_deg": 41.28, "label": "M31 East"},
+            ],
+            light_frames=[
+                {"filter_name": "L", "exposure_time_seconds": 60.0, "total_count": 2}
+            ],
+            flat_frames=[{"filter_name": "L", "total_count": 1}],
+            dark_frames=[{"exposure_time_seconds": 60.0, "total_count": 1}],
+            bias_frames=[{"total_count": 1}],
+        )
+        self.write_plan(plan)
+        now = datetime.now(UTC).replace(microsecond=0)
+        light_rows = []
+        for index, captured_at in (
+            (1, now - timedelta(days=1)),
+            (2, now - timedelta(days=30)),
+        ):
+            self.token_dir = f"M31_plan-abc123-{index}_"
+            date = captured_at.date().isoformat()
+            name = f"{date}_L__60.00s_pane{index}.fits"
+            path = self.frame("LIGHT", name, date=date)
+            light_rows.append(
+                {
+                    "ImageType": "LIGHT",
+                    "FilePath": str(path),
+                    "FilterName": "L",
+                    "Duration": "60.0",
+                    "ExposureStartUTC": captured_at.isoformat(),
+                }
+            )
+            self.write_metadata("LIGHT", [light_rows[-1]], date=date)
+
+        code, _out, err = self.run_cli("--all")
+
+        self.assertEqual(code, 0, err)
+        manifest = json.loads(
+            (self.dest / self.folders()[0] / archive_mod._MANIFEST_NAME).read_text()
+        )
+        incomplete_warning = next(
+            warning
+            for warning in manifest["warnings"]
+            if warning.startswith("archived with --all while incomplete:")
+        )
+        self.assertIn("P1 DARK group 1 deficit=1 (incomplete)", incomplete_warning)
+        self.assertIn(
+            "P2 DARK group 1 deficit=1 (expired_with_deficit)", incomplete_warning
+        )
+        self.assertNotIn("remaining", incomplete_warning)
 
     def test_dry_run_writes_nothing(self):
         """A dry run reports what it would archive and writes nothing."""
@@ -674,6 +912,225 @@ class ArchiveGateTest(ArchiveBase):
         self.assertIn("nothing written", out)
         self.assertFalse(self.dest.exists())
         self.assertEqual(self.index_lines(), [])
+
+    def test_all_dry_run_reports_override_without_staging(self):
+        """--all dry-run previews the override but writes no archive."""
+        self.seed_full(light_count=20, write_light_files=12)
+
+        code, out, err = self.run_cli("--all", "--dry-run", "--explain-progress")
+
+        self.assertEqual(code, 0, err)
+        self.assertIn("decision=stage_with_all_override", out)
+        self.assertIn("natural completion=incomplete", out)
+        self.assertIn("distinct source(s) selected for copy", out)
+        self.assertIn("nothing written", out)
+        self.assertFalse(self.dest.exists())
+        self.assertEqual(self.index_lines(), [])
+
+    def test_pathless_calibration_rows_do_not_satisfy_or_archive(self):
+        """Pathless calibration metadata cannot credit a group or be staged."""
+        plan = _plan(
+            light_frames=[
+                {"filter_name": "L", "exposure_time_seconds": 60.0, "total_count": 1}
+            ],
+            flat_frames=[{"filter_name": "L", "total_count": 1}],
+            dark_frames=[{"exposure_time_seconds": 60.0, "total_count": 1}],
+            bias_frames=[{"total_count": 1}],
+        )
+        self.seed_full(
+            plan=plan, light_count=1, flat_count=0, dark_count=0, bias_count=0
+        )
+        self.write_metadata(
+            "FLAT",
+            [
+                {
+                    "ImageType": "FLAT",
+                    "FilePath": "",
+                    "FilterName": "L",
+                    "Duration": "2.0",
+                    "ExposureStartUTC": "2026-09-21T02:00:00Z",
+                }
+            ],
+        )
+        self.write_metadata(
+            "DARK",
+            [
+                {
+                    "ImageType": "DARK",
+                    "FilePath": "",
+                    "Duration": "60.0",
+                    "ExposureStartUTC": "2026-09-21T03:00:00Z",
+                }
+            ],
+        )
+        self.write_metadata(
+            "BIAS",
+            [
+                {
+                    "ImageType": "BIAS",
+                    "FilePath": "",
+                    "Duration": "0.0",
+                    "ExposureStartUTC": "2026-09-21T03:30:00Z",
+                }
+            ],
+        )
+
+        code, out, err = self.run_cli("--explain-progress")
+
+        self.assertEqual(code, 1, err)
+        self.assertIn("decision=skip_incomplete", out)
+        self.assertIn("FLAT group 1: expected=1 acquired=0", out)
+        self.assertIn("DARK group 1: expected=1 acquired=0", out)
+        self.assertIn("BIAS group 1: expected=1 acquired=0", out)
+        self.assertEqual(self.folders(), [])
+
+
+class ArchiveEligibilityExplanationTest(ArchiveBase):
+    """The CLI report exposes the same detailed progress used for the gate."""
+
+    def test_shared_pool_credit_is_explained_and_stages_by_default(self):
+        """Matching pool rows satisfy calibration groups with zero owned rows."""
+        plan = _plan(
+            light_frames=[
+                {"filter_name": "L", "exposure_time_seconds": 60.0, "total_count": 1}
+            ],
+            flat_frames=[{"filter_name": "L", "total_count": 1}],
+            dark_frames=[{"exposure_time_seconds": 60.0, "total_count": 1}],
+            bias_frames=[{"total_count": 1}],
+        )
+        self.seed_full(
+            plan=plan, light_count=1, flat_count=1, dark_count=1, bias_count=1
+        )
+        for image_type in ("FLAT", "DARK", "BIAS"):
+            rows = self.csv_rows()[image_type]
+            for row in rows:
+                old = Path(row["FilePath"])
+                shared = (
+                    self.root
+                    / "POOL_plan-shared999_"
+                    / "2026-09-20"
+                    / image_type
+                    / old.name
+                )
+                shared.parent.mkdir(parents=True, exist_ok=True)
+                old.rename(shared)
+                row["FilePath"] = str(shared)
+            self.write_metadata(image_type, rows)
+
+        code, out, err = self.run_cli("--explain-progress")
+
+        self.assertEqual(code, 0, err)
+        self.assertIn("natural completion=complete", out)
+        self.assertIn("decision=stage", out)
+        self.assertIn("own_token_acquired=0 shared_pool_acquired=1", out)
+        manifest = json.loads(
+            (self.dest / self.folders()[0] / archive_mod._MANIFEST_NAME).read_text()
+        )
+        base = self.dest / self.folders()[0]
+        shared_darks = list((base / "darks").glob("*.fits"))
+        self.assertEqual(len(shared_darks), 1)
+        dark_entry = next(
+            entry for entry in manifest["files"] if entry["type"] == "DARK"
+        )
+        self.assertIn("POOL_plan-shared999_", dark_entry["source"])
+        self.assertEqual(manifest["archive_integrity"]["selected_source_count"], 4)
+        self.assertEqual(manifest["archive_integrity"]["copied_source_count"], 4)
+        self.assertIn("4 distinct source(s) selected, 4 copied+verified", out)
+        for group in manifest["eligibility"]["pointings"][0]["groups"]:
+            if group["frame_type"] != "light":
+                self.assertEqual(group["own_token_acquired"], 0)
+                self.assertEqual(group["shared_pool_acquired"], 1)
+                self.assertEqual(group["unknown_source_acquired"], 0)
+
+    def test_mosaic_explains_every_pointing_and_gates_on_each_window(self):
+        """A later mosaic pane's expired deficits block the all-pointings gate."""
+        plan = _plan(
+            pointings=[
+                {"ra_hours": 0.71, "dec_deg": 41.27, "label": "M31 West"},
+                {"ra_hours": 0.72, "dec_deg": 41.28, "label": "M31 East"},
+            ],
+            light_frames=[
+                {"filter_name": "L", "exposure_time_seconds": 60.0, "total_count": 1}
+            ],
+            flat_frames=[{"filter_name": "L", "total_count": 1}],
+            dark_frames=[{"exposure_time_seconds": 60.0, "total_count": 1}],
+            bias_frames=[{"total_count": 1}],
+        )
+        self.write_plan(plan)
+        light_rows = []
+        for index, date, timestamp in (
+            (1, "2026-09-20", "2026-09-20T21:00:00Z"),
+            (2, "2026-10-25", "2026-10-25T21:00:00Z"),
+        ):
+            name = f"{date}_L__60.00s_pane{index}.fits"
+            path = self.root / f"M31_plan-abc123-{index}_" / date / "LIGHT" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"light")
+            light_rows.append(
+                {
+                    "ImageType": "LIGHT",
+                    "FilePath": str(path),
+                    "FilterName": "L",
+                    "Duration": "60.0",
+                    "ExposureStartUTC": timestamp,
+                }
+            )
+        self.write_metadata("LIGHT", light_rows)
+
+        calibration_rows = []
+        for image_type, name, duration, filter_name, timestamp in (
+            ("FLAT", "flat.fits", "2.0", "L", "2026-09-20T22:00:00Z"),
+            ("DARK", "dark_60.00s.fits", "60.0", "", "2026-09-20T23:00:00Z"),
+            ("BIAS", "bias.fits", "0.0", "", "2026-09-20T23:30:00Z"),
+        ):
+            path = self.root / "POOL_plan-shared999_" / "2026-09-20" / image_type / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"calibration")
+            row = {
+                "ImageType": image_type,
+                "FilePath": str(path),
+                "Duration": duration,
+                "ExposureStartUTC": timestamp,
+            }
+            if filter_name:
+                row["FilterName"] = filter_name
+            calibration_rows.append(row)
+        for image_type in ("FLAT", "DARK", "BIAS"):
+            self.write_metadata(
+                image_type,
+                [row for row in calibration_rows if row["ImageType"] == image_type],
+            )
+
+        code, out, err = self.run_cli("--explain-progress")
+
+        self.assertEqual(code, 1, err)
+        self.assertIn("decision=skip_incomplete", out)
+        self.assertIn("pointing 1 'M31 West': natural completion=complete", out)
+        self.assertIn("pointing 2 'M31 East': natural completion=incomplete", out)
+        dark_lines = [line for line in out.splitlines() if "DARK group 1:" in line]
+        self.assertEqual(len(dark_lines), 2)
+        self.assertNotEqual(
+            dark_lines[0].split("window_end=")[1].split()[0],
+            dark_lines[1].split("window_end=")[1].split()[0],
+        )
+        self.assertIn("verdict=complete", dark_lines[0])
+        self.assertIn("verdict=expired_with_deficit", dark_lines[1])
+        self.assertEqual(self.folders(), [])
+
+        # The explicit acquisition override stages the same facts honestly.
+        code, out, err = self.run_cli("--all", "--explain-progress")
+        self.assertEqual(code, 0, err)
+        self.assertIn("decision=stage_with_all_override", out)
+        manifest = json.loads(
+            (self.dest / self.folders()[0] / archive_mod._MANIFEST_NAME).read_text()
+        )
+        self.assertFalse(manifest["complete"])
+        self.assertTrue(manifest["eligibility"]["override_applied"])
+        self.assertEqual(len(manifest["eligibility"]["pointings"]), 2)
+        self.assertEqual(
+            manifest["eligibility"]["pointings"][1]["groups"][2]["verdict"],
+            "expired_with_deficit",
+        )
 
 
 class ArchiveIdempotencyTest(ArchiveBase):
@@ -695,6 +1152,56 @@ class ArchiveIdempotencyTest(ArchiveBase):
         self.assertEqual(code3, 0)
         self.assertEqual(len(self.index_lines()), 2)
 
+    def test_dry_run_predicts_recovery_states_without_mutating(self):
+        """Dry-run labels all recovery states and preserves every destination byte."""
+        self.seed_full()
+        captured_at = datetime.now(UTC).replace(microsecond=0).isoformat()
+        for image_type, rows in self.csv_rows().items():
+            for row in rows:
+                row["ExposureStartUTC"] = captured_at
+            self.write_metadata(image_type, rows)
+        self.assertEqual(self.run_cli()[0], 0)
+        folder = self.folders()[0]
+        final = self.dest / folder
+        previous = self.dest / f".{folder}.replaced"
+        index = self.dest / archive_mod._INDEX_NAME
+
+        def assert_dry_decision(expected: str, *, force: bool) -> None:
+            before_final = self.path_snapshot(final)
+            before_previous = self.path_snapshot(previous)
+            before_index = index.read_bytes()
+            options = ["--dry-run", "--explain-progress"]
+            if force:
+                options.append("--force")
+            code, out, err = self.run_cli(*options)
+            self.assertEqual(code, 0, err)
+            self.assertIn(f"decision={expected}", out)
+            self.assertEqual(self.path_snapshot(final), before_final)
+            self.assertEqual(self.path_snapshot(previous), before_previous)
+            self.assertEqual(index.read_bytes(), before_index)
+
+        # Final only.
+        assert_dry_decision("already_archived", force=False)
+        assert_dry_decision("rebuild_with_force", force=True)
+
+        # Replaced only: live recovery would restore it, but dry-run is read-only.
+        final.rename(previous)
+        assert_dry_decision("already_archived", force=False)
+        assert_dry_decision("rebuild_with_force", force=True)
+
+        # Both: the final is authoritative; recovery would remove the sibling.
+        previous.rename(final)
+        previous.mkdir()
+        (previous / "stale.txt").write_text("stale backup", encoding="utf-8")
+        assert_dry_decision("already_archived", force=False)
+        assert_dry_decision("rebuild_with_force", force=True)
+
+        # Neither: --force does not change a staging decision for an absent archive.
+        shutil.rmtree(final)
+        shutil.rmtree(previous)
+        assert_dry_decision("stage", force=False)
+        assert_dry_decision("stage", force=True)
+
     def test_failed_forced_rebuild_keeps_previous_archive(self):
         """A forced rebuild whose commit rename fails leaves the old archive intact."""
         self.seed_full()
@@ -715,6 +1222,35 @@ class ArchiveIdempotencyTest(ArchiveBase):
         self.assertEqual(code, 1)
         self.assertEqual(sorted(p.name for p in folder.rglob("*")), before)
         self.assertEqual(list(self.dest.glob(".*.replaced")), [])
+
+    def test_copy_exception_after_source_check_preserves_forced_archive(self):
+        """A post-check copy failure preserves the old forced archive."""
+        self.seed_full()
+        self.assertEqual(self.run_cli("--all")[0], 0)
+        folder = self.dest / self.folders()[0]
+        before_archive = self.path_snapshot(folder)
+        index = self.dest / archive_mod._INDEX_NAME
+        before_index = index.read_bytes()
+        failed_sources: list[Path] = []
+
+        def fail_after_existence_check(src, _dst, *, checksum):
+            self.assertTrue(Path(src).is_file())
+            failed_sources.append(Path(src))
+            raise OSError("copy failed after source check")
+
+        with mock.patch.object(
+            archive_mod, "_copy_file", side_effect=fail_after_existence_check
+        ):
+            code, _out, err = self.run_cli("--all", "--force")
+
+        self.assertEqual(code, 1)
+        self.assertEqual(len(failed_sources), 1)
+        self.assertIn(str(failed_sources[0]), err)
+        self.assertIn("copy failed after source check", err)
+        self.assertEqual(self.path_snapshot(folder), before_archive)
+        self.assertEqual(index.read_bytes(), before_index)
+        self.assertFalse((self.dest / f".{folder.name}.partial").exists())
+        self.assertFalse((self.dest / f".{folder.name}.replaced").exists())
 
     def test_stranded_replaced_restored_before_skip_decision(self):
         """A .replaced left by an interrupted swap is restored, then skipped."""
@@ -1185,7 +1721,7 @@ class ArchiveErrorPathTest(ArchiveBase):
             "dark": [],
             "bias": [],
         }
-        with self.assertRaisesRegex(archive_mod.ArchiveError, "could be copied"):
+        with self.assertRaisesRegex(archive_mod.ArchiveError, "vanished before copy"):
             archive_mod._archive_one(
                 plan_file,
                 plan,
@@ -1209,14 +1745,11 @@ class ArchiveErrorPathTest(ArchiveBase):
         self.assertFalse(any(p.name.startswith(".") for p in self.dest.iterdir()))
         self.assertEqual(self.index_lines(), [])
 
-    def test_frame_vanishing_before_copy_is_skipped_and_reported(self):
-        # A file that disappears between the metadata read and the copy is
-        # SKIPPED: the rest of the archive commits, the manifest records the
-        # miss with a warning, counts reflect what shipped, and the run says
-        # so — losing one frame must not lose the archive.  (Rows already
-        # missing at read time never reach here: read_imaging_csv drops
-        # them, which is also how BAD_ rejects stay out of selection.)
-        """A frame vanishing before copy is skipped, reported, and not fatal."""
+    def test_frame_vanishing_before_copy_fails_without_committing(self):
+        # A file that disappears between the metadata read and the copy must
+        # fail the plan transaction: neither a final folder nor an index
+        # record can claim the selected set was fully copied.
+        """A vanished selected frame fails the archive and cleans staging."""
         plan = _plan(
             light_frames=[
                 {"filter_name": "L", "exposure_time_seconds": 60.0, "total_count": 3}
@@ -1241,21 +1774,53 @@ class ArchiveErrorPathTest(ArchiveBase):
         with mock.patch.object(archive_mod, "_select_frames", side_effect=inject):
             code, out, err = self.run_cli()
 
-        self.assertEqual(code, 0, err)
-        self.assertIn("missing on disk", out)  # the ⚠ line
-        base = self.dest / self.folders()[0]
-        manifest = json.loads((base / archive_mod._MANIFEST_NAME).read_text())
-        self.assertEqual(manifest["missing"], [{"type": "LIGHT", "source": vanished}])
-        self.assertTrue(any("missing on disk" in w for w in manifest["warnings"]))
-        # counts.archived is what SHIPPED (3), not what was selected (4),
-        # and the sidecar lists only shipped rows.
-        self.assertEqual(manifest["counts"]["light"]["archived"], 3)
-        self.assertEqual(manifest["file_count"], 9)  # 3 + 2 + 2 + 2
-        lights = [p for p in (base / "lights").iterdir() if p.suffix == ".fits"]
-        self.assertEqual(len(lights), 3)
-        with (base / "lights" / "ImageMetaData.csv").open(newline="") as handle:
-            self.assertEqual(len(list(csv.DictReader(handle))), 3)
-        self.assertEqual(json.loads(self.index_lines()[0])["missing"], 1)
+        self.assertEqual(code, 1)
+        self.assertIn(vanished, err)
+        self.assertEqual(self.folders(), [])
+        self.assertEqual(self.index_lines(), [])
+        self.assertFalse(any(p.name.endswith(".partial") for p in self.dest.iterdir()))
+
+    def test_vanished_dark_fails_even_with_all_and_cleans_staging(self):
+        """The acquisition override never bypasses a vanished dark source."""
+        plan = _plan(
+            light_frames=[
+                {"filter_name": "L", "exposure_time_seconds": 60.0, "total_count": 3}
+            ],
+            flat_frames=[{"filter_name": "L", "total_count": 2}],
+            dark_frames=[{"exposure_time_seconds": 60.0, "total_count": 2}],
+            bias_frames=[{"total_count": 2}],
+        )
+        self.seed_full(
+            plan=plan,
+            light_count=3,
+            write_light_files=2,
+            flat_count=2,
+            dark_count=2,
+            bias_count=2,
+        )
+        vanished = str(
+            self.root
+            / "M31_plan-abc123_"
+            / "2026-09-20"
+            / "DARK"
+            / "vanished_dark.fits"
+        )
+        original = archive_mod._select_frames
+
+        def inject(plan_arg, rows_arg, now_arg):
+            selected = original(plan_arg, rows_arg, now_arg)
+            selected["dark"].append({"file_path": vanished})
+            return selected
+
+        with mock.patch.object(archive_mod, "_select_frames", side_effect=inject):
+            code, _out, err = self.run_cli("--all")
+
+        self.assertEqual(code, 1)
+        self.assertIn(vanished, err)
+        self.assertIn("vanished before copy", err)
+        self.assertEqual(self.folders(), [])
+        self.assertEqual(self.index_lines(), [])
+        self.assertFalse(any(p.name.endswith(".partial") for p in self.dest.iterdir()))
 
     def test_bad_renamed_reject_never_aborts_credits_or_ships(self):
         # NINA rejects a frame by renaming it BAD_<name> while the CSV row
@@ -1374,6 +1939,36 @@ class ArchiveErrorPathTest(ArchiveBase):
                 )
         self.assertFalse(any(p.name.startswith(".") for p in self.dest.iterdir()))
         self.assertEqual(self.folders(), [])
+
+    def test_conflicting_duplicate_is_reported_not_counted_as_gone(self):
+        """Conflicting rows are excluded, diagnosed, and never listed as missing."""
+        plan = _plan(
+            light_frames=[
+                {"filter_name": "L", "exposure_time_seconds": 60.0, "total_count": 1}
+            ],
+            flat_frames=[{"filter_name": "L", "total_count": 1}],
+            dark_frames=[{"exposure_time_seconds": 60.0, "total_count": 1}],
+            bias_frames=[{"total_count": 1}],
+        )
+        self.seed_full(
+            plan=plan, light_count=1, flat_count=1, dark_count=1, bias_count=1
+        )
+        dark_row = self.csv_rows()["DARK"][0]
+        conflicting = dict(dark_row, Duration="61.0")
+        self.write_metadata("DARK", [dark_row, conflicting])
+
+        code, _out, err = self.run_cli("--all")
+
+        self.assertEqual(code, 0, err)
+        self.assertIn("metadata conflict", err)
+        self.assertIn(str(dark_row["FilePath"]), err)
+        self.assertIn("duration", err)
+        manifest = json.loads(
+            (self.dest / self.folders()[0] / archive_mod._MANIFEST_NAME).read_text()
+        )
+        self.assertEqual(manifest["counts"]["dark"]["acquired"], 0)
+        self.assertEqual(manifest["disk"]["gone"], [])
+        self.assertEqual(manifest["missing"], [])
 
     def test_missing_imaging_root_is_an_error_not_empty_archive(self):
         """A missing --imaging-root errors without creating the dest."""
@@ -1588,8 +2183,8 @@ class ArchiveDetailTest(ArchiveBase):
         self.assertEqual(len(lights), 2)
         self.assertTrue(any(name.startswith("same_dup") for name in lights), lights)
 
-    def test_vanishing_junk_frame_is_recorded_under_missing(self):
-        """A divert that vanished before copy lands in manifest.missing."""
+    def test_vanishing_junk_frame_fails_and_cleans_staging(self):
+        """A diverted source that vanished also aborts the whole plan."""
         plan = self.seed_full(light_count=2, flat_count=1, dark_count=1, bias_count=1)
         light = next(
             (self.root / "M31_plan-abc123_" / "2026-09-20" / "LIGHT").glob("*.fits")
@@ -1604,16 +2199,14 @@ class ArchiveDetailTest(ArchiveBase):
             "bias": [],
         }
 
-        self._archive_one(plan, selected, divert=[({"file_path": gone}, "degenerate")])
+        with self.assertRaisesRegex(archive_mod.ArchiveError, gone):
+            self._archive_one(
+                plan, selected, divert=[({"file_path": gone}, "degenerate")]
+            )
 
-        manifest = json.loads(
-            (
-                self.dest
-                / archive_mod._folder_name(self.proj / "m31.json", plan)
-                / archive_mod._MANIFEST_NAME
-            ).read_text()
-        )
-        self.assertIn({"type": "JUNK", "source": gone}, manifest["missing"])
+        self.assertEqual(self.folders(), [])
+        self.assertEqual(self.index_lines(), [])
+        self.assertFalse(any(p.name.endswith(".partial") for p in self.dest.iterdir()))
 
     def test_duplicate_filenames_inside_junk_are_renamed(self):
         """Duplicate junk filenames are renamed with a _dup suffix, both kept."""
@@ -1711,7 +2304,7 @@ class ArchiveDetailTest(ArchiveBase):
         err = io.StringIO()
         with (
             mock.patch(
-                "nina_planner.archive.read_imaging_csv",
+                "nina_planner.archive._read_imaging_csv_detailed",
                 side_effect=FileNotFoundError("ImageMetaData.csv is missing"),
             ),
             contextlib.redirect_stderr(err),

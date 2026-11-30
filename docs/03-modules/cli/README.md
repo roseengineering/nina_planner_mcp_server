@@ -10,8 +10,8 @@ The `nina_planner` package exposes three standalone command-line tools alongside
 
 | CLI Binary | Entrypoint Callable | Source Module | Lines | Core Responsibility |
 |---|---|---|---:|---|
-| **`nina-archive`** | `nina_planner.archive:main` | `.opencode/local/mcps/nina_planner/nina_planner/archive.py` | 1,204 | Copies completed observation plans (light frames, pooled calibration frames, diverted junk frames, joined `WeatherData.csv` + `ImageMetaData.csv` sidecars, verbatim `plan.json`, and `manifest.json` v2) into a portable destination directory (`--dest`, default `./.archive`). |
-| **`nina-purge`** | `nina_planner.purge:main` | `.opencode/local/mcps/nina_planner/nina_planner/purge.py` | 1,091 | Retires archived frames and finished plan files from the N.I.N.A. imaging root in two human-gated stages: `--apply` moves released frame directories into `<imaging-root>/.quarantine/`, and `--purge` permanently deletes quarantined directories and unlinks the original project `plan.json` files. |
+| **`nina-archive`** | `nina_planner.archive:main` | `.opencode/local/mcps/nina_planner/nina_planner/archive.py` | 1,552 | Copies completed observation plans (light frames, pooled calibration frames, diverted junk frames, joined sidecars, verbatim `plan.json`, and a v2 manifest with separate eligibility and verified-copy receipts) into `--dest`. |
+| **`nina-purge`** | `nina_planner.purge:main` | `.opencode/local/mcps/nina_planner/nina_planner/purge.py` | 1,192 | Retires archived frames and finished plan files from the N.I.N.A. imaging root in two human-gated stages: `--apply` moves released frame directories into `<imaging-root>/.quarantine/`, and `--purge` permanently deletes quarantined directories and unlinks the original project `plan.json` files. New archive-integrity receipts are validated before their sources are trusted as preserved; legacy v2 manifests remain readable. |
 | **`nina-pin-id`** | `nina_planner.pin_id:main` | `.opencode/local/mcps/nina_planner/nina_planner/pin_id.py` | 166 | Freezes a plan's content-derived hash ID (`plan-<hex12>`) into its explicit `plan_id` JSON field before the user edits the plan, ensuring frames already captured under `_{plan_id}_` continue to attribute to the edited plan. |
 
 ---
@@ -55,18 +55,19 @@ The three CLI modules and `tools/plans.py` (`audit_plans`, `get_plan_progress`) 
 - A plan with an empty `plan_id` derives a deterministic 12-hex-character ID (`plan-<hex12>`) via `ObservationPlan._base_plan_id()` (`models/plan.py:377-382`) by hashing the plan JSON minus `plan_id`.
 - N.I.N.A. embeds `_{plan_id}_` (or pane-suffixed `_{plan_id}-<N>_`) into every captured light frame path.
 - Editing any field of an unpinned plan changes its derived hash, severing attribution for already-captured frames. Running `nina-pin-id` before editing stamps the derived hash into `plan_id` (`pin_id.py:74-83`), making it immutable across subsequent edits.
-- Both `nina-archive` and `nina-purge` call `archive._select_frames` (`archive.py:347-384`), which delegates to `progress.filter_metadata_rows` (`progress.py:409-475`). Light selection is token-only (all frames carrying the plan's token, regardless of filter/exposure or surplus count), whereas calibration frames (`FLAT`, `DARK`, `BIAS`) are pooled across the imaging root by type+filter, type+exposure, or type alone within `plan.calibration_window_days` of each pointing's session start.
+- Both `nina-archive` and `nina-purge` call `archive._select_frames` (`archive.py:469-507`), which delegates to `progress.filter_metadata_rows` (`progress.py:683-760`). Selection and progress collapse duplicate metadata by canonical source-path identity; distinct paths with the same basename stay distinct. Light selection is exact-token based (all valid frames carrying the plan's token, regardless of filter/exposure or surplus count), whereas calibration frames (`FLAT`, `DARK`, `BIAS`) remain eligible from the shared pool by type+filter, type+exposure, or type alone within `plan.calibration_window_days` of each pointing's session start.
 
 ### 3.2 Completeness Verdict & `--all` Waiver
 - `archive._progress_facts` (`archive.py:306-344`, imported directly by `purge.py:102`) evaluates plan completeness using `progress.plan_progress` and `progress.progress_verdict` (`progress.py:663-687`) across all pointings (`1..len(plan.pointings)`).
-- It checks `acquired_count` vs `total_count` and calibration window state—**never** `remaining_count` (which `plan_progress` zeroes when a calibration window expires).
+- Acquired counts use unique canonical source files and first-fit allocation, not metadata-row occurrences. It checks `acquired_count` vs `total_count` and calibration window state—**never** `remaining_count` (which `plan_progress` zeroes when a calibration window expires).
 - By default, `nina-archive` refuses incomplete plans (`archive.py:1043-1052`). Passing `--all` overrides this gate and records `"complete": false` in `manifest.json` (`archive.py:781`).
+- Incomplete `--all` warnings name groups with positive deficits and their natural verdicts. An expired deficit is reported as `expired_with_deficit` even when its `remaining_count` is zero; mixed open and expired deficits are reported separately.
 - At purge time, `nina-purge` recomputes `_progress_facts` against live rows (`purge.py:916`): a plan releases its claims if and only if its archive gates pass **and** either it is still complete on disk now **or** its `manifest.json` carries the explicit `"complete": false` (`--all`) waiver (`purge.py:915-918`).
 
 ### 3.3 The `junk/` Diversion Invariant & `manifest.json` v2
 - `nina-archive` enforces the invariant that **every live own-token CSV row lands in `manifest.files[]`** (`archive.py:48-51`).
 - Degenerate captures (e.g., 0.00003s `Smart Exposure` darks/lights identified by `progress.is_junk_row`) are stripped from normal type selection by `_without_degenerate` (`archive.py:387-403`).
-- After computing the union of selected frames across **all** loaded plans (`shipped` in Pass 2, `archive.py:1026-1038`), `_divert_frames` (`archive.py:406-441`) collects every remaining live CSV row carrying this plan's base ID token (`path_has_id(path, base_id)`) that no plan selected into a type folder, classifying each as `"degenerate"` or `"uncredited"`.
+- After computing the union of selected canonical file identities across **all** loaded plans (`shipped` in Pass 2), `_divert_frames` collects remaining rows classified as this plan's exact base ID or valid pane token against the loaded-plan inventory. It does not use a broad prefix test: malformed/out-of-range suffixes and ambiguous base-ID/pane-ID collisions are unknown for ownership reporting. The shared calibration pool is unchanged; source ownership does not gate a calibration match.
 - These diverted frames are copied into `<dest>/<folder>/junk/` (`_FOLDER_NAMES["JUNK"]`) and recorded in `manifest.json` (schema `"version": 2`, `archive.py:773`) under both `files[]` (`"type": "JUNK"`, `"frame_type": ...`, `"reason": ...`) and `disk.junk`.
 - Because `nina-purge` builds its `preserved` set from the union of all `manifest.files[].source` paths (`purge.py:293-295`), diverted `junk/` frames automatically read as `preserved(F) = True` and never block a landing directory from being quarantined.
 
@@ -79,6 +80,7 @@ The three CLI modules and `tools/plans.py` (`audit_plans`, `get_plan_progress`) 
 - Both tools also filter out any plan files inside `--dest` during project directory discovery (`not _inside(p, dest)` at `archive.py:959` and `purge.py:823`).
 - `_folder_name` (`archive.py:166-194`) and `_dest_child` (`archive.py:197-215`) guard against `"."` or `".."` plan IDs so `dest / folder` can never resolve to `dest` itself or above it before `shutil.rmtree`.
 - `_archive_one` builds each archive in `<dest>/.<folder>.partial`, moves any existing `<dest>/<folder>` aside to `<dest>/.<folder>.replaced`, renames staging into `<dest>/<folder>`, and removes `.replaced` (`archive.py:798-810`). `_recover_replaced` (`archive.py:218-238`) reconciles interrupted swaps on the next run, and `purge._read_manifests` ignores dot-prefixed directories (`folder.name.startswith(".")`, `purge.py:273`) so half-built staging folders never release frames.
+- Before a live decision, recovery restores a `.replaced`-only archive and removes a stale `.replaced` sibling when the final folder already exists. Dry-run predicts both cases without calling the mutating recovery helper: final-only, replaced-only, and both-present count as existing; neither-present is absent. Eligible existing plans report `already_archived` without `--force` and `rebuild_with_force` with it; incomplete plans report `skip_incomplete` before destination handling. The dry-run leaves final, `.replaced`, and `archive-index.jsonl` unchanged.
 
 ### 3.6 Two-Phase Quarantine (`.quarantine/`) & Three Plan-File Gates
 - `nina-purge` never deletes frames from the live imaging root in one step:
@@ -109,6 +111,50 @@ Written by `archive._archive_one` (`archive.py:765-793`) and read by `purge._rea
   "pointing_count": 1,
   "imaging_root": "/abs/path/to/N.I.N.A",
   "complete": true,
+  "eligibility": {
+    "complete": true,
+    "override_applied": false,
+    "override_flag": null,
+    "policy": "shared_calibration_pool",
+    "pointings": [
+      {
+        "pointing_index": 1,
+        "label": "M15 center",
+        "complete": true,
+        "groups": [
+          {
+            "frame_type": "light",
+            "group_index": 1,
+            "expected": 20,
+            "acquired": 20,
+            "deficit": 0,
+            "remaining": 0,
+            "verdict": "complete"
+          },
+          {
+            "frame_type": "dark",
+            "group_index": 1,
+            "expected": 10,
+            "acquired": 10,
+            "deficit": 0,
+            "remaining": 0,
+            "verdict": "complete",
+            "window_open": true,
+            "window_end": "2026-10-10T12:00:00-04:00",
+            "own_token_acquired": 10,
+            "shared_pool_acquired": 0,
+            "unknown_source_acquired": 0
+          }
+        ]
+      }
+    ]
+  },
+  "archive_integrity": {
+    "status": "verified",
+    "selected_source_count": 66,
+    "copied_source_count": 66,
+    "unverified_source_count": 0
+  },
   "counts": {
     "light": { "expected": 20, "acquired": 20, "archived": 20 },
     "flat":  { "expected": 15, "acquired": 15, "archived": 15 },
@@ -144,9 +190,21 @@ Written by `archive._archive_one` (`archive.py:765-793`) and read by `purge._rea
 }
 ```
 
+The abbreviated `eligibility.pointings[].groups` illustration shows one light
+and one calibration group; actual manifests include every group in every
+pointing. `complete` is the natural shared-pool acquisition verdict;
+`archive_integrity` separately states that every selected canonical source
+was copied and verified. A pooled dark may have no own-plan token but is still
+copied into this plan's `darks/` folder. The v2 `missing` field is retained for
+compatibility with older archives that recorded copy-time disappearances.
+Current archives abort and clean staging if a selected source disappears or
+cannot be copied, so a successfully committed current manifest does not use
+`missing` to describe omitted frames. A row already absent when metadata is
+read is instead classified under `disk.rejected` or `disk.gone`.
+
 ### 4.2 `<dest>/archive-index.jsonl`
-Appended by `archive._archive_one` (`archive.py:820-835`), one JSON line per committed archive folder:
-- Keys: `archived_at`, `plan_id`, `plan_file`, `folder`, `target`, `complete`, `counts`, `file_count`, `junk`, `total_bytes`, `missing` (count), `disk` (`{rejected, gone, not_selected, junk}` integer counts).
+Appended by `archive._archive_one` after the folder commit, one JSON line per committed archive folder:
+- Keys include `archived_at`, `plan_id`, `plan_file`, `folder`, `target`, `complete`, `archive_integrity`, `counts`, `file_count`, `junk`, `total_bytes`, `missing` (count), and `disk` (`{rejected, gone, not_selected, junk}` integer counts).
 
 ### 4.3 `<imaging-root>/purge-index.jsonl`
 Appended by `purge._append_index` (`purge.py:137-139`) across three action types:
@@ -159,8 +217,8 @@ Appended by `purge._append_index` (`purge.py:137-139`) across three action types
 ## 5. Module Documentation Index
 
 1. **[`archive.py` — `nina-archive` Specification](./archive.md)**
-   Complete specification of `ArchiveError` and all 20 functions (`_human_bytes`, `_sha256`, `_inside`, `_looks_like_plan_file`, `_folder_name`, `_dest_child`, `_recover_replaced`, `_merge_weather`, `_write_image_metadata_csv`, `_progress_facts`, `_select_frames`, `_without_degenerate`, `_divert_frames`, `disk_report`, `_copy_file`, `_archive_one`, `_build_parser`, `_resolve_root`, `run`, `main`).
+   Complete specification of `ArchiveError` and all 26 functions (`_using_token_inventory`, `_human_bytes`, `_sha256`, `_inside`, `_looks_like_plan_file`, `_folder_name`, `_dest_child`, `_recover_replaced`, `_merge_weather`, `_write_image_metadata_csv`, `_progress_facts`, `_eligibility_facts`, `_manifest_eligibility`, `_eligibility_decision`, `_print_eligibility`, `_select_frames`, `_without_degenerate`, `_divert_frames`, `disk_report`, `_archive_source_identities`, `_copy_file`, `_archive_one`, `_build_parser`, `_resolve_root`, `run`, `main`).
 2. **[`purge.py` — `nina-purge` Specification](./purge.md)**
-   Complete specification of `PurgeError` and all 18 functions (`_now`, `_norm`, `_append_index`, `_tree_size`, `_unrecorded_count`, `_unique_join`, `_plan_file_gate`, `_resolve_root`, `_idle_state`, `_read_manifests`, `_classify`, `_quarantine`, `_purge_quarantine`, `_quarantine_gates`, `_sweep_plan_files`, `_build_parser`, `run`, `main`).
+   Complete specification of `PurgeError` and all 19 functions (`_now`, `_norm`, `_append_index`, `_tree_size`, `_unrecorded_count`, `_unique_join`, `_plan_file_gate`, `_resolve_root`, `_idle_state`, `_read_manifests`, `_archive_integrity_issue`, `_classify`, `_quarantine`, `_purge_quarantine`, `_quarantine_gates`, `_sweep_plan_files`, `_build_parser`, `run`, `main`).
 3. **[`pin_id.py` — `nina-pin-id` Specification](./pin_id.md)**
    Complete specification of `PinError` and all 5 functions (`_resolve`, `pin_plan_file`, `_build_parser`, `run`, `main`).

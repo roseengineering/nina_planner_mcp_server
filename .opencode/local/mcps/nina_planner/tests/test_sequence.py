@@ -2,7 +2,9 @@
 
 import unittest
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
 from sequence_helpers import build_sequence_lights
 
@@ -2542,6 +2544,54 @@ class BuildSequenceManyTest(unittest.TestCase):
         children = _items(result)[1]["Items"]["$values"]
         self.assertEqual(len(children), 1)
         self.assertIn("DeepSkyObjectContainer", children[0]["$type"])
+
+
+class FullModeInventoryTest(unittest.IsolatedAsyncioTestCase):
+    """Full-mode advisories use collision-aware project/request inventory."""
+
+    async def test_ambiguous_pane_does_not_produce_already_complete_note(self):
+        """A collision is not a completion claim, but an owned pane is."""
+        from nina_planner.tools.sequence import _full_mode_note
+
+        mosaic_id = "plan-sequence123"
+        collision_id = f"{mosaic_id}-1"
+        plan = _plan(
+            plan_id=mosaic_id,
+            pointings=[
+                {"ra_hours": 5.0, "dec_deg": 10.0},
+                {"ra_hours": 5.5, "dec_deg": 10.5},
+            ],
+            light_frames=[
+                {"filter_name": "L", "exposure_time_seconds": 60.0, "total_count": 1}
+            ],
+        )
+        inventory = {mosaic_id: 2, collision_id: 1}
+        now = datetime(2026, 10, 22, tzinfo=UTC)
+        ambiguous = {
+            "image_type": "LIGHT",
+            "file_path": f"/landing/_{collision_id}_/frame.fits.fz",
+            "duration": "60.0",
+            "filter_name": "L",
+            "exposure_start_utc": "2026-10-22T00:00:00Z",
+        }
+        owned = {
+            **ambiguous,
+            "file_path": f"/landing/_{mosaic_id}-2_/frame.fits.fz",
+        }
+
+        with patch(
+            "nina_planner.tools.sequence.metadata.read_metadata",
+            new=AsyncMock(return_value=[ambiguous]),
+        ):
+            ambiguous_note = await _full_mode_note(plan, "light", 1, 1, now, inventory)
+        with patch(
+            "nina_planner.tools.sequence.metadata.read_metadata",
+            new=AsyncMock(return_value=[owned]),
+        ):
+            owned_note = await _full_mode_note(plan, "light", 2, 1, now, inventory)
+
+        self.assertEqual(ambiguous_note, "")
+        self.assertIn("already complete", owned_note)
 
 
 if __name__ == "__main__":

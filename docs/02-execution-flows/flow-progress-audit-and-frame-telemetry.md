@@ -8,8 +8,8 @@
 
 This document traces the four read-side data pipelines that reconcile **what an observation plan requested** against **what N.I.N.A. actually captured**:
 
-1. **Workflow 1 — Metadata Ingestion & Path Resolution (`read_metadata` & `read_imaging_csv`):** How `nina_planner` resolves N.I.N.A.'s active `ImageSavePath` onto the local host filesystem (`windows_to_local`), walks visible subdirectories while pruning hidden/snapshot/quarantine/cache trees (`_prunable_dir`, `_walk_visible`, `visible_rglob`), normalizes `ImageMetaData.csv` rows, verifies file existence on disk (`_resolve_existing_file`), and either drops missing/`BAD_`-renamed files or returns them via `report_dropped=True`.
-2. **Workflow 2 — Single-Plan Progress, Quality Filtering & Calibration Windows (`get_plan_progress`):** How a single observation plan JSON is evaluated per pointing against `ImageMetaData.csv` using delimited attribution tokens (`_light_target_matches`), fail-closed quality gates (`_quality_accepted`), symmetric calibration age windows anchored to the earliest attributed light (`_session_start`, `_within_age`), first-fit occurrence-wise pool claiming (`plan_progress`), and the 3-state completion classifier (`group_verdict`, `progress_verdict`) plus `overshot` warnings.
+1. **Workflow 1 — Metadata Ingestion & Path Resolution (`read_metadata` & `read_imaging_csv`):** How `nina_planner` resolves N.I.N.A.'s active `ImageSavePath` onto the local host filesystem (`windows_to_local`), walks visible subdirectories while pruning hidden/snapshot/quarantine/cache trees (`_prunable_dir`, `_walk_visible`, `visible_rglob`), normalizes `ImageMetaData.csv` rows, verifies file existence (`_resolve_existing_file`), and deduplicates by canonical resolved path across CSVs and frame types. Missing/`BAD_` files remain dropped rows; conflicting matching/ownership metadata is excluded and surfaced separately by the detailed reader.
+2. **Workflow 2 — Single-Plan Progress, Quality Filtering & Calibration Windows (`get_plan_progress`):** How a single observation plan JSON is evaluated per pointing using exact delimited tokens (`_light_target_matches`, `classify_plan_token`), fail-closed quality gates (`_quality_accepted`), symmetric calibration windows anchored to the earliest attributed light (`_session_start`, `_within_age`), first-fit unique-source allocation (`plan_progress`), and the 3-state completion classifier (`group_verdict`, `progress_verdict`) plus `overshot` warnings.
 3. **Workflow 3 — Whole-Project Capture Audit (`audit_plans` & `list_plans`):** How `audit_plans` reconciles every project plan against `ImageMetaData.csv` and the imaging root in a single sweep—using a CSV-driven LEFT JOIN with `never_shot` blind-spot closure (`_never_shot_report`), on-disk `BAD_` reject counting (`_count_fits`), degenerate exposure detection (`_junk_count`, `is_junk_row`), the 7-state row classifier (`_status_for`), actionable `left_to_do` vs. `blocked` work queues, and unclaimed directory `orphans` detection.
 4. **Workflow 4 — Live Frame Telemetry Watchdog (`get_frame_stats`):** How `get_frame_stats` queries N.I.N.A.'s `GET /v2/api/image-history` endpoint for the current frame, normalizes wire keys and ASCOM `NaN` vs. genuine `0` readings through `FrameStats._normalize`, and pairs with `nina-notify`'s `QUALITY-WATCHDOG` wakes and the `frame-quality-diagnostics` skill.
 
@@ -61,7 +61,7 @@ sequenceDiagram
         Img->>Img: bases = (meta_path.parent, meta_path.parent.parent, root) (imaging.py:198-200)
         Img->>FS: _read_csv(meta_path) with encoding="utf-8-sig" & to_snake(k) (imaging.py:106-108, 201)
         loop For each row in CSV (imaging.py:201-219)
-            Img->>Img: Filter row_image_type against image_type_upper or _FRAME_TYPES_UPPER (imaging.py:202-207)
+            Img->>Img: Collect recognized frame types and resolve paths before applying image_type (imaging.py)
             Img->>Img: resolved = _resolve_existing_file(raw_path, bases=bases) (imaging.py:127-136, 209)
             Img->>Img: _resolve_image_path(raw_path, bases) -> windows_to_local(raw_path) (imaging.py:111-124)
             Img->>FS: Path(resolved).is_file() check (imaging.py:122, 134)
@@ -78,7 +78,9 @@ sequenceDiagram
             end
         end
     end
-    Img-->>Thread: Return rows (or (rows, dropped) when report_dropped=True) (imaging.py:220-222)
+    Img->>Img: Deduplicate canonical identities across all types; exclude conflicts with diagnostics
+    Img->>Img: Apply requested image_type after conflict detection
+    Img-->>Thread: Public rows / (rows, dropped); detailed archive read also returns diagnostics
     Thread-->>Meta: rows
     Meta-->>Caller: list[dict[str, Any]]
 ```
@@ -137,19 +139,22 @@ For each row:
    - If `p.is_absolute()`, returns `str(p)` immediately (`lines 118-119`).
    - If `p` is relative, probes `candidate = Path(base) / p` across `bases = (csv_dir, parent_dir, root)` in order and returns the first candidate where `candidate.is_file()` is `True` (`lines 120-123`), falling back to `str(p)` if none exist (`line 124`).
 3. **Existence Gate (`_resolve_existing_file`, `lines 127-136`):** Calls `resolved = _resolve_image_path(file_path, bases)` and returns `resolved` **only if** `resolved and Path(resolved).is_file()` (`lines 134-135`), else `None` (`line 136`).
-4. **Dropping Missing & `BAD_`-Renamed Files vs. `report_dropped=True` (`lines 208-222`):**
+4. **Dropping Missing & `BAD_`-Renamed Files vs. `report_dropped=True`:**
    - When an operator or N.I.N.A. marks a frame as bad on disk, N.I.N.A. renames the file on the filesystem to `BAD_<filename>` while leaving the original pre-rename `FilePath` in `ImageMetaData.csv`.
    - Consequently, `_resolve_existing_file(raw_path, bases=bases)` returns `None` for any `BAD_`-renamed or deleted file (`line 209`).
    - At `lines 210-214`, if `raw_path and resolved is None`:
      - Under the default `report_dropped=False` (`lines 155-158`), the row is silently skipped (`continue`), so no deleted or `BAD_`-rejected frame is ever credited toward plan completion.
      - Under `report_dropped=True` (`lines 161-164`, used by `nina-archive` at `archive.py:984` and `nina-purge` at `purge.py:797`), `read_imaging_csv` rewrites `row["file_path"] = _resolve_image_path(raw_path, bases)` (best-effort mapped local path without requiring file existence) and appends `row` to `dropped` (`lines 211-213`), returning `(rows, dropped)` (`lines 220-221`) so the archive/purge CLIs can check whether `BAD_<name>` exists alongside the missing path or report the frame as genuinely lost.
-   - Surviving rows have `row["file_path"] = resolved` (if `resolved` is truthy), `row["frame_type"] = row_image_type`, and `row["source"] = "image_metadata"` stamped (`lines 215-219`).
+    - Surviving rows have the mapped/resolved `file_path`, `frame_type`, and `source="image_metadata"` stamped.
+5. **Canonical identity, conflict detection, and type filtering:** `canonical_file_identity` resolves the mapped path with `Path.resolve(strict=False)` and host `normcase`. Identical rows for one identity keep the first stable occurrence. A mismatch in frame type, filter, exposure, normalized UTC time, light-quality metrics, or parsed plan tokens excludes the entire identity and yields a diagnostic naming `source_path` and `conflicting_fields`. This diagnosis is not a missing/gone file. Duplicate comparison happens across frame types before the optional type filter.
 
 ---
 
 ## Workflow 2: Single-Plan Progress, Quality Filtering & Calibration Windows (`get_plan_progress`)
 
 `tools.plans.get_plan_progress(file_path)` (`tools/plans.py:202-311`) computes per-pointing light and pooled calibration progress for one observation plan JSON file. Its underlying engine—`progress.plan_progress` (`progress.py:478-631`) and `progress.progress_verdict` (`progress.py:663-687`)—is shared with `load_sequence` (`mode="remaining"`), `audit_plans`, `nina-archive`, `nina-purge`, and `scripts/gen_sequence.py`.
+
+Before counting, `get_plan_progress` builds one token inventory from the project plus the requested plan (including an external request file) and passes it to every pointing's `plan_progress` call. Sequence loading and `gen_sequence.py` similarly pass one project-plus-request inventory to remaining-mode counts and full-mode advisories; a multi-entry request includes every loaded plan. A light token ambiguous between a mosaic pane and another plan is neither credited nor considered by `_session_start` as a calibration-window anchor, so the existing fallback-to-current-time behavior applies when no unambiguous owned light remains. Calibration matchers are still shared-pool: an ambiguous token does not disqualify an otherwise matching calibration row. These inventories do not change the public progress response or request schemas.
 
 ### 2.1 End-to-End Sequence Diagram (`get_plan_progress`)
 
@@ -158,7 +163,7 @@ sequenceDiagram
     autonumber
     participant Agent as MCP Caller / Controller Agent
     participant Tool as tools/plans.py<br/>(get_plan_progress)
-    participant PUtil as plan_utils.py<br/>(load_plan / quality_kwargs)
+    participant PUtil as plan_utils.py<br/>(load_plan / inventory / quality_kwargs)
     participant Plan as models/plan.py<br/>(ObservationPlan)
     participant Meta as metadata.py<br/>(read_metadata)
     participant Prog as progress.py<br/>(plan_progress / progress_verdict)
@@ -172,6 +177,8 @@ sequenceDiagram
     PUtil->>PUtil: Enforce len(plan.pointings) >= 1 (plan_utils.py:281-286)
     PUtil-->>Tool: plan
 
+    Tool->>PUtil: inventory = await load_plan_token_inventory(extra_plans=[plan])
+    PUtil-->>Tool: project + requested-plan inventory
     Tool->>Meta: rows = await metadata.read_metadata() (plans.py:213)
     Meta-->>Tool: rows (all visible ImageMetaData.csv records)
     Tool->>Tool: now = datetime.now(UTC).replace(microsecond=0) (plans.py:214)
@@ -179,21 +186,22 @@ sequenceDiagram
     loop For index in 1 .. len(plan.pointings) (plans.py:228-250)
         Tool->>PUtil: plan_utils.quality_kwargs(plan) (plans.py:221, plan_utils.py:290-309)
         PUtil-->>Tool: {max_hfr, max_hfr_st_dev, min_detected_stars, max_guiding_rms_arcsec}
-        Tool->>Prog: plan_progress(plan, rows, pointing_index=index, **quality_kwargs, now=now) (plans.py:217-223, progress.py:478-631)
+        Tool->>Prog: plan_progress(plan, rows, pointing_index=index, **quality_kwargs, now=now, inventory=inventory) (progress.py:478-631)
 
         Prog->>Prog: Normalize reference_now to naive UTC (progress.py:545-547)
         Prog->>Prog: session_start = _session_start(plan, rows, pointing_index) or reference_now (progress.py:242-265, 548)
+        Note over Prog: _session_start accepts only unambiguous owned lights;<br/>a base/pane collision cannot anchor the calibration window
         Prog->>Prog: window = timedelta(days=plan.calibration_window_days) (progress.py:549)
         Prog->>Prog: window_open = (session_start - window <= reference_now <= session_start + window) (progress.py:550)
         Prog->>Prog: window_end = session_start + window (progress.py:551)
 
-        loop For each (image_type, groups) in LIGHT, FLAT, DARK, BIAS (progress.py:553-631)
-            Prog->>Prog: unclaimed = rows (progress.py:560)
+        loop For each (image_type, groups) in LIGHT, FLAT, DARK, BIAS
+            Prog->>Prog: Deduplicate by canonical_file_identity; unclaimed = unique rows
             loop For each exposure group g in groups (progress.py:561-623)
                 Prog->>Prog: filter_name, exposure = frame_group_constraints(image_type, g) (progress.py:332-364, 565)
                 Prog->>Prog: matched = _select_matching(unclaimed, image_type, ...) (progress.py:367-406, 567-580)
                 Note over Prog: _row_matches checks type, filter, exposure (±0.05s),<br/>and LIGHT (_light_target_matches + _quality_accepted)<br/>or CALIBRATION (_within_age) (progress.py:300-329)
-                Prog->>Prog: Claim matched[:total] by id(row) occurrence counter -> rebuild unclaimed (progress.py:582-598)
+                Prog->>Prog: Claim matched[:total] by canonical source identity -> rebuild unclaimed
                 alt image_type == "LIGHT"
                     Prog->>Prog: Set acquired_count, remaining_count, deficit_count, surplus_count (progress.py:599-615)
                 else image_type in ("FLAT", "DARK", "BIAS")
@@ -238,7 +246,7 @@ flowchart TD
     AgeGate -- "No" --> SkipRow
     AgeGate -- "Yes" --> MatchedPool
 
-    MatchedPool --> Claim["First-Fit Occurrence-Wise Pool Claiming (progress.py:581-598):\nacquired = len(matched)\nCount id(row) occurrences in matched[:total_count]\nRemove up to total_count claimed occurrences from unclaimed"]
+    MatchedPool --> Claim["First-Fit Unique-Identity Pool Claiming:\nDeduplicate matching rows by canonical source path\nacquired = number of unique matches\nRemove up to total_count claimed identities from unclaimed"]
 
     Claim --> Counts["Compute Group Counts (progress.py:599-622):\ndeficit_count = max(total_count - acquired, 0)\n• If LIGHT: remaining_count = deficit_count; surplus_count = max(acquired - total_count, 0)\n• If CALIBRATION: attach window_open & window_end;\n  remaining_count = 0 if not window_open else deficit_count"]
 
@@ -300,11 +308,10 @@ Calibration frames (`FLAT`, `DARK`, `BIAS`) are pooled across plans and credited
   - `"window_end": to_local_display(window_end.replace(tzinfo=UTC))` (`str`, host-local ISO-8601 with UTC offset)
   - When `not window_open`, `item["remaining_count"]` is overridden to `0` (`lines 621-622`) because any calibration frame shot at `reference_now` would fall outside `[session_start - window, session_start + window]` and could never be credited; meanwhile `item["deficit_count"]` preserves the raw `max(total - acquired, 0)` shortfall (`line 607`).
 
-#### 7. First-Fit Occurrence-Wise Pool Claiming (`progress.py:553-598`)
-Within each `image_type` in `plan_progress`, `unclaimed` starts as `rows` (`line 560`). For each exposure group `g` in plan order:
-1. `matched = _select_matching(unclaimed, image_type, ...)` collects all unclaimed rows matching `g` (`lines 567-580`), and `acquired = len(matched)` (`line 581`).
-2. To prevent overlapping or duplicate groups (e.g., two `FlatExposurePlan` groups on filter `"L"`, or two identical `LightExposurePlan` groups) from double-counting the same rows, `plan_progress` claims up to `total = data["total_count"]` rows (`matched[:total]`) and removes them from `unclaimed` before evaluating the next group (`lines 582-598`).
-3. Rather than using a `set` of `id(row)`, it builds an **occurrence counter** `claim: dict[int, int] = {}` over `matched[:total]` keyed by `id(row)` (`lines 587-590`) and decrements `claim[id(row)]` while rebuilding `unclaimed = keep` (`lines 591-598`). This guarantees that even if a caller/test passes aliased row dicts (`[row] * n`), only the exact claimed count `total` is removed from `unclaimed`.
+#### 7. First-Fit Unique-Identity Pool Claiming
+Within each `image_type` in `plan_progress`, rows are first normalized by canonical source path. This protects direct callers that bypass `read_imaging_csv`, as well as the ordinary CSV reader. Identical duplicates collapse; conflicts exclude the entire path and can be retrieved as diagnostics from `deduplicate_imaging_rows`. For each exposure group in plan order, `_select_matching` considers the remaining unique identities. `acquired_count` is the number of unique matching sources; first-fit claims up to the group's `total_count` identities and removes those identities from the pool before the next group. A unique source can satisfy at most one group of a type for a given pointing. The claim is local to that plan/pointing calculation, so matching shared calibration sources can still credit other plans and other pointings.
+
+Calibration ownership is diagnostic only. `classify_plan_token(path, plan_id, pointing_count, *, inventory, pointing_index=None)` recognizes whole delimited IDs in underscore, bracket, or parenthesis wrappers. The inventory is a deterministic mapping of loaded base plan IDs to pointing counts. Exact IDs and canonical positive pane suffixes `1..pointing_count` are recognized; a single-point `-1` legacy token remains valid. Pane/base collisions and multi-owner paths classify as unknown. Invalid zero, leading-zero, and out-of-range pane suffixes do not become owned panes. None of these labels gates shared-pool progress credit.
 
 #### 8. Three-State Completion Verdict (`group_verdict` & `progress_verdict`, `progress.py:634-687`) and `overshot` Warnings (`tools/plans.py:267-309`)
 - **`group_verdict(item)` (`progress.py:634-660`):** Classifies each group item without consulting `remaining_count`:
@@ -322,7 +329,7 @@ Within each `image_type` in `plan_progress`, `unclaimed` starts as `rows` (`line
 
 ## Workflow 3: Whole-Project Capture Audit (`audit_plans` & `list_plans`)
 
-While `get_plan_progress` inspects one plan file at a time with quality filtering enabled, `tools.plans.audit_plans` (`tools/plans.py:759-1165`) sweeps the entire project directory and imaging root in a single call to answer two operational questions:
+While `get_plan_progress` inspects one plan file at a time with quality filtering enabled, `tools.plans.audit_plans` (`tools/plans.py:759-1165`) sweeps the entire project directory and imaging root in a single call to answer two operational questions. Both discovery and explicit audit modes use the full project token inventory; explicit `plans=` controls only which plan rows are returned, with selected external plans added for collision resolution.
 1. **"Are all captures saved (`all_saved`)?"**
 2. **"What work is left to do (`left_to_do`, `blocked`, `never_shot`, `orphans`, `errors`)?"**
 
@@ -336,7 +343,7 @@ sequenceDiagram
     participant PUtil as plan_utils.py<br/>(resolve_plan_dir / plan_files / load_plan)
     participant Meta as metadata.py<br/>(resolve_imaging_root / read_metadata)
     participant Img as imaging.py<br/>(_prunable_dir / _walk_visible)
-    participant Prog as progress.py<br/>(_light_target_matches / path_has_id /<br/>plan_progress / is_junk_row / group_verdict)
+    participant Prog as progress.py<br/>(classify_plan_token / _light_target_matches /<br/>plan_progress / is_junk_row / group_verdict)
     participant Client as client.py<br/>(log_payload)
 
     rect rgb(240, 248, 255)
@@ -372,7 +379,7 @@ sequenceDiagram
             Audit->>Audit: all_loaded, load_errors = await _load_project_plans(plan_dir) (plans.py:839)
             Audit->>Prog: Match LIGHT path_rows against all_loaded via _light_target_matches (plans.py:851-864)
             Audit->>Audit: Split all_loaded into audited (referenced) and unreferenced (_base_plan_id not in claimed_ids) (plans.py:865-875)
-            Audit->>Prog: Probe load_errors via _probe_plan_id & path_has_id -> append referenced failures to errors (plans.py:882-900)
+            Audit->>Prog: Probe load_errors with exact classify_plan_token against loaded inventory
             Audit->>Audit: Group unclaimed LIGHT rows via _plan_ids_in_path -> append gap entries to errors (plans.py:906-930)
         end
 
@@ -461,8 +468,8 @@ In discovery mode (`plans is None`), `audit_plans` performs a **LEFT JOIN** from
    - `never_shot_todos`: One `left_to_do` entry per pointing (`pointing_index = i if multi else None`, `type = "light"`, `missing = per_pointing`, `reason = "NEVER_SHOT"`, `action = "load_sequence light for this plan"`, `label`).
    Wholly unshot plans deliberately emit **no** entries in `rows` (`lines 710-713`) so they do not clutter per-plan deficit tables, while still setting `all_saved: False` (`line 1148`).
 4. **Probing Load Failures & Unclaimed Light Rows (`_probe_plan_id`, `_plan_ids_in_path`, `lines 362-390, 877-930`):**
-   - **Referenced Load Failures (`lines 882-900`):** In discovery mode, an unrelated or corrupt JSON file in `plan_dir` is only an audit error if it carries a `"plan_id"` (extracted via `_probe_plan_id(path)`, `lines 362-376`) that is **not** covered by `loadable_ids` and **is** referenced by `path_rows` via `path_has_id(r["file_path"], plan_id)`.
-   - **Unclaimed Light Rows (`lines 906-930`):** Any `"LIGHT"` row in `path_rows` claimed by neither `all_loaded` nor `failed_ids` is scanned by `_plan_ids_in_path(path)` (`lines 379-390`), which matches `_PLAN_ID_CANDIDATE_RE = re.compile(r"[_\[(]([A-Za-z][A-Za-z0-9.\-]{2,})[_\])]")` (`line 359`) and filters for `"-" in token and len(token) >= 5` so filename tokens like `"60.00s"` or `"L"` are ignored. Unclaimed light counts are grouped by their first candidate plan ID (`key`) and appended to `errors` (`lines 918-930`).
+   - **Referenced Load Failures:** In discovery mode, a corrupt plan's candidate ID is considered referenced only when the shared exact-token classifier recognizes its full delimited base/pane token against the loaded inventory plus the probed failed-plan ID. Broad prefix matching is not used for ownership/reference decisions.
+   - **Unclaimed Light Rows:** A `"LIGHT"` row claimed by neither `all_loaded` nor `failed_ids` is labeled using `_plan_ids_in_path(path)`, which extracts complete underscore, bracket, or parenthesis tokens. Candidate strings are diagnostic labels only; the exact classifier decides whether a loaded plan owns a row. An ID such as `plan-abc123-extra` is never claimed as `plan-abc123`.
 
 #### 3. On-Disk `BAD_` Reject Scanning & Orphan Detection (`_count_fits`, `tools/plans.py:444-472, 976-1018, 1123-1134`)
 Because `read_imaging_csv` drops rows whose files were renamed to `BAD_<name>`, `ImageMetaData.csv` alone cannot report how many frames N.I.N.A. rejected. `audit_plans` performs one top-level scan of `root.iterdir()` (`lines 976-1018`):

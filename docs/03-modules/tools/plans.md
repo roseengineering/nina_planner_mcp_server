@@ -39,7 +39,7 @@
     - `from ..models.plan import ObservationPlan` (`line 20`)
     - `from ..models.profile import ObservatoryProfile` (`line 21`)
     - `from ..mosaic import grid_size, pane_fov_arcmins, plan_mosaic` (`line 22`)
-    - `from ..progress import _light_target_matches, group_verdict, is_junk_row, path_has_id, plan_progress, progress_verdict` (`lines 23-30`)
+    - `from ..progress import classify_plan_token, _light_target_matches, group_verdict, is_junk_row, plan_progress, plan_token_inventory, progress_verdict` (`lines 23-33`)
     - `from . import equipment as equipment_tools` (`line 31`)
 
 ### Module-Level Constants & Regexes
@@ -49,7 +49,6 @@
 | `_AUDIT_TYPES` | `347` | `tuple[str, ...] = ("light", "flat", "dark", "bias")` | Canonical ordered tuple of image types audited by `audit_plans`. |
 | `_FITS_SUFFIXES` | `348` | `tuple[str, ...] = (".fits", ".fits.fz")` | Lowercase file extensions counted by `_count_fits` and orphan detection in `audit_plans`. |
 | `_AUDIT_BROKEN` | `353` | `tuple[str, ...] = ("MISSING_FILES", "EXPIRED", "SUSPECT_JUNK", "NEVER_SHOT")` | Row statuses that cause `audit_plans` to set top-level `"all_saved": False`. |
-| `_PLAN_ID_CANDIDATE_RE` | `359` | `re.Pattern[str]` (`[_\[(]([A-Za-z][A-Za-z0-9.\-]{2,})[_\])]`) | Conservative regex matching delimited (`_..._`, `[...]`, `(...)`) plan-id candidate tokens inside recorded paths; post-filtered by `_plan_ids_in_path` for `"-"` containment and `len >= 5`. |
 | `_SETTING_NAMES` | `1202-1208` | `tuple[str, ...]` (`"NINA_ARCHIVE_DEST"`, `"NINA_UPLOAD_CMD"`, `"NINA_VERIFY_CMD"`, `"NINA_ENDPOINT"`, `"NINA_DRIVE_MOUNT"`) | Environment variable names inspected by `get_nina_settings`. |
 | `_ARCHIVE_GATE_NAMES` | `1212` | `tuple[str, ...] = _SETTING_NAMES[:3]` | The three archive environment variables (`NINA_ARCHIVE_DEST`, `NINA_UPLOAD_CMD`, `NINA_VERIFY_CMD`) that must be set for `get_nina_settings` to report `"ready": True`. |
 
@@ -188,6 +187,8 @@ async def write_plan_file(plan: ObservationPlan) -> str:
 #### 1. Purpose & Architectural Role
 Public `@mcp.tool()` endpoint that computes per-pointing light and pooled calibration acquisition progress for a single observation plan JSON file against `ImageMetaData.csv`, applying the plan's own `plan.quality` thresholds (`max_hfr`, `max_hfr_st_dev`, `min_detected_stars`, `max_guiding_rms_arcsec`) and calibration age window (`calibration_window_days`). Reports per-pointing completion verdicts (`complete`, `incomplete`, `expired_with_deficit`), surplus/overshot warnings, and expired calibration window warnings.
 
+Before counting, it builds one collision-aware token inventory from the full project plus the already-loaded requested plan, including when `file_path` is external. The inventory is internal only: the public signature and response shape remain unchanged.
+
 #### 2. Signature, Decorators & Inputs
 ```python
 @mcp.tool()
@@ -210,16 +211,23 @@ async def get_plan_progress(file_path: str) -> dict[str, Any]:
   - `"pointings": list[dict[str, Any]]` — Per-pointing entries containing `"pointing_index"` (`1..N`), `"label"`, `"plan_id"` (`plan.effective_plan_id(index)`), `"complete"`, `"status"`, and `"frame_types"` (`{"light": [...], "flat": [...], "dark": [...], "bias": [...]}`).
 
 #### 4. Step-by-Step Internal Logic
-1. **Lines 212–214:** Loads `plan = await plan_utils.load_plan(file_path)`, reads `rows = await metadata.read_metadata()`, and captures `now = datetime.now(UTC).replace(microsecond=0)`.
-2. **Lines 216–223:** Defines closure `progress_for(index: int)` calling `plan_progress(plan, rows, pointing_index=index, **plan_utils.quality_kwargs(plan), now=now)`.
-3. **Lines 225–250:** Loops `index` from `1` to `len(plan.pointings)`:
+1. Loads `plan = await plan_utils.load_plan(file_path)`, then builds `inventory = await plan_utils.load_plan_token_inventory(extra_plans=(plan,))` so every project plan and the requested plan participate in collision resolution.
+2. Reads `rows = await metadata.read_metadata()` and captures `now = datetime.now(UTC).replace(microsecond=0)`.
+3. Defines closure `progress_for(index: int)` calling `plan_progress(plan, rows, pointing_index=index, **plan_utils.quality_kwargs(plan), now=now, inventory=inventory)`.
+4. **Lines 225–250:** Loops `index` from `1` to `len(plan.pointings)`:
    - Calls `pointings_progress = progress_for(index)` (`line 229`) and `verdict = progress_verdict(pointings_progress)` (`line 233`).
    - Updates `expired_any = expired_any or pane_status == "expired_with_deficit"` and `complete = complete and pane_done` (`lines 236-237`).
    - Appends the pointing progress entry to `entries` (`lines 239-250`).
-4. **Lines 251–263:** Initializes the result dict `res`.
-5. **Lines 267–283:** Computes total light `surplus` across all pointings. If `surplus > 0`, sets `res["overshot"] = True` and populates `res["warning"]` explaining that cumulative surplus frames exist and `audit_plans` should be used to confirm the latest run.
-6. **Lines 284–309:** If `expired_any` is `True`, collects the sorted set of calibration `expired_types` (`"flat"`, `"dark"`, `"bias"`) where `window_open is False and deficit_count > 0`, builds the expired-window warning, and sets or appends (`" ALSO: "`) `res["warning"]`.
-7. **Lines 310–311:** Logs `res` via `client.log_payload("Progress:", json.dumps(res, indent=2))` and returns `res`.
+5. **Lines 251–263:** Initializes the result dict `res`.
+6. **Lines 267–283:** Computes total light `surplus` across all pointings. If `surplus > 0`, sets `res["overshot"] = True` and populates `res["warning"]` explaining that cumulative surplus frames exist and `audit_plans` should be used to confirm the latest run.
+7. **Lines 284–309:** If `expired_any` is `True`, collects the sorted set of calibration `expired_types` (`"flat"`, `"dark"`, `"bias"`) where `window_open is False and deficit_count > 0`, builds the expired-window warning, and sets or appends (`" ALSO: "`) `res["warning"]`.
+8. **Lines 310–311:** Logs `res` via `client.log_payload("Progress:", json.dumps(res, indent=2))` and returns `res`.
+
+#### Calibration pool behavior
+
+Calibration groups use a shared pool: matching flat, dark, or bias rows can satisfy a plan even when their path carries another plan's token or no recognizable plan token. Progress deduplicates by canonical resolved source path before first-fit allocation, so duplicate CSV records and repeated references cannot satisfy multiple captures. Flats match by type and filter, darks by type and exposure, and biases by type; all are constrained by the plan's session-anchored calibration window. A calibration row must have a nonempty `file_path` to count. Ownership diagnostics use complete delimited plan tokens (`_id_`, `[id]`, `(id)`) and a deterministic loaded-plan inventory; valid pane suffixes are canonical positive indices within `pointing_count`, with the single-point `-1` form retained for legacy data. Ambiguous pane/base collisions are `unknown_source`, but remain eligible for shared-pool progress. Public `get_plan_progress` and `audit_plans` response shapes are unchanged.
+
+The shared inventory loader gives explicit/request plans precedence in caller order, then scans loadable project plans in deterministic `plan_files()` order; duplicate file paths are resolved and the first plan for a duplicate base ID supplies its pointing count. A light token ambiguous between a base plan and a pane is not counted and cannot anchor `_session_start`; calibration rows can still receive shared-pool credit independent of token ownership.
 
 #### 5. Side Effects & I/O
 - Reads the plan JSON file from disk (`plan_utils.load_plan`), queries the active profile (`metadata.read_metadata` -> `resolve_imaging_root`), and reads `ImageMetaData.csv` from the imaging root.
@@ -299,7 +307,7 @@ def _probe_plan_id(path: Path) -> str | None:
 ### 2.7 `_plan_ids_in_path` (`nina_planner/tools/plans.py:379-390`)
 
 #### 1. Purpose & Architectural Role
-Extracts conservative plan-id candidate tokens from a recorded `FilePath` string in path order using `_PLAN_ID_CANDIDATE_RE`. Used by `audit_plans` (`line 916`) to name the unclaimed plan ID when light rows in `ImageMetaData.csv` match no loadable plan file.
+Extracts complete, delimited plan-like candidate tokens from a recorded `FilePath` string in path order by delegating to `progress._path_plan_ids`. Used by `audit_plans` to label unclaimed light rows. Ownership/reference decisions do not use a broad base-ID prefix: they use `classify_plan_token` against a loaded inventory mapping `base_plan_id -> pointing_count`.
 
 #### 2. Signature, Decorators & Inputs
 ```python
@@ -313,14 +321,10 @@ def _plan_ids_in_path(path: str) -> list[str]:
 - **Returns:** `list[str]` — Deduplicated list of candidate plan-id tokens in order of appearance.
 
 #### 4. Step-by-Step Internal Logic
-1. **Line 385:** Initializes `out: list[str] = []`.
-2. **Lines 386–389:** Iterates over `_PLAN_ID_CANDIDATE_RE.finditer(path)`:
-   - Extracts `token = match.group(1)`.
-   - Keeps `token` iff `"-" in token and len(token) >= 5 and token not in out` (filtering out filename fragments like `"60.00s"` or `"L"`).
-3. **Line 390:** Returns `out`.
+1. Returns `_path_plan_ids(path)`, which extracts complete underscore, bracket, or parenthesis wrappers and keeps conventional hyphenated plan-like values for gap labels (excluding fragments like `"60.00s"` or `"L"`). Exact ownership is separately resolved by `classify_plan_token`.
 
 #### 5. Side Effects & I/O
-- Pure string/regex function.
+- Pure string/token-parser function.
 
 #### 6. Error Handling & Edge Cases
 - Returns `[]` if no delimited token satisfies the letter-initial, dash-containing, length `>= 5` rules.
@@ -442,7 +446,7 @@ def _count_fits(token_dir: Path) -> dict[str, int]:
 ### 2.11 `_own_token_rows` (`nina_planner/tools/plans.py:475-512`)
 
 #### 1. Purpose & Architectural Role
-Returns all rows from `ImageMetaData.csv` of `image_type` whose recorded `file_path` contains a path component carrying this plan's delimited token (`_{id}_`), without applying exposure-duration, filter, or calibration-window matchers. Used by `_junk_count` (`line 538`, because a `0.00003s` degenerate dark would be excluded by normal exposure matching) and by `audit_plans` (`line 1062`, to compute `own_rows` for `POOL_CREDITED` detection).
+Returns unique canonical-path rows of `image_type` whose path is classified as owned by this plan using `classify_plan_token` and the loaded inventory, without applying exposure-duration, filter, or calibration-window matchers. Used by `_junk_count` (a `0.00003s` degenerate dark would be excluded by normal exposure matching) and by `audit_plans` to compute `own_rows` for `POOL_CREDITED` detection. `own_rows` remains a raw ownership diagnostic, not the number credited: it can include rows that do not match the current group's filter, exposure, or window. Pane/base collisions and multiple possible owners are not counted as own.
 
 #### 2. Signature, Decorators & Inputs
 ```python
@@ -791,6 +795,8 @@ async def audit_plans(
   - `types: list[str] | None = None` — Optional case-insensitive subset of `("light", "flat", "dark", "bias")`.
   - `include_orphans: bool = True` — When `True`, scans unclaimed directories on the imaging root for FITS files and reports them in `orphans`.
 
+Token classification is project-wide in both discovery and explicit modes: `audit_plans` adds selected external plans to the full project inventory, but explicit selection still controls which plans appear in audit rows. Thus an unselected project collision affects whether a selected plan owns a light token without expanding the audit output.
+
 #### 3. Outputs & Return Semantics
 - **Returns:** `dict[str, Any]` with keys:
   - `"all_saved": bool` — `True` iff no row is in `_AUDIT_BROKEN` (`MISSING_FILES`, `EXPIRED`, `SUSPECT_JUNK`, `NEVER_SHOT`), `errors` is empty, and `never_shot` is empty.
@@ -803,6 +809,8 @@ async def audit_plans(
   - `"errors": list[dict[str, Any]]` — Unclaimed light frames in `ImageMetaData.csv` plus load failures for plans referenced by the CSV (or explicit-mode load failures).
   - `"root": str | None` — Resolved imaging root path string (or `None` when project has no plan files in discovery mode).
   - `"warning": str` *(optional)* — Present only on early return when `audited` is empty (`lines 951-961`).
+
+Calibration completion is intentionally pool-based, not strict per-plan ownership. `attributed` and `remaining` come from matching unique canonical source paths across the pool; `own_rows` only reports the unique same-type paths classified as this plan's own, regardless of whether they match this plan's current calibration group. Thus a plan can be complete with `own_rows == 0`. `POOL_CREDITED` is informational: it means the pool satisfies the ask while the raw own-path count is below `expected`, not that the acquisition is incomplete. Ownership classification never gates shared-pool eligibility. Rows with an empty `file_path` cannot contribute to calibration progress because they cannot be selected for copying.
 
 #### 4. Step-by-Step Internal Logic
 

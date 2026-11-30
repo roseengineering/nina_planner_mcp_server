@@ -9,28 +9,29 @@
 | Attribute | Value |
 |---|---|
 | **Source File** | `.opencode/local/mcps/nina_planner/nina_planner/plan_utils.py` |
-| **Line Count** | 309 lines |
+| **Line Count** | 419 lines |
 | **Architectural Layer** | Core Domain Service — Plan Persistence, Pre-Flight Validation & Filesystem Discovery |
 | **Package** | `nina_planner` |
 
 ### Purpose & Module Docstring (`plan_utils.py:1-8`)
 
-`plan_utils.py` centralizes observation-plan validation rules, atomic file persistence, filename sanitization, quality-threshold argument unpacking, and recursive plan file discovery across MCP tools (`write_plan_file`, `load_sequence`, `get_plan_progress`, `audit_plans`, `list_plans`) and CLI utilities (`nina-archive`, `nina-purge`, `nina-pin-id`, `scripts/gen_sequence.py`).
+`plan_utils.py` centralizes observation-plan validation rules, atomic file persistence, filename sanitization, quality-threshold argument unpacking, recursive plan file discovery, and collision-aware plan-token inventory loading across MCP tools (`write_plan_file`, `load_sequence`, `get_plan_progress`, `audit_plans`, `list_plans`) and CLI utilities (`nina-archive`, `nina-purge`, `nina-pin-id`, `scripts/gen_sequence.py`).
 
-Two architectural invariants govern this module:
+Three architectural invariants govern this module:
 1. **Fail-Before-Transmit Pre-Flight Guards (`validate_*` / `require_*` / `check_*`):** Every validation guard raises `ValueError` with an actionable, operator-facing message before any sequence payload is POSTed to N.I.N.A., preventing partial loads or unintended hardware auto-connections on invalid plans.
-2. **Pruned, Shallowest-First Plan Discovery (`plan_files`):** Recursive discovery traverses only visible, non-tool directories (`imaging._walk_visible`) and sorts results by `(depth, filename)` so top-level live plans deterministically outrank deeper archived copies (`archive/`) sharing the same `plan_id`.
+2. **Pruned, Shallowest-First Plan Discovery (`plan_files`):** Recursive discovery traverses only visible, non-tool directories, prunes caller-specified excluded trees before descent, and sorts results by `(depth, filename)` so top-level live plans deterministically outrank deeper archived copies (`archive/`) sharing the same `plan_id`. Its default uses `imaging._walk_visible`; strict inventory discovery uses `os.walk` with the same pruning rule and raises traversal errors.
+3. **Deterministic Token Inventory (`load_plan_token_inventory`):** Explicitly supplied plans/files take precedence in caller order, then loadable project plans follow `plan_files()` order. Resolved paths are deduplicated, destination trees can be excluded from discovery, and the first plan for a base ID supplies its pointing count.
 
 ### Inbound Callers
 
 | Caller Module | Imported Symbols | Call Sites & Usage Context |
 |---|---|---|
-| `nina_planner/tools/plans.py` | `plan_utils` (`13`) | `write_plan_file` calls `validate_filters` (`188`), `validate_position_angle` (`189`), `sanitize_filename` (`193`), `write_text_atomic` (`197`); `get_plan_progress` calls `load_plan` (`212`), `quality_kwargs` (`221`); `_load_project_plans` calls `plan_files` (`413`), `load_plan` (`418`); `audit_plans` calls `resolve_plan_dir` (`785`), `plan_files` (`823`); `list_plans` calls `resolve_plan_dir` (`1182`). |
-| `nina_planner/tools/sequence.py` | `plan_utils` (`6`) | `_full_mode_note` calls `quality_kwargs` (`103`); `_load_many` calls `load_plan` (`235`), `validate_filters` (`252`), `validate_position_angle` (`253`), `check_pointing_index` (`255`), `require_light_capabilities` (`274`), `quality_kwargs` (`281`), `require_parkable` (`389`). |
-| `nina_planner/archive.py` | `plan_utils` (`90`) | `_folder_name` calls `sanitize_filename` (`177`, `182`); `run` calls `plan_files` (`955`), `load_plan` (`1008`). |
-| `nina_planner/purge.py` | `plan_utils` (`95`) | `run` calls `plan_files` (`823`), `load_plan` (`826`). |
+| `nina_planner/tools/plans.py` | `plan_utils` (`12`) | `write_plan_file` calls `validate_filters` (`190`), `validate_position_angle` (`191`), `sanitize_filename` (`195`), `write_text_atomic` (`199`); `get_plan_progress` calls `load_plan` (`214`), `load_plan_token_inventory` (`215`), `quality_kwargs` (`224`); `_load_project_plans` calls `plan_files` (`416`), `load_plan` (`421`); `audit_plans` calls `resolve_plan_dir` (`794`), project-wide `load_plan_token_inventory` (`826`, `863`); `list_plans` calls `resolve_plan_dir` (`1266`). |
+| `nina_planner/tools/sequence.py` | `plan_utils` (`6`) | `_full_mode_note` calls `quality_kwargs` (`109`); `_load_many` calls `load_plan` (`235`), `load_plan_token_inventory` (`243`), `validate_filters` (`292`), `validate_position_angle` (`293`), `check_pointing_index` (`295`), `require_light_capabilities` (`314`), `quality_kwargs` (`321`), `require_parkable` (`430`). |
+| `nina_planner/archive.py` | `plan_utils` (`91`) | `_folder_name` calls `sanitize_filename` (`199`, `204`); `run` calls `plan_files` (`1195`), `load_plan` (`1250`), and project-wide `load_plan_token_inventory` (`1263`, excluding `dest`). |
+| `nina_planner/purge.py` | `plan_utils` (`95`) | `run` builds the project/destination inventory (`805`), then calls `plan_files` (`831`) and `load_plan` (`834`). |
 | `nina_planner/pin_id.py` | `plan_utils` (`36`) | `pin_plan_file` calls `load_plan` (`69`), `write_text_atomic` (`82`). |
-| `scripts/gen_sequence.py` | `plan_utils` (`44`) | `_generate` calls `load_plan` (`122`), `validate_filters` (`128`), `validate_position_angle` (`129`), `check_pointing_index` (`131`), `require_light_capabilities` (`143`), `quality_kwargs` (`159`), `require_parkable` (`246`). |
+| `scripts/gen_sequence.py` | `plan_utils` (`44`) | `_generate` calls `load_plan` (`122`), project-wide `load_plan_token_inventory` (`127`), `validate_filters` (`140`), `validate_position_angle` (`141`), `check_pointing_index` (`143`), `require_light_capabilities` (`155`), `quality_kwargs` (`171`), `require_parkable` (`260`). |
 
 ### Outbound Imports
 
@@ -40,21 +41,23 @@ Two architectural invariants govern this module:
 | **Stdlib** | `import os` | `11` | `os.fdopen`, `os.chmod`, and `os.replace` for atomic file replacement in `write_text_atomic`. |
 | **Stdlib** | `import re` | `12` | Compiles `_INVALID_FILENAME_CHARS` regex for `sanitize_filename`. |
 | **Stdlib** | `import tempfile` | `13` | `tempfile.mkstemp` for creating same-directory sibling temp files in `write_text_atomic`. |
-| **Stdlib** | `from pathlib import Path` | `14` | Filesystem path manipulation across persistence and discovery helpers. |
-| **Stdlib** | `from typing import Any` | `15` | Return type annotation for `quality_kwargs`. |
-| **Third-Party** | `import anyio` | `17` | `anyio.open_file` for non-blocking async file reads in `load_plan`. |
-| **Internal** | `from . import config` | `19` | Reads `config.PROJECT_DIR` in `resolve_plan_dir` and `load_plan`. |
-| **Internal** | `from .imaging import _walk_visible` | `20` | Pruned directory walker used by `plan_files`. |
-| **Internal** | `from .models.observatory import ObservatoryEquipment` | `21` | Type input for `require_parkable`. |
-| **Internal** | `from .models.plan import ObservationPlan` | `22` | Pydantic model validated and inspected across plan helpers. |
-| **Internal** | `from .models.profile import ObservatoryProfile` | `23` | Profile model inspected by `validate_filters`, `validate_position_angle`, and `require_light_capabilities`. |
+| **Stdlib** | `from collections.abc import Iterable` | `14` | Iterable input types for `load_plan_token_inventory`. |
+| **Stdlib** | `from pathlib import Path` | `15` | Filesystem path manipulation across persistence and discovery helpers. |
+| **Stdlib** | `from typing import Any` | `16` | Return type annotation for `quality_kwargs`. |
+| **Third-Party** | `import anyio` | `18` | `anyio.open_file` for non-blocking async file reads in `load_plan`. |
+| **Internal** | `from . import config` | `20` | Reads `config.PROJECT_DIR` in `resolve_plan_dir` and `load_plan`. |
+| **Internal** | `from .imaging import _prunable_dir, _walk_visible` | `21` | Shared directory-pruning rule for strict discovery and best-effort walker used by `plan_files`. |
+| **Internal** | `from .models.observatory import ObservatoryEquipment` | `22` | Type input for `require_parkable`. |
+| **Internal** | `from .models.plan import ObservationPlan` | `23` | Pydantic model validated and inspected across plan helpers. |
+| **Internal** | `from .models.profile import ObservatoryProfile` | `24` | Profile model inspected by `validate_filters`, `validate_position_angle`, and `require_light_capabilities`. |
+| **Internal (local)** | `from .progress import plan_token_inventory` | `395` | Builds the base-plan-ID to pointing-count mapping without making `progress.py` depend on file loading. |
 
-### Module-Level Constants (`plan_utils.py:25-27`)
+### Module-Level Constants (`plan_utils.py:26-28`)
 
 | Constant | Line | Type | Value | Purpose |
 |---|---:|---|---|---|
-| `_NEW_PLAN_MODE` | `25` | `int` | `0o644` | Default POSIX permission bits applied by `write_text_atomic` when creating a new file that does not yet exist on disk (`rw-r--r--`). |
-| `_INVALID_FILENAME_CHARS` | `27` | `re.Pattern[str]` | `re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f]')` | Matches Windows-forbidden filename punctuation (`\`, `/`, `:`, `*`, `?`, `"`, `<`, `>`, `|`) and ASCII control characters (`0x00–0x1F`, `0x7F`). |
+| `_NEW_PLAN_MODE` | `26` | `int` | `0o644` | Default POSIX permission bits applied by `write_text_atomic` when creating a new file that does not yet exist on disk (`rw-r--r--`). |
+| `_INVALID_FILENAME_CHARS` | `28` | `re.Pattern[str]` | `re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f]')` | Matches Windows-forbidden filename punctuation (`\`, `/`, `:`, `*`, `?`, `"`, `<`, `>`, `|`) and ASCII control characters (`0x00–0x1F`, `0x7F`). |
 
 ---
 
@@ -71,17 +74,18 @@ Two architectural invariants govern this module:
 
 | Symbol | Kind | Lines | Summary |
 |---|---|---|---|
-| [`write_text_atomic`](#31-write_text_atomic) | `def` | `30-53` | Atomically writes UTF-8 text via a sibling `.tmp` file and `os.replace`, preserving existing file mode bits. |
-| [`sanitize_filename`](#32-sanitize_filename) | `def` | `56-62` | Replaces Windows-illegal characters and ASCII control chars with `-`. |
-| [`validate_filters`](#33-validate_filters) | `async def` | `65-90` | Verifies every filter referenced by light, flat, and autofocus blocks exists in `ObservatoryProfile.filters`. |
-| [`validate_position_angle`](#34-validate_position_angle) | `def` | `93-136` | Enforces all-or-none `position_angle_deg` across pointings and requires `profile.equipment.has_rotator` for nonzero rotation. |
-| [`check_pointing_index`](#35-check_pointing_index) | `def` | `139-149` | Bounds-checks a 1-based `pointing_index` against `1..len(plan.pointings)`. |
-| [`require_parkable`](#36-require_parkable) | `def` | `152-175` | Single authoritative guard requiring `equipment.mount.can_park == True` before sequence emission/load. |
-| [`require_light_capabilities`](#37-require_light_capabilities) | `def` | `178-220` | Rejects `action='light'` when the profile lacks a plate solver, guider, or focuser. |
-| [`resolve_plan_dir`](#38-resolve_plan_dir) | `def` | `223-232` | Resolves an optional `project_dir` path against `config.PROJECT_DIR` without performing disk I/O. |
-| [`plan_files`](#39-plan_files) | `def` | `235-255` | Recursively discovers `*.json` files under `plan_dir` via `_walk_visible`, sorted shallowest-first `(depth, name)`. |
-| [`load_plan`](#310-load_plan) | `async def` | `258-287` | Asynchronously reads and validates an `ObservationPlan` JSON file and refuses unexpanded 0-pointing mosaic plans. |
-| [`quality_kwargs`](#311-quality_kwargs) | `def` | `290-309` | Extracts `plan.quality` fields into a keyword dict matching `progress.plan_progress` parameters. |
+| [`write_text_atomic`](#31-write_text_atomic) | `def` | `31-54` | Atomically writes UTF-8 text via a sibling `.tmp` file and `os.replace`, preserving existing file mode bits. |
+| [`sanitize_filename`](#32-sanitize_filename) | `def` | `57-63` | Replaces Windows-illegal characters and ASCII control chars with `-`. |
+| [`validate_filters`](#33-validate_filters) | `async def` | `66-91` | Verifies every filter referenced by light, flat, and autofocus blocks exists in `ObservatoryProfile.filters`. |
+| [`validate_position_angle`](#34-validate_position_angle) | `def` | `94-137` | Enforces all-or-none `position_angle_deg` across pointings and requires `profile.equipment.has_rotator` for nonzero rotation. |
+| [`check_pointing_index`](#35-check_pointing_index) | `def` | `140-150` | Bounds-checks a 1-based `pointing_index` against `1..len(plan.pointings)`. |
+| [`require_parkable`](#36-require_parkable) | `def` | `153-176` | Single authoritative guard requiring `equipment.mount.can_park == True` before sequence emission/load. |
+| [`require_light_capabilities`](#37-require_light_capabilities) | `def` | `179-221` | Rejects `action='light'` when the profile lacks a plate solver, guider, or focuser. |
+| [`resolve_plan_dir`](#38-resolve_plan_dir) | `def` | `224-233` | Resolves an optional `project_dir` path against `config.PROJECT_DIR` without performing disk I/O. |
+| [`plan_files`](#39-plan_files) | `def` | `236-298` | Recursively discovers `*.json` files under `plan_dir`, optionally pruning excluded trees and surfacing traversal errors, sorted shallowest-first `(depth, name)`. |
+| [`load_plan`](#310-load_plan) | `async def` | `301-330` | Asynchronously reads and validates an `ObservationPlan` JSON file and refuses unexpanded 0-pointing mosaic plans. |
+| [`load_plan_token_inventory`](#311-load_plan_token_inventory) | `async def` | `333-397` | Loads explicit plans and discovered project plans into a deterministic, first-base-ID-wins token inventory. |
+| [`quality_kwargs`](#312-quality_kwargs) | `def` | `400-419` | Extracts `plan.quality` fields into a keyword dict matching `progress.plan_progress` parameters. |
 
 ---
 
@@ -395,33 +399,43 @@ def resolve_plan_dir(project_dir: str | None) -> Path:
 
 ### 3.9 `plan_files`
 
-**Location:** `nina_planner/plan_utils.py:235-255`
+**Location:** `nina_planner/plan_utils.py:236-298`
 
 #### 1. Purpose & Architectural Role
-Discovers all `*.json` files recursively under `plan_dir` while pruning hidden directories (`.git`, `.opencode`, `.venv`, `.quarantine`, `.snapshot`) and tool caches (`node_modules`, `__pycache__`) via `imaging._walk_visible`, then sorts the discovered paths **shallowest-first** (`(depth, filename)`).
+Discovers all `*.json` files recursively under `plan_dir` while pruning hidden directories (`.git`, `.opencode`, `.venv`, `.quarantine`, `.snapshot`), tool caches (`node_modules`, `__pycache__`), and any explicit exclusion roots. Its default path uses `imaging._walk_visible`; strict inventory discovery applies the same prune rule through `os.walk` with errors surfaced. Results are sorted **shallowest-first** (`(depth, filename)`).
 
 This ordering is critical for `audit_plans`, `list_plans`, `nina-archive`, and `nina-purge`: when an archived copy of a plan (`archive/m47.json`) sits under the project directory alongside the top-level live plan (`m47.json`), lexicographical sorting would put `archive/m47.json` (`'a'`) before `m47.json` (`'m'`). Sorting by `(len(p.relative_to(plan_dir).parts), p.name)` guarantees the shallowest canonical file always wins ID-claiming passes deterministically.
 
 #### 2. Signature, Decorators & Inputs
 ```python
-def plan_files(plan_dir: Path) -> list[Path]:
+def plan_files(
+    plan_dir: Path,
+    *,
+    fail_on_error: bool = False,
+    exclude_paths: Iterable[str | Path] = (),
+) -> list[Path]:
 ```
 - **`plan_dir` (`Path`):** Root directory to search for `*.json` files.
+- **`fail_on_error` (`bool`):** When true, traversal errors reported by `os.walk` are raised instead of silently ignored. The default retains the existing best-effort behavior.
+- **`exclude_paths` (`Iterable[str | Path]`):** Paths whose trees (and descendants) must not be discovered. Inventory loading resolves these before traversal so destination trees are pruned rather than scanned and filtered afterwards.
 
 #### 3. Outputs & Return Semantics
-- Returns `list[Path]` of all `.json` files in visible subdirectories under `plan_dir`, ordered ascending by `(depth_from_plan_dir, filename)`. If `plan_dir` does not exist, returns `[]` (`os.walk` yields nothing).
+- Returns `list[Path]` of all `.json` files in visible subdirectories under `plan_dir`, ordered ascending by `(depth_from_plan_dir, filename)`. If `plan_dir` does not exist, the default best-effort walk returns `[]`; strict mode raises the `os.walk` traversal error.
 
 #### 4. Step-by-Step Internal Logic
-1. **Initialize list (`251`):** `found: list[Path] = []`.
-2. **Walk visible tree (`252-253`):** Iterates `for directory, filenames in _walk_visible(plan_dir):` and appends `directory / name` for every `name` in `filenames` ending with `".json"`.
-3. **Sort shallowest-first (`254`):** Sorts `found` in place with `key=lambda p: (len(p.relative_to(plan_dir).parts), p.name)`. Note that if two files are at the same depth in different subdirectories (e.g., `a/foo.json` and `b/foo.json`), `_walk_visible` visits directories in sorted order (`a` before `b`), and Python's Timsort is stable, preserving directory order on ties of `(depth, p.name)`.
-4. **Return (`255`):** Returns `found`.
+1. **Initialize and normalize exclusions (`262-267`):** Resolves each exclusion path and defines the path/descendant check.
+2. **Choose traversal mode (`269-296`):**
+   - With neither strict errors nor exclusions, uses `_walk_visible(plan_dir)` unchanged and appends visible `.json` files.
+   - With `fail_on_error=True` or exclusions, uses `os.walk`; it removes hidden/tool directories and excluded children from `dirnames` before descent. Excluded roots are also checked before starting and excluded files are omitted. Raising from `onerror` in strict mode ensures an incomplete walk cannot masquerade as a complete inventory.
+3. **Sort shallowest-first (`297`):** Sorts `found` in place with `key=lambda p: (len(p.relative_to(plan_dir).parts), p.name)`. Directories are visited in sorted order and Python's Timsort preserves that order on ties of `(depth, p.name)`.
+4. **Return (`298`):** Returns `found`.
 
 #### 5. Side Effects & I/O
-- Performs synchronous directory traversal via `_walk_visible` (`os.walk` with `followlinks=False`).
+- Performs synchronous directory traversal via `_walk_visible` by default, or `os.walk` directly in strict mode or when exclusions are supplied; all paths use `followlinks=False`.
 
 #### 6. Error Handling & Edge Cases
-- **Symlink loops:** `_walk_visible` uses `os.walk`'s default `followlinks=False`, so directory symlink cycles cannot hang an unattended audit (`242-243`).
+- **Symlink loops:** `_walk_visible` and strict/exclusion walks use `os.walk`'s default `followlinks=False`, so directory symlink cycles cannot hang an unattended audit (`248-249`).
+- **Traversal errors:** The default remains best-effort because `_walk_visible` uses `os.walk` without an `onerror` handler. `fail_on_error=True` installs a handler that re-raises errors from inaccessible or otherwise untraversable directories. Excluded trees are pruned before their contents are enumerated.
 - **Hidden `.json` files in visible directories:** `_walk_visible` prunes hidden *directories* but yields all filenames in visible directories; any file ending in `.json` in a visible directory is returned (note `write_text_atomic` uses `.tmp` suffix, so temp files never match `.endswith(".json")`).
 
 #### 7. Complexity & Risk Notes
@@ -431,7 +445,7 @@ def plan_files(plan_dir: Path) -> list[Path]:
 
 ### 3.10 `load_plan`
 
-**Location:** `nina_planner/plan_utils.py:258-287`
+**Location:** `nina_planner/plan_utils.py:301-330`
 
 #### 1. Purpose & Architectural Role
 Asynchronously reads, parses, and validates an observation plan JSON file from disk into an `ObservationPlan` instance, enforcing the **on-disk pointing invariant**: while `ObservationPlan` permits `pointings=[]` when `mosaic` is set (the input shape to `write_plan_file` before mosaic grid expansion), a persisted plan file on disk must *always* contain expanded `pointings`. If `not plan.pointings`, `load_plan` raises `ValueError` rather than letting downstream tools treat a 0-pointing plan as vacuously complete.
@@ -446,11 +460,11 @@ async def load_plan(file_path: str) -> ObservationPlan:
 - Returns a validated `ObservationPlan` guaranteed to have `len(plan.pointings) >= 1`.
 
 #### 4. Step-by-Step Internal Logic
-1. **Resolve path against `config.PROJECT_DIR` (`270-272`):** Converts `file_path` to `Path(file_path)` (`270`); if `not path.is_absolute()`, prefixes `config.PROJECT_DIR / path` (`271-272`).
-2. **Read and parse JSON asynchronously (`273-274`):** Opens `path` using `async with await anyio.open_file(path, "r", encoding="utf-8") as f:` (`273`) and parses `data = json.loads(await f.read())` (`274`).
-3. **Validate Pydantic model (`275`):** Calls `plan = ObservationPlan.model_validate(data)`.
-4. **Enforce non-empty pointings invariant (`281-286`):** Checks `if not plan.pointings:` (`281`). If empty, raises `ValueError` instructing the caller to re-run `write_plan_file` to expand the mosaic block (`282-286`).
-5. **Return validated plan (`287`):** Returns `plan`.
+1. **Resolve path against `config.PROJECT_DIR` (`313-315`):** Converts `file_path` to `Path(file_path)` (`313`); if `not path.is_absolute()`, prefixes `config.PROJECT_DIR / path` (`314-315`).
+2. **Read and parse JSON asynchronously (`316-317`):** Opens `path` using `async with await anyio.open_file(path, "r", encoding="utf-8") as f:` (`316`) and parses `data = json.loads(await f.read())` (`317`).
+3. **Validate Pydantic model (`318`):** Calls `plan = ObservationPlan.model_validate(data)`.
+4. **Enforce non-empty pointings invariant (`324-329`):** Checks `if not plan.pointings:` (`324`). If empty, raises `ValueError` instructing the caller to re-run `write_plan_file` to expand the mosaic block (`325-329`).
+5. **Return validated plan (`330`):** Returns `plan`.
 
 #### 5. Side Effects & I/O
 - Reads `path` from the local filesystem asynchronously via `anyio.open_file`.
@@ -459,19 +473,67 @@ async def load_plan(file_path: str) -> ObservationPlan:
 - **`OSError` / `FileNotFoundError`:** Propagates if `path` does not exist or cannot be opened.
 - **`json.JSONDecodeError` (subclass of `ValueError`):** Propagates if the file contains malformed JSON.
 - **`pydantic.ValidationError` (subclass of `ValueError`):** Propagates if the JSON violates `ObservationPlan`'s strict schema (`extra="forbid"`, field ranges, etc.).
-- **Hand-edited unexpanded mosaic (`pointings: []`):** Refused at lines `281-286` with `ValueError`.
+- **Hand-edited unexpanded mosaic (`pointings: []`):** Refused at lines `324-329` with `ValueError`.
 
 #### 7. Complexity & Risk Notes
 - **Time Complexity:** $O(\text{file size})$ I/O and JSON/Pydantic validation.
 
 ---
 
-### 3.11 `quality_kwargs`
+### 3.11 `load_plan_token_inventory`
 
-**Location:** `nina_planner/plan_utils.py:290-309`
+**Location:** `nina_planner/plan_utils.py:333-397`
 
 #### 1. Purpose & Architectural Role
-Single adapter that extracts `plan.quality` (`QualityConfig`) into the exact keyword argument dictionary accepted by `progress.plan_progress`. Centralizing this mapping guarantees that every quality-filtering caller (`get_plan_progress` at `tools/plans.py:221`, `load_sequence` at `tools/sequence.py:103, 281`, and `scripts/gen_sequence.py:159`) applies identical quality thresholds, while raw-disk accounting callers (`audit_plans`, `nina-archive`, `nina-purge`) omit it to count every frame on disk.
+Builds the shared base-plan-ID to pointing-count mapping used by progress token classification. It combines already-loaded request/selected plans and explicitly named plan files with every loadable plan discovered under the project directory. Explicit inputs take precedence, so this helper can include external request plans without recursively scanning their parent directories.
+
+#### 2. Signature, Decorators & Inputs
+```python
+async def load_plan_token_inventory(
+    project_dir: str | Path | None = None,
+    *,
+    extra_plans: Iterable[ObservationPlan] = (),
+    extra_plan_files: Iterable[str | Path] = (),
+    exclude_paths: Iterable[str | Path] = (),
+) -> dict[str, int]:
+```
+- **`project_dir` (`str | Path | None`):** Optional plan discovery root, resolved using `resolve_plan_dir`.
+- **`extra_plans` (`Iterable[ObservationPlan]`):** Already-loaded plans, processed first in iterable order.
+- **`extra_plan_files` (`Iterable[str | Path]`):** Explicit plan files, loaded in iterable order after `extra_plans`. Relative paths use `config.PROJECT_DIR`, as in `load_plan`.
+- **`exclude_paths` (`Iterable[str | Path]`):** Destination paths excluded from project discovery; relative paths use `config.PROJECT_DIR`.
+
+#### 3. Outputs & Return Semantics
+- Returns `dict[str, int]` mapping each base plan ID to its pointing count. The first plan encountered for a duplicate base ID wins; pointing counts are never merged.
+- Ordering is explicit plans, explicit files, then discovered project files in `plan_files(..., fail_on_error=True)` order. Resolved file paths are loaded at most once.
+
+#### 4. Step-by-Step Internal Logic
+1. **Resolve roots and exclusions (`355-365`):** Resolves the project directory and exclusion paths. Exclusions apply to discovered paths and their descendants only; explicitly named files are still honored.
+2. **Load explicit inputs (`367-375`):** Starts with the already-loaded plans, then loads explicit files. A duplicate resolved file path is ignored.
+3. **Discover project plans (`377-393`):** Calls `plan_files(project_path, fail_on_error=True, exclude_paths=excluded)` and loads each not-yet-seen file in deterministic order. Excluded destination trees are pruned before traversal. Unreadable or invalid discovered plans (`OSError` / `ValueError`) are skipped, but directory traversal errors propagate.
+4. **Build mapping (`395-397`):** Locally imports and invokes `progress.plan_token_inventory(plans)`. Keeping this import local avoids a module cycle and leaves `progress.py` independent of file loading.
+
+#### 5. Side Effects & I/O
+- Reads explicitly named and discovered plan files asynchronously through `load_plan`; project enumeration uses `plan_files`.
+- Does not modify files and does not retain a persistent cache. Callers should build one inventory per logical operation and reuse it.
+
+#### 6. Error Handling & Edge Cases
+- **Explicit invalid/unreadable files:** Their normal `load_plan` exceptions (`OSError` or `ValueError`, including JSON/Pydantic validation errors) propagate so the caller's existing validation path is preserved.
+- **Invalid discovered files:** `OSError` and `ValueError` from an unrelated project file are skipped so later plans remain discoverable.
+- **Project enumeration failure:** Inventory loading opts into `plan_files(..., fail_on_error=True)`, whose `os.walk` error handler re-raises traversal errors. Returning a partial inventory could make an acquisition decision unsafe, so callers fail closed. Other `plan_files` callers retain the default best-effort behavior.
+- **External explicit files:** Only the named file is loaded; its parent directory is never scanned.
+- **Destination exclusion:** An excluded project subtree does not contribute archived copies. Explicit files remain included even if their path is also excluded.
+
+#### 7. Complexity & Risk Notes
+- **Time & Space Complexity:** $O(F + P)$ plan file loads and in-memory plan references, where $F$ is the explicit/discovered file count and $P$ is the loaded plan count.
+
+---
+
+### 3.12 `quality_kwargs`
+
+**Location:** `nina_planner/plan_utils.py:400-419`
+
+#### 1. Purpose & Architectural Role
+Single adapter that extracts `plan.quality` (`QualityConfig`) into the exact keyword argument dictionary accepted by `progress.plan_progress`. Centralizing this mapping guarantees that every quality-filtering caller (`get_plan_progress` at `tools/plans.py:220`, `load_sequence` at `tools/sequence.py:105, 317`, and `scripts/gen_sequence.py:167`) applies identical quality thresholds, while raw-disk accounting callers (`audit_plans`, `nina-archive`, `nina-purge`) omit it to count every frame on disk.
 
 #### 2. Signature, Decorators & Inputs
 ```python
@@ -487,8 +549,8 @@ def quality_kwargs(plan: ObservationPlan) -> dict[str, Any]:
   - `"max_guiding_rms_arcsec"`: `float | None`
 
 #### 4. Step-by-Step Internal Logic
-1. **Bind quality sub-model (`303`):** `q = plan.quality`.
-2. **Construct and return keyword dict (`304-309`):** Returns `{"max_hfr": q.max_hfr, "max_hfr_st_dev": q.max_hfr_st_dev, "min_detected_stars": q.min_detected_stars, "max_guiding_rms_arcsec": q.max_guiding_rms_arcsec}`.
+1. **Bind quality sub-model (`413`):** `q = plan.quality`.
+2. **Construct and return keyword dict (`414-419`):** Returns `{"max_hfr": q.max_hfr, "max_hfr_st_dev": q.max_hfr_st_dev, "min_detected_stars": q.min_detected_stars, "max_guiding_rms_arcsec": q.max_guiding_rms_arcsec}`.
 
 #### 5. Side Effects & I/O
 - Pure in-memory dictionary construction; no I/O.

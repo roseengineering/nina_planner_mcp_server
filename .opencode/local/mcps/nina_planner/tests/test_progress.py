@@ -8,6 +8,8 @@ from pydantic import ValidationError
 
 from nina_planner.models.plan import ObservationPlan
 from nina_planner.progress import (
+    _calibration_source_counts,
+    classify_plan_token,
     filter_metadata_rows,
     group_verdict,
     plan_progress,
@@ -30,6 +32,11 @@ def _plan(**overrides):
     }
     data.update(overrides)
     return ObservationPlan(**data)
+
+
+def _rows(count: int, **overrides):
+    """Build distinct captures with unique source paths."""
+    return [_row(**overrides) for _ in range(count)]
 
 
 class PlanProgressTest(unittest.TestCase):
@@ -73,7 +80,7 @@ class PlanProgressTest(unittest.TestCase):
         # older frames keep satisfying the plan. Surplus is the only count in
         # this output that a truncated re-shoot can be seen through.
         plan = _plan(plan_id="plan-abc123")  # 20 lights
-        rows = [_row(target="M31 _plan-abc123_")] * 25
+        rows = _rows(25, target="M31 _plan-abc123_")
         lights = plan_progress(plan, rows)["light"][0]
         self.assertEqual(lights["acquired_count"], 25)
         self.assertEqual(lights["remaining_count"], 0)
@@ -82,13 +89,11 @@ class PlanProgressTest(unittest.TestCase):
     def test_light_surplus_zero_at_or_below_the_plan_total(self):
         """Surplus is 0 while acquired is at or below the plan total."""
         plan = _plan(plan_id="plan-abc123")  # 20 lights
-        partial = plan_progress(plan, [_row(target="M31 _plan-abc123_")] * 5)["light"][
-            0
-        ]
+        partial = plan_progress(plan, _rows(5, target="M31 _plan-abc123_"))["light"][0]
         self.assertEqual(partial["remaining_count"], 15)
         self.assertEqual(partial["surplus_count"], 0)
 
-        exact = plan_progress(plan, [_row(target="M31 _plan-abc123_")] * 20)["light"][0]
+        exact = plan_progress(plan, _rows(20, target="M31 _plan-abc123_"))["light"][0]
         self.assertEqual(exact["remaining_count"], 0)
         self.assertEqual(exact["surplus_count"], 0)
 
@@ -99,10 +104,10 @@ class PlanProgressTest(unittest.TestCase):
         # permanent noise on every plan. Lights only.
         plan = _plan(plan_id="plan-abc123")
         rows = (
-            [_row(target="M31 _plan-abc123_")] * 20
-            + [_row(image_type="FLAT", target=None)] * 30
-            + [_row(image_type="DARK", filter_name=None, target=None)] * 30
-            + [_row(image_type="BIAS", filter_name=None, target=None)] * 30
+            _rows(20, target="M31 _plan-abc123_")
+            + _rows(30, image_type="FLAT", target="Calibration pool")
+            + _rows(30, image_type="DARK", filter_name=None, target="Calibration pool")
+            + _rows(30, image_type="BIAS", filter_name=None, target="Calibration pool")
         )
         progress = plan_progress(plan, rows)
         self.assertIn("surplus_count", progress["light"][0])
@@ -117,13 +122,13 @@ class PlanProgressTest(unittest.TestCase):
         # it, an overshot plan would re-enter remaining mode and double-acquire.
         plan = _plan(plan_id="plan-abc123")  # 20 lights, 25 already attributed
         rows = (
-            [_row(target="M31 _plan-abc123_")] * 25
+            _rows(25, target="M31 _plan-abc123_")
             # Complete the calibration groups too, so the plan really is
             # finished and the assertion below is about the light surplus
             # rather than an unrelated calibration deficit.
-            + [_row(image_type="FLAT", target=None)] * 10
-            + [_row(image_type="DARK", filter_name=None, target=None)] * 10
-            + [_row(image_type="BIAS", filter_name=None, target=None)] * 10
+            + _rows(10, image_type="FLAT", target="Calibration pool")
+            + _rows(10, image_type="DARK", filter_name=None, target="Calibration pool")
+            + _rows(10, image_type="BIAS", filter_name=None, target="Calibration pool")
         )
         progress = plan_progress(plan, rows)
         self.assertEqual(progress["light"][0]["surplus_count"], 5)
@@ -282,15 +287,243 @@ class PlanProgressTest(unittest.TestCase):
         """Flat, dark, and bias rows count toward their own groups."""
         plan = _plan()
         rows = [
-            _row(image_type="FLAT", filter_name="LP", duration="5.0", target=None),
-            _row(image_type="FLAT", filter_name="LP", duration="5.0", target=None),
-            _row(image_type="DARK", duration="60.0", target=None),
-            _row(image_type="BIAS", target=None),
+            _row(
+                image_type="FLAT",
+                filter_name="LP",
+                duration="5.0",
+                target="Calibration pool",
+            ),
+            _row(
+                image_type="FLAT",
+                filter_name="LP",
+                duration="5.0",
+                target="Calibration pool",
+            ),
+            _row(image_type="DARK", duration="60.0", target="Calibration pool"),
+            _row(image_type="BIAS", target="Calibration pool"),
         ]
         prog = plan_progress(plan, rows)
         self.assertEqual(prog["flat"][0]["acquired_count"], 2)
         self.assertEqual(prog["dark"][0]["acquired_count"], 1)
         self.assertEqual(prog["bias"][0]["acquired_count"], 1)
+
+    def test_pathless_calibration_rows_do_not_count(self):
+        """Rows without a usable path cannot satisfy copyable calibration groups."""
+        plan = _plan()
+        rows = [
+            _row(image_type="FLAT", filter_name="LP", target=None),
+            _row(image_type="DARK", duration="60.0", target=None),
+            _row(image_type="BIAS", target=None),
+        ]
+        progress = plan_progress(plan, rows)
+        for image_type in ("flat", "dark", "bias"):
+            with self.subTest(image_type=image_type):
+                self.assertEqual(progress[image_type][0]["acquired_count"], 0)
+                self.assertEqual(
+                    filter_metadata_rows(
+                        plan,
+                        rows,
+                        image_type,
+                        max_age_days=plan.calibration_window_days,
+                    ),
+                    [],
+                )
+
+    def test_repeated_canonical_dark_path_counts_once(self):
+        """Duplicate metadata rows cannot satisfy two required darks."""
+        plan = _plan(dark_frames=[{"exposure_time_seconds": 60.0, "total_count": 2}])
+        first = _row(
+            image_type="DARK",
+            filter_name=None,
+            duration="60.0",
+            target="Pool _plan-elsewhere_",
+            file_path="/tmp/_plan-elsewhere_/shared-dark.fits",
+        )
+        duplicate = {
+            **first,
+            "file_path": "/tmp/./_plan-elsewhere_/shared-dark.fits",
+        }
+
+        item = plan_progress(plan, [first, duplicate])["dark"][0]
+        counts = _calibration_source_counts(plan, [first, duplicate], "dark")[0]
+
+        self.assertEqual(item["acquired_count"], 1)
+        self.assertEqual(item["remaining_count"], 1)
+        self.assertEqual(sum(counts.values()), item["acquired_count"])
+        self.assertEqual(counts["shared_pool_acquired"], 1)
+
+    def test_conflicting_duplicate_is_excluded_from_matching(self):
+        """Conflicting match metadata excludes its whole canonical identity."""
+        plan = _plan()
+        first = _row(
+            image_type="DARK",
+            filter_name=None,
+            duration="60.0",
+            target="Pool",
+            file_path="/tmp/conflicting-dark.fits",
+        )
+        conflicting = {**first, "duration": "300.0"}
+
+        item = plan_progress(plan, [first, conflicting])["dark"][0]
+
+        self.assertEqual(item["acquired_count"], 0)
+
+    def test_shared_calibration_file_can_credit_multiple_plans_and_pointings(self):
+        """Identity dedup is local to one plan/pointing allocation."""
+        first_plan = _plan(
+            plan_id="plan-abc123",
+            pointings=[
+                {"ra_hours": 0.71, "dec_deg": 41.27},
+                {"ra_hours": 0.72, "dec_deg": 41.28},
+            ],
+        )
+        other_plan = _plan(plan_id="plan-other123")
+        shared = _row(
+            image_type="BIAS",
+            target="Shared pool",
+            file_path="/tmp/shared-bias.fits",
+        )
+
+        self.assertEqual(
+            plan_progress(first_plan, [shared], pointing_index=1)["bias"][0][
+                "acquired_count"
+            ],
+            1,
+        )
+        self.assertEqual(
+            plan_progress(first_plan, [shared], pointing_index=2)["bias"][0][
+                "acquired_count"
+            ],
+            1,
+        )
+        self.assertEqual(
+            plan_progress(other_plan, [shared])["bias"][0]["acquired_count"], 1
+        )
+
+    def test_exact_token_source_classification_and_pane_boundaries(self):
+        """Exact wrappers and canonical pane numbers govern ownership."""
+        single_id = "plan-abc123"
+        for path in (
+            f"/data/_{single_id}_/frame.fits",
+            f"/data/[{single_id}]/frame.fits",
+            f"/data/({single_id})/frame.fits",
+            f"/data/_{single_id}-1_/frame.fits",
+        ):
+            self.assertEqual(classify_plan_token(path, single_id), "own_token")
+        self.assertEqual(
+            classify_plan_token("/data/_plan-abc123-extra_/frame.fits", single_id),
+            "shared_pool",
+        )
+
+        mosaic_id = "plan-mosaic123"
+        inventory = {mosaic_id: 10}
+        self.assertEqual(
+            classify_plan_token(
+                f"/data/_{mosaic_id}-1_/frame.fits",
+                mosaic_id,
+                10,
+                inventory=inventory,
+                pointing_index=1,
+            ),
+            "own_token",
+        )
+        self.assertEqual(
+            classify_plan_token(
+                f"/data/_{mosaic_id}-10_/frame.fits",
+                mosaic_id,
+                10,
+                inventory=inventory,
+                pointing_index=1,
+            ),
+            "unknown_source",
+        )
+        for suffix in ("0", "01", "11"):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(
+                    classify_plan_token(
+                        f"/data/_{mosaic_id}-{suffix}_/frame.fits",
+                        mosaic_id,
+                        10,
+                        inventory=inventory,
+                    ),
+                    "unknown_source",
+                )
+
+    def test_loaded_base_pane_collision_is_unknown_but_still_pool_credit(self):
+        """A pane/base collision affects ownership only, never pool matching."""
+        mosaic_id = "plan-mosaic123"
+        collision_id = f"{mosaic_id}-1"
+        inventory = {mosaic_id: 2, collision_id: 1}
+        source = _row(
+            image_type="DARK",
+            filter_name=None,
+            duration="60.0",
+            target=f"_{collision_id}_",
+        )
+        self.assertEqual(
+            classify_plan_token(
+                source["file_path"],
+                mosaic_id,
+                2,
+                inventory=inventory,
+            ),
+            "unknown_source",
+        )
+        plan = _plan(
+            plan_id=mosaic_id,
+            pointings=[
+                {"ra_hours": 0.71, "dec_deg": 41.27},
+                {"ra_hours": 0.72, "dec_deg": 41.28},
+            ],
+        )
+        self.assertEqual(
+            plan_progress(plan, [source], inventory=inventory)["dark"][0][
+                "acquired_count"
+            ],
+            1,
+        )
+
+    def test_ambiguous_light_cannot_anchor_calibration_window(self):
+        """A colliding pane token is neither owned nor a session anchor."""
+        mosaic_id = "plan-mosaic123"
+        collision_id = f"{mosaic_id}-1"
+        plan = _plan(
+            plan_id=mosaic_id,
+            calibration_window_days=7,
+            pointings=[
+                {"ra_hours": 0.71, "dec_deg": 41.27},
+                {"ra_hours": 0.72, "dec_deg": 41.28},
+            ],
+        )
+        now = datetime(2026, 10, 20, tzinfo=UTC)
+        old_session = now - timedelta(days=30)
+        rows = [
+            _row(
+                image_type="LIGHT",
+                target=f"_{collision_id}_",
+                exposure_start=old_session.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            ),
+            _row(
+                image_type="DARK",
+                target=f"_{collision_id}_",
+                duration="60.0",
+                exposure_start=(old_session + timedelta(days=1)).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                ),
+            ),
+        ]
+
+        progress = plan_progress(
+            plan,
+            rows,
+            now=now,
+            inventory={mosaic_id: 2, collision_id: 1},
+        )
+
+        self.assertEqual(progress["light"][0]["acquired_count"], 0)
+        # With the ambiguous light excluded, calibration's existing fallback
+        # anchor is `now`, so the old dark is outside the seven-day window.
+        self.assertEqual(progress["dark"][0]["acquired_count"], 0)
 
     def test_flat_progress_ignores_exposure_mismatch(self):
         """Flats match by filter alone at any exposure, and report no exposure."""
@@ -299,8 +532,18 @@ class PlanProgressTest(unittest.TestCase):
         # satisfies the group.
         plan = _plan()
         rows = [
-            _row(image_type="FLAT", filter_name="LP", duration="10.0", target=None),
-            _row(image_type="FLAT", filter_name="SII", duration="10.0", target=None),
+            _row(
+                image_type="FLAT",
+                filter_name="LP",
+                duration="10.0",
+                target="Calibration pool",
+            ),
+            _row(
+                image_type="FLAT",
+                filter_name="SII",
+                duration="10.0",
+                target="Calibration pool",
+            ),
         ]
         prog = plan_progress(plan, rows)
         self.assertEqual(prog["flat"][0]["acquired_count"], 1)
@@ -370,9 +613,14 @@ class QualityFilterTest(unittest.TestCase):
         """Quality thresholds never apply to calibration frames."""
         plan = _plan()
         rows = [
-            _row(image_type="FLAT", filter_name="LP", duration="5.0", target=None),
-            _row(image_type="DARK", duration="60.0", target=None),
-            _row(image_type="BIAS", target=None),
+            _row(
+                image_type="FLAT",
+                filter_name="LP",
+                duration="5.0",
+                target="Calibration pool",
+            ),
+            _row(image_type="DARK", duration="60.0", target="Calibration pool"),
+            _row(image_type="BIAS", target="Calibration pool"),
         ]
         prog = plan_progress(plan, rows, max_hfr=1.0, min_detected_stars=50)
         self.assertEqual(prog["flat"][0]["acquired_count"], 1)
@@ -499,9 +747,14 @@ class QualityFilterTest(unittest.TestCase):
         """Calibration frames are never gated by the HFR sigma threshold."""
         plan = _plan()
         rows = [
-            _row(image_type="FLAT", filter_name="LP", duration="5.0", target=None),
-            _row(image_type="DARK", duration="60.0", target=None),
-            _row(image_type="BIAS", target=None),
+            _row(
+                image_type="FLAT",
+                filter_name="LP",
+                duration="5.0",
+                target="Calibration pool",
+            ),
+            _row(image_type="DARK", duration="60.0", target="Calibration pool"),
+            _row(image_type="BIAS", target="Calibration pool"),
         ]
         prog = plan_progress(plan, rows, max_hfr_st_dev=0.001)
         self.assertEqual(prog["flat"][0]["acquired_count"], 1)
@@ -570,8 +823,18 @@ class CalibrationAgeTest(unittest.TestCase):
         fresh = now.strftime("%Y-%m-%d %H:%M:%S")
         stale = (now - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
         rows = [
-            _row(image_type="DARK", duration="60.0", target=None, exposure_start=fresh),
-            _row(image_type="DARK", duration="60.0", target=None, exposure_start=stale),
+            _row(
+                image_type="DARK",
+                duration="60.0",
+                target="Calibration pool",
+                exposure_start=fresh,
+            ),
+            _row(
+                image_type="DARK",
+                duration="60.0",
+                target="Calibration pool",
+                exposure_start=stale,
+            ),
         ]
         prog = plan_progress(plan, rows)
         self.assertEqual(prog["dark"][0]["acquired_count"], 1)
@@ -580,7 +843,7 @@ class CalibrationAgeTest(unittest.TestCase):
     def test_calibration_missing_time_excluded(self):
         """A calibration row with no timestamp does not count."""
         plan = _plan()
-        row = _row(image_type="BIAS", target=None)
+        row = _row(image_type="BIAS", target="Calibration pool")
         del row["exposure_start_utc"]
         prog = plan_progress(plan, [row])
         self.assertEqual(prog["bias"][0]["acquired_count"], 0)
@@ -596,14 +859,14 @@ class CalibrationAgeTest(unittest.TestCase):
                 image_type="FLAT",
                 filter_name="LP",
                 duration="5.0",
-                target=None,
+                target="Calibration pool",
                 exposure_start=recent,
             ),
             _row(
                 image_type="FLAT",
                 filter_name="LP",
                 duration="5.0",
-                target=None,
+                target="Calibration pool",
                 exposure_start=old,
             ),
         ]
@@ -621,7 +884,7 @@ class CalibrationAgeTest(unittest.TestCase):
         dark = _row(
             image_type="DARK",
             duration="60.0",
-            target=None,
+            target="Calibration pool",
             exposure_start=(session + timedelta(days=3)).strftime("%Y-%m-%d %H:%M:%S"),
         )
         prog = plan_progress(plan, [light, dark], now=session + timedelta(days=4))
@@ -640,7 +903,7 @@ class CalibrationAgeTest(unittest.TestCase):
         dark = _row(
             image_type="DARK",
             duration="60.0",
-            target=None,
+            target="Calibration pool",
             exposure_start=(session + timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S"),
         )
         prog = plan_progress(plan, [light, dark], now=session + timedelta(days=31))
@@ -674,7 +937,7 @@ class CalibrationAgeTest(unittest.TestCase):
         dark = _row(
             image_type="DARK",
             duration="60.0",
-            target=None,
+            target="Calibration pool",
             exposure_start=(session + timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S"),
         )
         prog = plan_progress(plan, [light, dark], now=session + timedelta(days=60))
@@ -735,13 +998,13 @@ class CalibrationAgeTest(unittest.TestCase):
         old = _row(
             image_type="DARK",
             duration="60.0",
-            target=None,
+            target="Calibration pool",
             exposure_start=(session - timedelta(days=10)).strftime("%Y-%m-%d %H:%M:%S"),
         )
         recent = _row(
             image_type="DARK",
             duration="60.0",
-            target=None,
+            target="Calibration pool",
             exposure_start=(session - timedelta(days=3)).strftime("%Y-%m-%d %H:%M:%S"),
         )
         prog = plan_progress(plan, [light, old, recent], now=session)
@@ -756,7 +1019,7 @@ class CalibrationAgeTest(unittest.TestCase):
             _row(
                 image_type="DARK",
                 duration="60.0",
-                target=None,
+                target="Calibration pool",
                 exposure_start=now.strftime("%Y-%m-%d %H:%M:%S"),
             )
         ]
@@ -789,10 +1052,23 @@ class FilterMetadataRowsTest(unittest.TestCase):
         fresh = ref.strftime("%Y-%m-%d %H:%M:%S")
         stale = (ref - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
         rows = [
-            _row(image_type="DARK", duration="60.0", target=None, exposure_start=fresh),
-            _row(image_type="DARK", duration="60.0", target=None, exposure_start=stale),
             _row(
-                image_type="DARK", duration="300.0", target=None, exposure_start=fresh
+                image_type="DARK",
+                duration="60.0",
+                target="Calibration pool",
+                exposure_start=fresh,
+            ),
+            _row(
+                image_type="DARK",
+                duration="60.0",
+                target="Calibration pool",
+                exposure_start=stale,
+            ),
+            _row(
+                image_type="DARK",
+                duration="300.0",
+                target="Calibration pool",
+                exposure_start=fresh,
             ),
         ]
         out = filter_metadata_rows(plan, rows, "dark", max_age_days=7, now=ref)
@@ -806,9 +1082,24 @@ class FilterMetadataRowsTest(unittest.TestCase):
         # shot at. The wrong filter still does not.
         plan = _plan()
         rows = [
-            _row(image_type="FLAT", filter_name="LP", duration="5.0", target=None),
-            _row(image_type="FLAT", filter_name="SII", duration="5.0", target=None),
-            _row(image_type="FLAT", filter_name="LP", duration="10.0", target=None),
+            _row(
+                image_type="FLAT",
+                filter_name="LP",
+                duration="5.0",
+                target="Calibration pool",
+            ),
+            _row(
+                image_type="FLAT",
+                filter_name="SII",
+                duration="5.0",
+                target="Calibration pool",
+            ),
+            _row(
+                image_type="FLAT",
+                filter_name="LP",
+                duration="10.0",
+                target="Calibration pool",
+            ),
         ]
         out = filter_metadata_rows(plan, rows, "flat", max_age_days=7, now=self._ref())
         self.assertEqual(len(out), 2)
@@ -821,8 +1112,16 @@ class FilterMetadataRowsTest(unittest.TestCase):
         fresh = ref.strftime("%Y-%m-%d %H:%M:%S")
         stale = (ref - timedelta(days=3)).strftime("%Y-%m-%d %H:%M:%S")
         rows = [
-            _row(image_type="BIAS", target=None, exposure_start=fresh),
-            _row(image_type="BIAS", target=None, exposure_start=stale),
+            _row(
+                image_type="BIAS",
+                target="Calibration pool",
+                exposure_start=fresh,
+            ),
+            _row(
+                image_type="BIAS",
+                target="Calibration pool",
+                exposure_start=stale,
+            ),
         ]
         out = filter_metadata_rows(plan, rows, "bias", max_age_days=1, now=ref)
         self.assertEqual(len(out), 1)
@@ -830,7 +1129,7 @@ class FilterMetadataRowsTest(unittest.TestCase):
     def test_missing_time_excluded_when_window_set(self):
         """A row with no timestamp fails an active age window."""
         plan = _plan()
-        row = _row(image_type="BIAS", target=None)
+        row = _row(image_type="BIAS", target="Calibration pool")
         del row["exposure_start_utc"]
         out = filter_metadata_rows(plan, [row], "bias", max_age_days=7, now=self._ref())
         self.assertEqual(out, [])
@@ -916,24 +1215,32 @@ class FrameGroupConstraintsTest(unittest.TestCase):
         stamp = ref.strftime("%Y-%m-%d %H:%M:%S")
         rows = [
             # matching
-            _row(image_type="DARK", duration="60.0", target=None, exposure_start=stamp),
+            _row(
+                image_type="DARK",
+                duration="60.0",
+                target="Calibration pool",
+                exposure_start=stamp,
+            ),
             _row(
                 image_type="FLAT",
                 filter_name="LP",
                 duration="5.0",
-                target=None,
+                target="Calibration pool",
                 exposure_start=stamp,
             ),
-            _row(image_type="BIAS", target=None, exposure_start=stamp),
+            _row(image_type="BIAS", target="Calibration pool", exposure_start=stamp),
             # non-matching: wrong exposure / wrong filter
             _row(
-                image_type="DARK", duration="300.0", target=None, exposure_start=stamp
+                image_type="DARK",
+                duration="300.0",
+                target="Calibration pool",
+                exposure_start=stamp,
             ),
             _row(
                 image_type="FLAT",
                 filter_name="SII",
                 duration="5.0",
-                target=None,
+                target="Calibration pool",
                 exposure_start=stamp,
             ),
         ]
@@ -1112,7 +1419,7 @@ class PrivateHelperDefensivePathsTest(unittest.TestCase):
         self.assertTrue(_light_target_matches(plan, row_p10, pointing_index=10))
         self.assertFalse(_light_target_matches(plan, row_p1, pointing_index=10))
         self.assertFalse(_light_target_matches(plan, row_p11, pointing_index=1))
-        self.assertTrue(_light_target_matches(plan, row_p11, pointing_index=11))
+        self.assertFalse(_light_target_matches(plan, row_p11, pointing_index=11))
         self.assertTrue(_light_target_matches(plan, row_p1_bracket, pointing_index=1))
         self.assertFalse(_light_target_matches(plan, row_p10_bracket, pointing_index=1))
 
@@ -1514,9 +1821,13 @@ class FirstFitCreditTest(unittest.TestCase):
                 {"filter_name": "LP", "total_count": 10},
             ]
         )
-        rows = [
-            _row(image_type="FLAT", filter_name="LP", duration="5.0", target=None)
-        ] * 15
+        rows = _rows(
+            15,
+            image_type="FLAT",
+            filter_name="LP",
+            duration="5.0",
+            target="Calibration pool",
+        )
         progress = plan_progress(plan, rows)
         first, second = progress["flat"]
         # Group 1 sees all 15 (claiming 10 — its ask); group 2 sees the
@@ -1535,7 +1846,7 @@ class FirstFitCreditTest(unittest.TestCase):
         # Two bias groups ask 10 + 10; 15 frames exist. The old counting
         # credited all 15 to BOTH groups (complete at 15/20).
         plan = _plan(bias_frames=[{"total_count": 10}, {"total_count": 10}])
-        rows = [_row(image_type="BIAS", target=None)] * 15
+        rows = _rows(15, image_type="BIAS", target="Calibration pool")
         progress = plan_progress(plan, rows)
         first, second = progress["bias"]
         self.assertEqual(first["acquired_count"], 15)
@@ -1565,6 +1876,89 @@ class FirstFitCreditTest(unittest.TestCase):
         self.assertEqual(first["remaining_count"], 0)
         self.assertEqual(second["acquired_count"], 1)
         self.assertEqual(second["remaining_count"], 1)
+
+    def test_calibration_source_counts_follow_matching_and_first_fit(self):
+        """Source counts mirror valid matched rows and first-fit group claims."""
+        plan = _plan(
+            calibration_window_days=1,
+            flat_frames=[
+                {"filter_name": "LP", "total_count": 2},
+                {"filter_name": "LP", "total_count": 2},
+            ],
+        )
+        session = datetime(2026, 9, 1, 22, 0, 0)
+        stamp = session.strftime("%Y-%m-%dT%H:%M:%SZ")
+        rows = [
+            _row(
+                image_type="LIGHT",
+                target="M31 _plan-abc123_",
+                exposure_start=stamp,
+            ),
+            _row(
+                image_type="FLAT",
+                filter_name="LP",
+                target="M31 _plan-abc123_",
+                exposure_start=stamp,
+            ),
+            _row(
+                image_type="FLAT",
+                filter_name="LP",
+                target="Other _plan-999999_",
+                exposure_start=stamp,
+            ),
+            _row(
+                image_type="FLAT",
+                filter_name="LP",
+                target="Shared calibration pool",
+                exposure_start=stamp,
+            ),
+            # These rows fail matching and must not leak into source counts.
+            _row(
+                image_type="FLAT",
+                filter_name="SII",
+                target="Other _plan-999999_",
+                exposure_start=stamp,
+            ),
+            _row(
+                image_type="FLAT",
+                filter_name="LP",
+                target="Other _plan-999999_",
+                exposure_start=(session - timedelta(days=3)).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                ),
+            ),
+            _row(
+                image_type="FLAT",
+                filter_name="LP",
+                target=None,
+                exposure_start=stamp,
+            ),
+        ]
+        progress = plan_progress(plan, rows, now=session)
+        counts = _calibration_source_counts(plan, rows, "flat", now=session)
+
+        self.assertEqual(
+            [group["acquired_count"] for group in progress["flat"]], [3, 1]
+        )
+        self.assertEqual(
+            counts,
+            [
+                {
+                    "own_token_acquired": 1,
+                    "shared_pool_acquired": 1,
+                    "unknown_source_acquired": 1,
+                },
+                {
+                    "own_token_acquired": 0,
+                    "shared_pool_acquired": 0,
+                    "unknown_source_acquired": 1,
+                },
+            ],
+        )
+        self.assertEqual(
+            [sum(group.values()) for group in counts],
+            [group["acquired_count"] for group in progress["flat"]],
+        )
 
 
 if __name__ == "__main__":

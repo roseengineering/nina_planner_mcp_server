@@ -60,9 +60,8 @@ the folder is present (an interrupted cleanup's stale duplicate). Every file's
 size is verified after copying (``--checksum`` adds sha256);
 ``<dest>/archive-index.jsonl`` is an
 append-only log of archived plans. A selected file that vanishes between the
-metadata read and the copy is skipped and listed under ``missing`` (a run in
-which NO selected frame could be copied is refused rather than committed
-empty — junk copies never rescue such a run). N.I.N.A. ``BAD_`` rejects
+metadata read and the copy fails the plan and its partial staging directory is
+discarded. N.I.N.A. ``BAD_`` rejects
 never reach the copy loop at all (``read_imaging_csv`` drops their rows at
 read time) and are reported by ``audit_plans``' ``bad`` disk count and the
 manifest's ``disk.rejected``; the rest of that row-driven classification
@@ -83,17 +82,27 @@ import hashlib
 import json
 import shutil
 import sys
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from . import config, metadata, plan_utils
-from .imaging import read_imaging_csv, read_weather_rows
+from .imaging import (
+    _read_imaging_csv_detailed,
+    canonical_file_identity,
+    deduplicate_imaging_rows,
+    read_weather_rows,
+)
 from .models.plan import ObservationPlan
 from .progress import (
+    PlanTokenInventory,
+    _calibration_source_counts,
+    classify_plan_token,
     filter_metadata_rows,
+    group_verdict,
     is_junk_row,
-    path_has_id,
     plan_progress,
     progress_verdict,
 )
@@ -113,10 +122,23 @@ _FOLDER_NAMES: dict[str, str] = {
 _INDEX_NAME = "archive-index.jsonl"
 _MANIFEST_NAME = "manifest.json"
 _PLAN_KEYS = ("pointings", "light_frames", "plan_id")
+_TOKEN_INVENTORY: ContextVar[PlanTokenInventory | None] = ContextVar(
+    "nina_archive_token_inventory", default=None
+)
 
 
 class ArchiveError(Exception):
     """A plan could not be archived; the message is user-facing."""
+
+
+@contextmanager
+def _using_token_inventory(inventory: PlanTokenInventory) -> Iterator[None]:
+    """Make the loaded-plan inventory available to stable helper contracts."""
+    token = _TOKEN_INVENTORY.set(inventory)
+    try:
+        yield
+    finally:
+        _TOKEN_INVENTORY.reset(token)
 
 
 # ---------------------------------------------------------------- helpers
@@ -324,7 +346,13 @@ def _progress_facts(
     light_acquired = 0
     plan_level: dict[str, list[dict[str, Any]]] | None = None
     for index in range(1, len(plan.pointings) + 1):
-        progress = plan_progress(plan, rows, pointing_index=index, now=now)
+        progress = plan_progress(
+            plan,
+            rows,
+            pointing_index=index,
+            now=now,
+            inventory=_TOKEN_INVENTORY.get(),
+        )
         if index == 1:
             plan_level = progress
         if not progress_verdict(progress)["complete"]:
@@ -344,6 +372,142 @@ def _progress_facts(
     return complete, counts
 
 
+def _eligibility_facts(
+    plan: ObservationPlan,
+    rows: list[dict[str, Any]],
+    now: datetime,
+    *,
+    inventory: PlanTokenInventory | None = None,
+) -> dict[str, Any]:
+    """Return the natural per-pointing/per-group archive eligibility report."""
+    pointings: list[dict[str, Any]] = []
+    complete = True
+    for index, pointing in enumerate(plan.pointings, start=1):
+        progress = plan_progress(
+            plan,
+            rows,
+            pointing_index=index,
+            now=now,
+            inventory=inventory,
+        )
+        groups: list[dict[str, Any]] = []
+        pointing_complete = True
+        for frame_type in ("light", "flat", "dark", "bias"):
+            source_counts = (
+                _calibration_source_counts(
+                    plan,
+                    rows,
+                    frame_type,
+                    pointing_index=index,
+                    now=now,
+                    inventory=inventory,
+                )
+                if frame_type != "light"
+                else []
+            )
+            for group_index, item in enumerate(progress[frame_type], start=1):
+                verdict = group_verdict(item)
+                if verdict != "complete":
+                    pointing_complete = False
+                group: dict[str, Any] = {
+                    "frame_type": frame_type,
+                    "group_index": group_index,
+                    "expected": int(item["total_count"]),
+                    "acquired": int(item["acquired_count"]),
+                    "deficit": max(
+                        int(item["total_count"]) - int(item["acquired_count"]), 0
+                    ),
+                    "remaining": int(item["remaining_count"]),
+                    "verdict": verdict,
+                }
+                if frame_type != "light":
+                    group["window_open"] = item.get("window_open")
+                    group["window_end"] = item.get("window_end")
+                    group.update(source_counts[group_index - 1])
+                groups.append(group)
+        complete = complete and pointing_complete
+        pointings.append(
+            {
+                "pointing_index": index,
+                "label": getattr(pointing, "label", None),
+                "complete": pointing_complete,
+                "groups": groups,
+            }
+        )
+    return {"complete": complete, "pointings": pointings}
+
+
+def _manifest_eligibility(
+    facts: dict[str, Any], *, all_override: bool
+) -> dict[str, Any]:
+    """Add the policy and explicit acquisition-override fields to eligibility."""
+    override_applied = bool(all_override and not facts["complete"])
+    return {
+        "complete": facts["complete"],
+        "override_applied": override_applied,
+        "override_flag": "--all" if override_applied else None,
+        "policy": "shared_calibration_pool",
+        "pointings": facts["pointings"],
+    }
+
+
+def _eligibility_decision(
+    *,
+    complete: bool,
+    all_override: bool,
+    existing: bool,
+    force: bool,
+) -> str:
+    """Name the gate outcome independently from a plan's natural verdict."""
+    if not complete and not all_override:
+        return "skip_incomplete"
+    if existing and not force:
+        return "already_archived"
+    if existing and force:
+        return "rebuild_with_force"
+    if not complete:
+        return "stage_with_all_override"
+    return "stage"
+
+
+def _print_eligibility(
+    plan_file: Path, facts: dict[str, Any], decision: str, *, all_supplied: bool
+) -> None:
+    """Print every pointing and group in the structured eligibility facts."""
+    natural = "complete" if facts["complete"] else "incomplete"
+    override = "; --all supplied" if all_supplied else ""
+    print(
+        f"📊 {plan_file.name}: natural completion={natural}; "
+        f"decision={decision}{override}; policy=shared_calibration_pool"
+    )
+    for pointing in facts["pointings"]:
+        label = f" {pointing['label']!r}" if pointing["label"] else ""
+        result = "complete" if pointing["complete"] else "incomplete"
+        print(
+            f"  pointing {pointing['pointing_index']}{label}: "
+            f"natural completion={result}"
+        )
+        for group in pointing["groups"]:
+            detail = (
+                f"expected={group['expected']} acquired={group['acquired']} "
+                f"deficit={group['deficit']} remaining={group['remaining']} "
+                f"verdict={group['verdict']}"
+            )
+            if group["frame_type"] != "light":
+                detail += (
+                    f" window_open={group['window_open']} "
+                    f"window_end={group['window_end']} "
+                    f"own_token_acquired={group['own_token_acquired']} "
+                    f"shared_pool_acquired={group['shared_pool_acquired']} "
+                    f"unknown_source_acquired={group['unknown_source_acquired']}"
+                )
+            blocker = " [blocks default gate]" if group["verdict"] != "complete" else ""
+            print(
+                f"    {group['frame_type'].upper()} group {group['group_index']}: "
+                f"{detail}{blocker}"
+            )
+
+
 def _select_frames(
     plan: ObservationPlan, rows: list[dict[str, Any]], now: datetime
 ) -> dict[str, list[dict[str, Any]]]:
@@ -353,29 +517,37 @@ def _select_frames(
     frames: attribution is token-only (see ``filter_metadata_rows``), so
     any filter/exposure the plan shot ships — credited counts answer a
     narrower, per-group question.  Calibration: the pooled matchers,
-    unioned across pointings' session windows and deduped by path.  Rows
+    unioned across pointings' session windows and deduped by canonical path
+    identity.  Rows
     with no recorded file path are dropped — they can never be copied.
     """
     selected: dict[str, dict[str, dict[str, Any]]] = {
         t.lower(): {} for t in _ARCHIVE_TYPES
     }
+    unique_rows, _diagnostics = deduplicate_imaging_rows(rows)
+    inventory = _TOKEN_INVENTORY.get()
 
     def add(image_type: str, row: dict[str, Any]) -> None:
         file_path = str(row.get("file_path") or "").strip()
         if file_path:
-            selected[image_type][file_path] = row
+            identity = canonical_file_identity(file_path)
+            if identity is not None:
+                selected[image_type][identity] = row
 
     for index in range(1, len(plan.pointings) + 1):
-        for row in filter_metadata_rows(plan, rows, "LIGHT", pointing_index=index):
+        for row in filter_metadata_rows(
+            plan, unique_rows, "LIGHT", pointing_index=index, inventory=inventory
+        ):
             add("light", row)
         for image_type in ("FLAT", "DARK", "BIAS"):
             for row in filter_metadata_rows(
                 plan,
-                rows,
+                unique_rows,
                 image_type,
                 pointing_index=index,
                 max_age_days=plan.calibration_window_days,
                 now=now,
+                inventory=inventory,
             ):
                 add(image_type.lower(), row)
     return {
@@ -407,6 +579,8 @@ def _divert_frames(
     plan: ObservationPlan,
     rows: list[dict[str, Any]],
     shipped: set[str],
+    *,
+    inventory: PlanTokenInventory | None = None,
 ) -> list[tuple[dict[str, Any], str]]:
     """Own-token rows no plan ships into a type folder → ``(row, reason)``.
 
@@ -419,20 +593,29 @@ def _divert_frames(
     - ``uncredited`` — real data no group credited: calibration outside
       every window, an exposure no group asked for.
 
-    ``shipped`` is the union of EVERY plan's selection, so a pooled frame
-    another plan archives into its own ``darks/`` is left alone here — one
-    good dark must not be duplicated into this folder and mislabelled as
-    junk. Own-token scoping is ``path_has_id`` on the base id (bare,
-    pane-suffixed and bracketed forms), exactly ``disk_report``'s, so other
-    plans' rows never leak in.
+    ``shipped`` is the union of EVERY plan's canonical file identities, so a
+    pooled frame another plan archives into its own ``darks/`` is left alone
+    here — one good dark must not be duplicated into this folder and
+    mislabelled as junk. Own-token scoping uses the exact inventory-aware
+    token classifier, so malformed pane suffixes and base-ID/pane-ID
+    collisions are not claimed.
     """
-    base_id = plan._base_plan_id()
+    normalized, _diagnostics = deduplicate_imaging_rows(rows)
     diverted: list[tuple[dict[str, Any], str]] = []
-    for row in rows:
+    for row in normalized:
         path = str(row.get("file_path") or "")
-        if not path or path in shipped:
+        identity = canonical_file_identity(path)
+        if not path or identity is None or identity in shipped:
             continue
-        if not path_has_id(path, base_id):
+        if (
+            classify_plan_token(
+                path,
+                plan._base_plan_id(),
+                len(plan.pointings),
+                inventory=inventory,
+            )
+            != "own_token"
+        ):
             continue
         image_type = str(row.get("image_type") or "").upper()
         reason = "degenerate" if is_junk_row(plan, row, image_type) else "uncredited"
@@ -447,6 +630,8 @@ def disk_report(
     dropped: list[dict[str, Any]],
     selected: dict[str, list[dict[str, Any]]],
     divert: list[tuple[dict[str, Any], str]],
+    *,
+    inventory: PlanTokenInventory | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """The manifest's ``disk`` section — CSV-row-driven, NO directory walk.
 
@@ -466,24 +651,33 @@ def disk_report(
       ``reason``. These ARE in the folder — under ``junk/`` — which is what
       makes them read *preserved* to ``nina-purge`` instead of holding the
       directory.
-    - ``not_selected`` — a live own-token row this run did not ship because
-      ANOTHER plan's selection ships it (pooled calibration):
-      informational, preserved by that plan's manifest.
+    - ``not_selected`` — a live row exactly owned by this plan that this run
+      did not ship because ANOTHER plan's selection ships it (pooled
+      calibration): informational, preserved by that plan's manifest.
 
-    Scope: rows only. A file no CSV row ever recorded is invisible by
-    construction (the Session Metadata plugin is trusted). Own-token scoping
-    is ``path_has_id`` on the base id, so other plans' pooled rows never
-    leak into ``not_selected``.
+    Scope: rows only. Canonical path identity prevents aliases or duplicate
+    records from appearing twice. A file no CSV row ever recorded is invisible
+    by construction (the Session Metadata plugin is trusted). Own-token
+    scoping uses the exact inventory-aware classifier, so broad-prefix
+    lookalikes and ambiguous tokens never leak into ``not_selected``.
     """
     selected_paths = {
-        str(row.get("file_path") or "")
+        identity
         for frames in selected.values()
         for row in frames
+        if (identity := canonical_file_identity(row.get("file_path"))) is not None
     }
     rejected: list[dict[str, Any]] = []
     gone: list[dict[str, Any]] = []
-    for row in dropped:
+    unique_dropped, _dropped_diagnostics = deduplicate_imaging_rows(dropped)
+    seen_dropped: set[str] = set()
+    for row in unique_dropped:
         path = str(row.get("file_path") or "")
+        identity = canonical_file_identity(path)
+        if identity is not None and identity in seen_dropped:
+            continue
+        if identity is not None:
+            seen_dropped.add(identity)
         entry: dict[str, Any] = {
             "type": str(row.get("image_type") or "").upper(),
             "source": path,
@@ -495,14 +689,35 @@ def disk_report(
         else:
             gone.append(entry)
 
-    divert_paths = {str(row.get("file_path") or "") for row, _r in divert}
+    divert_paths = {
+        identity
+        for row, _reason in divert
+        if (identity := canonical_file_identity(row.get("file_path"))) is not None
+    }
     not_selected: list[dict[str, Any]] = []
-    base_id = plan._base_plan_id()
-    for row in rows:
+    normalized, _diagnostics = deduplicate_imaging_rows(rows)
+    seen_not_selected: set[str] = set()
+    for row in normalized:
         path = str(row.get("file_path") or "")
-        if not path or path in selected_paths or path in divert_paths:
+        identity = canonical_file_identity(path)
+        if (
+            not path
+            or identity is None
+            or identity in selected_paths
+            or identity in divert_paths
+            or identity in seen_not_selected
+        ):
             continue
-        if path_has_id(path, base_id):
+        if (
+            classify_plan_token(
+                path,
+                plan._base_plan_id(),
+                len(plan.pointings),
+                inventory=inventory,
+            )
+            == "own_token"
+        ):
+            seen_not_selected.add(identity)
             not_selected.append(
                 {
                     "type": str(row.get("image_type") or "").upper(),
@@ -523,6 +738,21 @@ def disk_report(
         "not_selected": not_selected,
         "junk": junk,
     }
+
+
+def _archive_source_identities(
+    selected: dict[str, list[dict[str, Any]]],
+    divert: list[tuple[dict[str, Any], str]],
+) -> set[str]:
+    """Canonical identities of every frame selected for this plan archive."""
+    identities: set[str] = set()
+    rows = [row for frames in selected.values() for row in frames]
+    rows.extend(row for row, _reason in divert)
+    for row in rows:
+        identity = canonical_file_identity(row.get("file_path"))
+        if identity is not None:
+            identities.add(identity)
+    return identities
 
 
 # -------------------------------------------------------------- copying
@@ -552,6 +782,8 @@ def _archive_one(
     imaging_root: Path,
     write_metadata: bool,
     checksum: bool,
+    eligibility: dict[str, Any] | None = None,
+    metadata_conflicts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Copy one plan's frames + JSON into ``dest`` (atomic per folder).
 
@@ -565,9 +797,9 @@ def _archive_one(
     see ``disk_report``) lands in the manifest verbatim.  Raises
     ``ArchiveError`` when the copy/verify itself fails — or when no selected
     frame at all could be copied, even if every ``divert`` file copied fine
-    (a folder of nothing but junk must never masquerade as an archive) — with
-    the staging dir cleaned up first; an individual file that can't be found
-    is skipped and recorded under the manifest's ``missing`` instead.
+    (a folder of nothing but junk must never masquerade as an archive), or if
+    any source file vanishes/cannot be copied — with the staging dir cleaned
+    up first.
     """
     folder = _folder_name(plan_file, plan)
     # _dest_child, not a bare `dest / folder`: `final` is the commit
@@ -588,6 +820,8 @@ def _archive_one(
     copied = 0
     junk_copied = 0
     junk_kept: list[tuple[dict[str, Any], str]] = []
+    selected_source_identities = _archive_source_identities(selected, divert)
+    copied_source_identities: set[str] = set()
 
     def copy_one(
         row: dict[str, Any],
@@ -600,15 +834,22 @@ def _archive_one(
         """Copy one row's file into ``type_dir``; ``(src, rel_path, size)``.
 
         Returns None when the source vanished BETWEEN the metadata read and
-        this copy (recorded under ``missing``). read_imaging_csv already
+        this copy (recorded under ``missing``), or when this canonical source
+        was already copied into the plan archive. read_imaging_csv already
         drops rows gone at read time — which is also how N.I.N.A. BAD_
-        rejects never reach selection (the CSV names the pre-rename file) —
-        so a vanish here is a genuine mid-run change: skip the file, record
-        it, and keep the otherwise-complete archive.
+        rejects never reach selection (the CSV names the pre-rename file).
         """
         src = Path(str(row.get("file_path") or ""))
         if not src.is_file():
             missing.append({"type": type_name, "source": str(src)})
+            return None
+        identity = canonical_file_identity(src)
+        if identity is None:
+            missing.append({"type": type_name, "source": str(src)})
+            return None
+        if identity in copied_source_identities:
+            # A source can satisfy multiple pooled groups, but one plan archive
+            # must contain only one copy of its canonical file identity.
             return None
         name = src.name
         if name in used_names:
@@ -620,7 +861,11 @@ def _archive_one(
                 else f"{name}_{len(used_names)}"
             )
         used_names.add(name)
-        size = _copy_file(src, type_dir / name, checksum=checksum)
+        try:
+            size = _copy_file(src, type_dir / name, checksum=checksum)
+        except Exception as exc:
+            raise ArchiveError(f"could not copy source {src}: {exc}") from exc
+        copied_source_identities.add(identity)
         rel_path = f"{type_dir.name}/{name}"
         rel_map[str(row["file_path"])] = rel_path
         return src, rel_path, size
@@ -706,6 +951,14 @@ def _archive_one(
                     junk_dir / "ImageMetaData.csv", sidecar_rows, rel_map
                 )
 
+        if missing:
+            paths = ", ".join(entry["source"] for entry in missing)
+            raise ArchiveError(f"selected source file(s) vanished before copy: {paths}")
+        if copied_source_identities != selected_source_identities:
+            raise ArchiveError(
+                "archive copy integrity mismatch: selected and copied source "
+                "identities differ"
+            )
         if copied == 0:
             # Selection was non-empty (the CLI checks that earlier), but not
             # one selected file could be copied — committing a folder with a
@@ -726,10 +979,21 @@ def _archive_one(
         shutil.copy2(plan_file, staging / "plan.json")
         warnings: list[str] = []
         if not complete:
-            warnings.append(
-                "archived with --all while incomplete; remaining counts were "
-                "nonzero for some frame group"
-            )
+            deficits = [
+                (
+                    f"P{pointing['pointing_index']} "
+                    f"{group['frame_type'].upper()} group {group['group_index']} "
+                    f"deficit={group['deficit']} ({group['verdict']})"
+                )
+                for pointing in (eligibility or {}).get("pointings", [])
+                for group in pointing.get("groups", [])
+                if int(group.get("deficit", 0)) > 0
+                and group.get("verdict") != "complete"
+            ]
+            detail = "; ".join(deficits) or "one or more groups have deficits"
+            warnings.append(f"archived with --all while incomplete: {detail}")
+        for diagnostic in metadata_conflicts or []:
+            warnings.append(diagnostic["message"])
         for image_type, numbers in counts.items():
             if numbers["archived"] < numbers["expected"]:
                 window_note = ""
@@ -742,11 +1006,6 @@ def _archive_one(
                     f"{image_type.upper()}: {numbers['archived']} archived "
                     f"of {numbers['expected']} expected{window_note}"
                 )
-        if missing:
-            warnings.append(
-                f"{len(missing)} frame(s) missing on disk — "
-                "archived without them (see the manifest's missing list)"
-            )
         if junk_kept:
             degenerate = sum(1 for _row, reason in junk_kept if reason == "degenerate")
             warnings.append(
@@ -779,6 +1038,22 @@ def _archive_one(
             "pointing_count": len(plan.pointings),
             "imaging_root": str(imaging_root),
             "complete": complete,
+            "eligibility": eligibility
+            or {
+                "complete": complete,
+                "override_applied": False,
+                "override_flag": None,
+                "policy": "shared_calibration_pool",
+                "pointings": [],
+            },
+            "archive_integrity": {
+                "status": "verified",
+                "selected_source_count": len(selected_source_identities),
+                "copied_source_count": len(copied_source_identities),
+                "unverified_source_count": len(
+                    selected_source_identities - copied_source_identities
+                ),
+            },
             "counts": counts,
             "files": manifest_files,
             "file_count": copied + junk_copied,
@@ -824,6 +1099,12 @@ def _archive_one(
         "folder": folder,
         "target": plan.target,
         "complete": complete,
+        "archive_integrity": {
+            "status": "verified",
+            "selected_source_count": len(selected_source_identities),
+            "copied_source_count": len(copied_source_identities),
+            "unverified_source_count": 0,
+        },
         "counts": counts,
         "file_count": copied + junk_copied,
         "junk": junk_copied,
@@ -896,6 +1177,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         help="report what would be archived; write nothing",
+    )
+    parser.add_argument(
+        "--explain-progress",
+        action="store_true",
+        help="show per-pointing progress, calibration pool credit, and gate decisions",
     )
     parser.add_argument(
         "--checksum",
@@ -981,9 +1267,11 @@ async def run(args: argparse.Namespace) -> int:
     try:
         # One walk over the imaging root for every frame type (was one walk
         # per type), with the weather sidecar merged into the light rows.
-        rows, dropped_rows = read_imaging_csv(
+        rows, dropped_rows, metadata_conflicts = _read_imaging_csv_detailed(
             root=imaging_root, image_type=None, report_dropped=True
         )
+        for diagnostic in metadata_conflicts:
+            print(f"⚠ metadata conflict: {diagnostic['message']}", file=sys.stderr)
         if getattr(args, "weather", True):
             merged = iter(
                 _merge_weather([r for r in rows if r["frame_type"] == "LIGHT"])
@@ -1017,6 +1305,16 @@ async def run(args: argparse.Namespace) -> int:
             continue
         loaded.append((plan_file, plan))
 
+    try:
+        inventory = await plan_utils.load_plan_token_inventory(
+            project_dir,
+            extra_plans=(plan for _path, plan in loaded),
+            exclude_paths=(dest,),
+        )
+    except Exception as exc:
+        print(f"✗ cannot build plan-token inventory: {exc}", file=sys.stderr)
+        return 1
+
     # PASS 2 — selection for EVERY loaded plan, including the ones pass 3
     # skips as incomplete: `shipped` is what tells _divert_frames whether
     # another plan already archives a row (pooled calibration), and an
@@ -1026,38 +1324,49 @@ async def run(args: argparse.Namespace) -> int:
     shipped: set[str] = set()
     selections: list[dict[str, list[dict[str, Any]]]] = []
     for _loaded_file, loaded_plan in loaded:
-        selected = _without_degenerate(
-            loaded_plan, _select_frames(loaded_plan, rows, now)
-        )
+        with _using_token_inventory(inventory):
+            selected = _without_degenerate(
+                loaded_plan, _select_frames(loaded_plan, rows, now)
+            )
         selections.append(selected)
         shipped.update(
-            str(row["file_path"])
+            identity
             for frames in selected.values()
             for row in frames
-            if row.get("file_path")
+            if (identity := canonical_file_identity(row.get("file_path"))) is not None
         )
 
     # PASS 3 — gate, divert, report, copy.
     for (plan_file, plan), selected in zip(loaded, selections, strict=True):
-        complete, counts = _progress_facts(plan, rows, now)
+        facts = _eligibility_facts(plan, rows, now, inventory=inventory)
+        complete = bool(facts["complete"])
+        with _using_token_inventory(inventory):
+            _progress_complete, counts = _progress_facts(plan, rows, now)
         if not complete and not args.all:
+            decision = _eligibility_decision(
+                complete=complete,
+                all_override=args.all,
+                existing=False,
+                force=args.force,
+            )
+            if args.explain_progress:
+                _print_eligibility(plan_file, facts, decision, all_supplied=args.all)
             deficit = ", ".join(
-                f"{t.upper()} {n['acquired']}/{n['expected']}"
-                for t, n in counts.items()
-                if n["acquired"] < n["expected"]
+                f"P{pointing['pointing_index']} {group['frame_type'].upper()} "
+                f"{group['acquired']}/{group['expected']} ({group['verdict']})"
+                for pointing in facts["pointings"]
+                for group in pointing["groups"]
+                if group["verdict"] != "complete"
             )
             skipped.append(
-                (plan_file, f"incomplete ({deficit}) — pass --all to archive")
+                (
+                    plan_file,
+                    f"incomplete ({deficit}) — pass --all to archive "
+                    f"(decision={decision})",
+                )
             )
             continue
 
-        # Own-token rows no plan ships: diverted to junk/ so they land in
-        # manifest.files[] and stop holding their directory in nina-purge.
-        divert = _divert_frames(plan, rows, shipped)
-        # counts[..]["archived"] is set inside _archive_one from what
-        # actually shipped — skipped files must not count as archived.
-        disk = disk_report(plan, rows, dropped_rows, selected, divert)
-        file_count = sum(len(v) for v in selected.values())
         try:
             folder = _folder_name(plan_file, plan)
         except ArchiveError as exc:
@@ -1067,6 +1376,59 @@ async def run(args: argparse.Namespace) -> int:
             errors.append((plan_file, str(exc)))
             continue
 
+        # An interrupted --force swap can leave the previous archive at
+        # .<folder>.replaced with the folder itself absent. Restore it before
+        # classifying a live destination. A dry-run predicts that recovery
+        # without changing either sibling.
+        final = dest / folder
+        previous = final.with_name(f".{final.name}.replaced")
+        if not args.dry_run:
+            try:
+                _recover_replaced(final)
+            except OSError as exc:
+                errors.append((plan_file, f"could not restore interrupted swap: {exc}"))
+                continue
+        existing = (
+            final.exists() or previous.exists() if args.dry_run else final.exists()
+        )
+        decision = _eligibility_decision(
+            complete=complete,
+            all_override=args.all,
+            existing=existing,
+            force=args.force,
+        )
+        if args.explain_progress:
+            _print_eligibility(plan_file, facts, decision, all_supplied=args.all)
+
+        if decision == "already_archived":
+            skipped.append(
+                (
+                    plan_file,
+                    f"already archived at {dest / folder} (decision={decision})",
+                )
+            )
+            continue
+
+        # Own-token rows no plan ships: diverted to junk/ so they land in
+        # manifest.files[] and stop holding their directory in nina-purge.
+        divert = _divert_frames(plan, rows, shipped, inventory=inventory)
+        # counts[..]["archived"] is set inside _archive_one from what
+        # actually shipped — skipped files must not count as archived.
+        disk = disk_report(
+            plan,
+            rows,
+            dropped_rows,
+            selected,
+            divert,
+            inventory=inventory,
+        )
+        file_count = sum(len(v) for v in selected.values())
+        source_count = len(_archive_source_identities(selected, divert))
+        if file_count == 0:
+            errors.append((plan_file, "no frames on disk match this plan"))
+            continue
+
+        eligibility = _manifest_eligibility(facts, all_override=args.all)
         if args.dry_run:
             total = 0
             for row_path in [
@@ -1089,36 +1451,21 @@ async def run(args: argparse.Namespace) -> int:
             junk_part = f", {len(divert)} junk" if divert else ""
             print(
                 f"🔍 would archive {plan_file.name} → {folder}/ "
-                f"({file_count} files{junk_part}, {_human_bytes(total)}, "
-                f"{'complete' if complete else 'incomplete, --all'}"
-                f"{anomalies})"
+                f"({file_count + len(divert)} frame files, {source_count} "
+                f"distinct source(s) selected for copy{junk_part}, "
+                f"{_human_bytes(total)}, "
+                f"natural completion={'complete' if complete else 'incomplete'}, "
+                f"decision={decision}{anomalies})"
             )
             archived.append(
                 {
                     "plan_id": plan._base_plan_id(),
                     "folder": folder,
                     "file_count": file_count + len(divert),
+                    "selected_source_count": source_count,
                     "total_bytes": total,
                 }
             )
-            continue
-
-        # An interrupted --force swap can leave the previous archive at
-        # .<folder>.replaced with the folder itself absent; put it back
-        # before the skip/commit decision below, or a non-forced run would
-        # silently rebuild the plan it already has.
-        try:
-            _recover_replaced(dest / folder)
-        except OSError as exc:
-            errors.append((plan_file, f"could not restore interrupted swap: {exc}"))
-            continue
-
-        if (dest / folder).exists() and not args.force:
-            skipped.append((plan_file, f"already archived at {dest / folder}"))
-            continue
-
-        if file_count == 0:
-            errors.append((plan_file, "no frames on disk match this plan"))
             continue
 
         try:
@@ -1134,25 +1481,27 @@ async def run(args: argparse.Namespace) -> int:
                 imaging_root=imaging_root,
                 write_metadata=not args.no_image_metadata,
                 checksum=args.checksum,
+                eligibility=eligibility,
+                metadata_conflicts=metadata_conflicts,
             )
         except ArchiveError as exc:
             errors.append((plan_file, str(exc)))
             continue
         archived.append(record)
+        integrity = record["archive_integrity"]
         print(
             f"📦 {plan_file.name} → {record['folder']}/ "
-            f"({record['file_count']} files, "
-            f"{_human_bytes(record['total_bytes'])})"
+            f"({record['file_count']} frame files; "
+            f"{integrity['selected_source_count']} distinct source(s) selected, "
+            f"{integrity['copied_source_count']} copied+verified; "
+            f"{_human_bytes(record['total_bytes'])}, "
+            f"natural completion={'complete' if complete else 'incomplete'}, "
+            f"decision={decision})"
         )
         if record.get("junk"):
             print(
                 f"  🗑 {plan_file.name}: {record['junk']} own-token frame(s) "
                 "no plan ships → junk/ (degenerate or uncredited)"
-            )
-        if record.get("missing"):
-            print(
-                f"  ⚠ {plan_file.name}: {record['missing']} selected "
-                "frame(s) missing on disk — skipped, see the manifest"
             )
         if disk["rejected"] or disk["gone"]:
             print(

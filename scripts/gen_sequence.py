@@ -122,6 +122,18 @@ async def _generate(args: argparse.Namespace) -> tuple[dict[str, Any] | None, st
         plan = await plan_utils.load_plan(args.plan)
     except Exception as exc:
         raise ScriptError(f"{args.plan}: {exc}") from exc
+    inventory: dict[str, int] | None
+    try:
+        inventory = await plan_utils.load_plan_token_inventory(extra_plans=(plan,))
+    except Exception as exc:
+        if args.mode == "remaining":
+            raise ScriptError(
+                f"cannot compute remaining frames: {exc}. "
+                "Pass --mode full to generate the whole plan regardless."
+            ) from exc
+        # The full-mode note is advisory; an incomplete project inventory
+        # must not turn into a current-plan-only completion claim.
+        inventory = None
 
     # Same validation order as load_sequence: cheap plan/profile checks
     # first, so a bad plan never auto-connects a device on the way to failing.
@@ -158,6 +170,7 @@ async def _generate(args: argparse.Namespace) -> tuple[dict[str, Any] | None, st
             pointing_index=pointing_index,
             **plan_utils.quality_kwargs(plan),
             now=now,
+            inventory=inventory,
         )
         items = progress[group]
         if all(item["remaining_count"] == 0 for item in items):
@@ -203,6 +216,7 @@ async def _generate(args: argparse.Namespace) -> tuple[dict[str, Any] | None, st
             pointing_index,
             total,
             datetime.now(UTC).replace(microsecond=0),
+            inventory,
         )
 
     # Attribution guard: without $$TARGETNAME$$ in the FilePattern the

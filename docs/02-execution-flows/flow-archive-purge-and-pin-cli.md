@@ -85,67 +85,93 @@ sequenceDiagram
 
 ## 4. Flow 2: Three-Pass Atomic Plan Archiving (`nina-archive`)
 
-Implemented in `nina_planner/archive.py:1-1204`. `archive.run(args)` (`lines 924-1188`) executes a three-pass pipeline so that shared calibration frames and own-token uncredited/degenerate frames are reconciled across **all** project plans before any archive folder is staged.
+Implemented in `nina_planner/archive.py`. `archive.run(args)` executes a three-pass pipeline so shared calibration frames and exact own-token uncredited/degenerate frames are reconciled across **all** loaded plans before any archive folder is staged. Matching, progress, and archive bookkeeping count canonical source-file identities once; conflicting metadata for one identity is excluded and diagnosed rather than arbitrarily credited.
+
+Token ownership uses one inventory built from the full project plus successfully loaded explicit selections (including selected files outside the project), with `--dest` and descendants excluded. Explicit arguments still decide which plans are copied: unselected project plans participate only in resolving collisions such as a mosaic's pane token matching another plan's base ID.
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor CLI as Operator / Agent
     participant Run as archive.run<br/>(archive.py:924-1188)
-    participant Meta as metadata / imaging<br/>(metadata.py:22-47, imaging.py:167-222)
-    participant Prog as progress<br/>(progress.py:409-687)
-    participant Stage as _archive_one<br/>(archive.py:542-836)
+    participant Meta as metadata / imaging<br/>(metadata.py, imaging.py)
+    participant PUtil as plan_utils.py<br/>(load_plan_token_inventory)
+    participant Prog as progress<br/>(progress.py)
+    participant Stage as _archive_one<br/>(archive.py)
     participant FS as Filesystem (<dest> & <imaging_root>)
 
     CLI->>Run: nina-archive [--dest .archive] [--checksum] [--dry-run] ...
-    Note over Run,FS: Pass 1: Root validation, CSV + weather ingestion & plan discovery (931-1018)
-    Run->>Meta: await _resolve_root(args) (920-921, 967)
-    Run->>Run: Verify not _inside(dest, imaging_root) (971-979)
-    Run->>Meta: read_imaging_csv(root=imaging_root, image_type=None, report_dropped=True) (984-986)
-    Meta-->>Run: (rows, dropped_rows)
-    opt args.weather is True (987-991)
-        Run->>Run: _merge_weather(LIGHT rows) via read_weather_rows (241-272, 988-991)
+    Note over Run,FS: Pass 1: Root validation, detailed CSV read, weather, plan discovery
+    Run->>Meta: await _resolve_root(args)
+    Run->>Run: Verify not _inside(dest, imaging_root)
+    Run->>Meta: _read_imaging_csv_detailed(root, report_dropped=True)
+    Meta-->>Run: (unique rows, read-time dropped rows, conflict diagnostics)
+    Run->>Run: Print conflict diagnostics; exclude conflicted identities
+    opt args.weather is True
+        Run->>Run: _merge_weather(LIGHT rows) via read_weather_rows
     end
-    Run->>Run: Discover & load plans outside dest (942-960, 1005-1018)
+    Run->>Run: Discover & load plans outside dest
+    Run->>PUtil: load_plan_token_inventory(project + selected plans, exclude_paths=[dest])
+    PUtil-->>Run: full project/request token inventory
 
-    Note over Run,Prog: Pass 2: Global selection & shipped-set union across all plans (1026-1038)
+    Note over Run,Prog: Pass 2: Global selection & canonical shipped-identity union
     loop For each (_loaded_file, loaded_plan) in loaded
-        Run->>Prog: _select_frames(loaded_plan, rows, now) (347-384, 1030)
-        Run->>Run: selected = _without_degenerate(loaded_plan, ...) (387-403, 1029-1031)
-        Run->>Run: Add selected non-degenerate file_paths to global shipped set (1033-1038)
+        Run->>Prog: _select_frames(loaded_plan, rows, now) with inventory
+        Run->>Run: _without_degenerate(loaded_plan, selected)
+        Run->>Run: Add selected canonical identities to shipped
     end
 
-    Note over Run,FS: Pass 3: Per-plan completion gate, junk diversion & atomic staging (1041-1163)
+    Note over Run,FS: Pass 3: Eligibility gate, read-only/live recovery decision, diversion & staging
     loop For each ((plan_file, plan), selected)
-        Run->>Prog: complete, counts = _progress_facts(plan, rows, now) (306-344, 1042)
-        Run->>Run: Check complete vs args.all (1043-1052)
-        Run->>Run: divert = _divert_frames(plan, rows, shipped) (406-441, 1056)
-        Run->>Run: disk = disk_report(plan, rows, dropped_rows, selected, divert) (444-525, 1059)
-        Run->>Run: folder = _folder_name(plan_file, plan) (166-194, 1062)
-        alt args.dry_run is False (1106-1163)
-            Run->>FS: _recover_replaced(dest / folder) (218-238, 1111)
-            Run->>Stage: _archive_one(plan_file, plan, selected, ..., divert, disk) (1125-1137)
-            Stage->>FS: Create staging dir dest/.<folder>.partial (577-581)
-            Stage->>FS: Copy type frames (lights/, flats/, darks/, biases/) via copy_one -> _copy_file & write ImageMetaData.csv sidecars (592-664)
-            Stage->>FS: Copy diverted own-token frames to junk/ & write junk/ImageMetaData.csv (670-707)
-            Stage->>Stage: Verify copied > 0 (else raise ArchiveError, 709-718)
-            Stage->>FS: Copy plan.json & write manifest.json v2 (726-793)
-            Stage->>FS: Atomic swap (.partial -> final, via .replaced if had_previous) (798-810)
-            Stage->>FS: Append record to dest/archive-index.jsonl (820-835)
+        Run->>Prog: Compute eligibility + _progress_facts with shared inventory
+        alt Incomplete and no --all
+            Run->>Run: decision = skip_incomplete (before destination handling)
+        else Eligible or --all supplied
+            Run->>Run: Exact-token diversion + canonical disk classification
+            alt args.dry_run
+                Run->>FS: Read final and .replaced existence only
+                Run->>Run: Predict existing if either sibling exists; never mutate
+            else Live run
+                Run->>FS: _recover_replaced(final)
+            end
+            Run->>Run: Label existing / absent decision with --force and --all
+            alt Decision is already_archived
+                Run->>Run: Skip existing archive
+            else Decision stages/rebuilds
+                alt args.dry_run
+                    Run->>Run: Report bytes and decision; preserve final, .replaced, index
+                else Live archive
+                    Run->>Stage: _archive_one(plan_file, plan, selected, ..., divert, disk)
+                    Stage->>FS: Create dest/.<folder>.partial
+                    Stage->>FS: Copy unique type-folder sources and sidecars
+                    Stage->>FS: Copy diverted own-token sources to junk/
+                    alt Source vanishes or copy/verification raises
+                        Stage->>FS: Remove staging; do not commit final or index
+                        Note over Stage,FS: --all does not waive copy integrity; --force preserves prior final
+                    else All copies succeed
+                         Stage->>FS: Write plan.json + manifest v2 with eligibility, archive_integrity, and deficit warnings
+                        Stage->>FS: Atomic swap (.partial -> final, via .replaced if needed)
+                        Stage->>FS: Append archive-index.jsonl only after commit
+                    end
+                end
+            end
         end
     end
-    Run-->>CLI: Print summary & return exit code (0 or 1, lines 1165-1188)
+    Run-->>CLI: Print summary & return exit code
 ```
 
 ### Key Invariants in `nina-archive`
-1. **Global `shipped` Set (`archive.py:1026-1038`) & `junk/` Diversion (`_divert_frames`, `lines 406-441`):**
-   - Any live CSV row carrying `plan`'s token (`path_has_id(path, base_id)`) that is **not** selected into any plan's type folders (`path not in shipped`) is diverted into `junk/` with `reason="degenerate"` (when `is_junk_row` is `True`, e.g., `0.00003s` Smart-Exposure darks) or `reason="uncredited"` (outside calibration window or unrequested exposure/filter).
+1. **Canonical `shipped` Set & Exact-Token `junk/` Diversion:**
+   - A live row is eligible for own-plan diversion only when `classify_plan_token` recognizes an exact base ID or valid pane token against the deterministic loaded-plan inventory. A broad `_<base-id>-...` prefix does not establish ownership; ambiguous base/pane collisions and malformed suffixes are unknown.
+   - A row whose canonical source identity is not selected into any loaded plan's type folders is diverted to `junk/` with `reason="degenerate"` (e.g., `0.00003s` Smart-Exposure darks) or `reason="uncredited"` (outside a window or an unrequested filter/exposure). Distinct directories with identical basenames remain distinct identities.
    - Because `junk/` files are recorded in `manifest.json` (`files[]` with `"type": "JUNK"`), `nina-purge` sees them in `preserved` and never blocks directory cleanup on uncredited own-token frames.
 2. **Weather Sidecar Join (`_merge_weather`, `lines 241-272`, called at `lines 987-991`):**
    - Joins the meteorological columns from sibling `WeatherData.csv` keyed by `(Path(file_path_str).parent, str(exposure_number))` so multi-night captures never cross-contaminate exposure numbers. Applied only to `LIGHT` rows (including light rows later diverted to `junk/`).
-3. **Crash-Safe Atomic Directory Swap (`_archive_one`, `lines 542-836`, & `_recover_replaced`, `lines 218-238`):**
-   - Staging occurs inside `dest/.<folder>.partial` (`lines 577-581`). If zero selected frames were copied (`copied == 0`), `_archive_one` deletes `.partial` (`line 814`) and raises `ArchiveError` (`lines 709-718`).
-   - When `final` already exists (`--force`), the existing `dest/<folder>` is renamed to `dest/.<folder>.replaced`, `dest/.<folder>.partial` is renamed to `dest/<folder>`, and `dest/.<folder>.replaced` is removed (`lines 798-810`). If a crash interrupts the swap, `_recover_replaced` (`lines 218-238`) restores `.replaced` on the next run.
+3. **Copy Integrity, Read-Only Preview, and Crash-Safe Swap:**
+    - Staging occurs inside `dest/.<folder>.partial`. A selected source that disappears after its existence check, any copy exception, or a size/checksum mismatch aborts the plan, removes staging, and commits neither final folder nor index row. This remains true under `--all`; under `--force`, failure occurs before the swap so the old archive and index are preserved.
+    - Live recovery treats `.replaced`-only as the previous archive to restore, and final-plus-`.replaced` as final plus a stale sibling to clean. Dry-run predicts final-only, replaced-only, both-present, and neither-present states without changing either folder or `archive-index.jsonl`. Incomplete default-gate decisions take precedence; otherwise eligible destinations are labeled `already_archived`, `rebuild_with_force`, `stage`, or `stage_with_all_override`.
+    - `--all` warnings list groups with positive deficits and their verdicts. Expired groups can have `remaining_count == 0`; the warning does not infer a deficit from that field.
+    - `manifest.complete` remains the natural shared-pool acquisition verdict. A committed new manifest adds `archive_integrity` with distinct selected/copied source counts and `status: "verified"`; the field is not written until all selected identities have been copied. A pooled dark can satisfy a plan without an own token, but the source is copied into that plan's `darks/` folder.
 
 ---
 
@@ -153,12 +179,18 @@ sequenceDiagram
 
 Implemented in `nina_planner/purge.py:1-1091`. `nina-purge` frees space in the N.I.N.A. imaging root only when every frame in a top-level directory is both **released** (claimed only by completed plans, or unclaimed by any live plan) and **preserved** (listed by source `file_path` in a committed `<dest>/*/manifest.json`).
 
+Purge builds the same project-wide token inventory with `--dest` excluded, then scopes it around archive `_select_frames` and `_progress_facts` without changing those helper signatures or return values. A `finally`-reset context restores any previous inventory even when selection or progress raises. Ambiguous tokens remain unclaimed, and the existing deletion/manifest gates are otherwise unchanged.
+
+When a manifest includes the additive `archive_integrity` receipt, purge validates its counts and unique source identities and confirms every listed archive-relative file exists at the recorded size before trusting its `files[].source` paths as preserved. Legacy v2 manifests without that field remain readable; an invalid new receipt is ignored with a warning, so its sources stay held.
+
 ```mermaid
 sequenceDiagram
     autonumber
     actor CLI as Operator / Agent
     participant Run as purge.run<br/>(purge.py:761-1077)
     participant Gates as _read_manifests / _plan_file_gate / _classify<br/>(purge.py:174-409)
+    participant PUtil as plan_utils.py<br/>(load_plan_token_inventory)
+    participant Prog as archive.py<br/>(_select_frames / _progress_facts)
     participant Idle as _idle_state<br/>(purge.py:226-244)
     participant Mut as _quarantine / _purge_quarantine / _sweep_plan_files<br/>(purge.py:415-698)
     participant FS as Filesystem (<imaging_root>, <dest>, <project_dir>)
@@ -166,8 +198,11 @@ sequenceDiagram
     CLI->>Run: nina-purge [--dest .archive] [--apply | --purge]
     Run->>Run: Resolve imaging root & verify not _inside(dest, root) (777-792)
     Run->>FS: Read ImageMetaData.csv (report_dropped=True) (794-802)
+    Run->>PUtil: load_plan_token_inventory(project_dir, exclude_paths=[dest])
+    PUtil-->>Run: project-wide inventory
     Run->>Gates: _read_manifests(dest) -> (by_plan, preserved, manifest_warnings) (250-296, 805)
     Run->>Gates: Load all project plans outside dest (abort on any broken plan-shaped JSON) (822-832, 871-881)
+    Run->>Prog: _select_frames / _progress_facts inside scoped inventory context
     Run->>Gates: Check _plan_file_gate & build claims across all plans (174-219, 836-870)
     Run->>Gates: Compute released set & scan BAD_ twins from dropped_rows (900-940)
     Run->>Gates: _classify(root, rows, rejects, claims, released, preserved, ...) (302-409, 942-944)

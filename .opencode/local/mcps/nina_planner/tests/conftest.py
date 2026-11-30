@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import unittest
 from datetime import UTC, datetime
+from itertools import count
 
 from nina_planner.system_time import windows_interop_available
+
+_METADATA_ROW_IDS = count()
 
 
 def make_metadata_row(
@@ -18,6 +21,7 @@ def make_metadata_row(
     duration="60.0",
     target: str | None = "M31 _plan-abc123_",
     exposure_start: str | None = None,
+    file_path: str | None = None,
 ):
     """One ImageMetaData.csv row as ``progress``/``audit`` consume it."""
     if exposure_start is None:
@@ -31,8 +35,12 @@ def make_metadata_row(
         # reads it sees "no timestamp" rather than silently passing.
         "exposure_start_utc": exposure_start,
     }
-    if target is not None:
-        row["file_path"] = f"C:/NINA/LIGHT/{target}__60.00s_0000.fits"
+    if file_path is not None:
+        row["file_path"] = file_path
+    elif target is not None:
+        row["file_path"] = (
+            f"C:/NINA/{image_type}/{target}__capture_{next(_METADATA_ROW_IDS):08d}.fits"
+        )
     return row
 
 
