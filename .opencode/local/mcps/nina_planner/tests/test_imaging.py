@@ -8,6 +8,8 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from unittest.mock import patch
 
 from nina_planner.imaging import (
+    _detected_stars_count,
+    _parsed_plan_tokens,
     _read_imaging_csv_detailed,
     _resolve_image_path,
     canonical_file_identity,
@@ -331,6 +333,332 @@ class ReadImagingCsvTest(unittest.TestCase):
         rows = read_imaging_csv(root=self.root, image_type="light")
 
         self.assertEqual(rows, [])
+
+
+class DuplicateFingerprintTest(unittest.TestCase):
+    """Duplicate fingerprints: complete plan tokens and exact star counts.
+
+    Duplicate rows are grouped by canonical file identity, so every alias path
+    below points (through a symlinked directory) at one real frame.
+    """
+
+    def setUp(self):
+        """Create a temporary root with one real frame for alias symlinks."""
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.capture = self.root / "capture"
+        self.frame = self.capture / "frame.fits"
+        self.capture.mkdir(parents=True)
+        self.frame.write_text("fits")
+
+    def tearDown(self):
+        """Remove the temporary root."""
+        self._tmp.cleanup()
+
+    def _alias(self, name: str) -> str:
+        """Create a symlinked directory ``name`` under the root; return a path."""
+        link = self.root / name
+        link.symlink_to(self.capture, target_is_directory=True)
+        return str(link / self.frame.name)
+
+    def _row(self, file_path: str, **extra: str) -> dict[str, str]:
+        base = {"image_type": "LIGHT", "duration": "60.0", "file_path": file_path}
+        base.update(extra)
+        return base
+
+    def test_custom_id_alias_conflict_excludes_rows(self):
+        """_M31.center_ vs _2026plan_ on one canonical file is a conflict."""
+        # Both IDs are schema-valid but fail the legacy alphabetic/hyphen
+        # heuristic; they must still fingerprint as different plan tokens.
+        first = self._row(self._alias("_M31.center_"))
+        second = self._row(self._alias("_2026plan_"))
+
+        unique, diagnostics = deduplicate_imaging_rows([first, second])
+
+        self.assertEqual(unique, [])
+        self.assertEqual(len(diagnostics), 1)
+        self.assertEqual(diagnostics[0]["conflicting_fields"], ["plan_tokens"])
+        self.assertEqual(
+            diagnostics[0]["identity"], canonical_file_identity(first["file_path"])
+        )
+
+    def test_wrapper_and_order_forms_of_one_token_set_do_not_conflict(self):
+        """One token set in different wrappers or path order is not a conflict."""
+        (self.root / "_M31.center_").symlink_to(self.capture, target_is_directory=True)
+        (self.root / "_2026plan_").symlink_to(self.capture, target_is_directory=True)
+        for name in ("_M31.center_", "_2026plan_", "[M31.center]", "(2026plan)"):
+            (self.capture / name).symlink_to(self.capture, target_is_directory=True)
+        first = self._row(str(self.root / "_M31.center_" / "_2026plan_" / "frame.fits"))
+        second = self._row(
+            str(self.root / "_2026plan_" / "[M31.center]" / "frame.fits")
+        )
+
+        self.assertEqual(
+            _parsed_plan_tokens(first["file_path"]), ("2026plan", "M31.center")
+        )
+        self.assertEqual(
+            _parsed_plan_tokens(second["file_path"]), ("2026plan", "M31.center")
+        )
+        unique, diagnostics = deduplicate_imaging_rows([first, second])
+
+        self.assertEqual(len(unique), 1)
+        self.assertEqual(diagnostics, [])
+
+    def test_shared_delimiter_aliases_extract_both_tokens_and_do_not_conflict(self):
+        """One shared delimiter yields one token set in either path order."""
+        # Two tokens may share one delimiter; the wrapper characters are
+        # zero-width, so both adjacent tokens are captured and flipping their
+        # directory order cannot change the fingerprint.
+        forward = self._alias("_M31.center_2026plan_")
+        reverse = self._alias("_2026plan_M31.center_")
+
+        self.assertEqual(_parsed_plan_tokens(forward), ("2026plan", "M31.center"))
+        self.assertEqual(_parsed_plan_tokens(reverse), ("2026plan", "M31.center"))
+
+        unique, diagnostics = deduplicate_imaging_rows(
+            [self._row(forward), self._row(reverse)]
+        )
+
+        self.assertEqual(len(unique), 1)
+        self.assertEqual(diagnostics, [])
+
+    def test_leading_punctuation_ids_are_tokens_and_conflict(self):
+        """Schema-valid IDs starting with '.' are extracted and conflict."""
+        # The legacy shape heuristic required a leading alphanumeric; the
+        # duplicate fingerprint uses the full schema alphabet, so these are
+        # real, distinct plan tokens on one canonical file.
+        first = self._row(self._alias("_.foo_"))
+        second = self._row(self._alias("_.bar_"))
+
+        self.assertEqual(_parsed_plan_tokens(first["file_path"]), (".foo",))
+        self.assertEqual(_parsed_plan_tokens(second["file_path"]), (".bar",))
+        unique, diagnostics = deduplicate_imaging_rows([first, second])
+
+        self.assertEqual(unique, [])
+        self.assertEqual(diagnostics[0]["conflicting_fields"], ["plan_tokens"])
+
+    def test_leading_hyphen_id_is_a_token_and_conflicts(self):
+        """An ID starting with '-' is extracted and conflicts with a dotted ID."""
+        first = self._row(self._alias("_-foo_"))
+        second = self._row(self._alias("_.bar_"))
+
+        self.assertEqual(_parsed_plan_tokens(first["file_path"]), ("-foo",))
+        self.assertEqual(_parsed_plan_tokens(second["file_path"]), (".bar",))
+        unique, diagnostics = deduplicate_imaging_rows([first, second])
+
+        self.assertEqual(unique, [])
+        self.assertEqual(diagnostics[0]["conflicting_fields"], ["plan_tokens"])
+
+    def test_multiple_conflicting_fields_exclude_rows_sorted(self):
+        """Every disagreeing field is reported, sorted, for one identity."""
+        first = self._row(
+            self._alias("_M31.center_"), duration="60.0", detected_stars="100"
+        )
+        second = self._row(
+            self._alias("_2026plan_"), duration="120.0", detected_stars="250"
+        )
+
+        unique, diagnostics = deduplicate_imaging_rows([first, second])
+
+        self.assertEqual(unique, [])
+        self.assertEqual(len(diagnostics), 1)
+        self.assertEqual(
+            diagnostics[0]["conflicting_fields"],
+            ["detected_stars", "duration", "plan_tokens"],
+        )
+
+    def test_token_prefix_and_pane_tokens_remain_distinct(self):
+        """A token prefix never matches a longer token; panes stay separate."""
+        unique, diagnostics = deduplicate_imaging_rows(
+            [
+                self._row(self._alias("_2026plan_")),
+                self._row(self._alias("_2026planning_")),
+            ]
+        )
+        self.assertEqual(unique, [])
+        self.assertEqual(diagnostics[0]["conflicting_fields"], ["plan_tokens"])
+
+        unique, diagnostics = deduplicate_imaging_rows(
+            [
+                self._row(self._alias("_M31.center-1_")),
+                self._row(self._alias("_M31.center-2_")),
+            ]
+        )
+        self.assertEqual(unique, [])
+        self.assertEqual(diagnostics[0]["conflicting_fields"], ["plan_tokens"])
+
+    def test_equivalent_integral_counts_collapse_without_conflict(self):
+        """Equivalent spellings 100, 100.0 and 1e2 are the same exact count."""
+        for value in ("100", "100.0", "1e2", " 100 ", 100):
+            with self.subTest(value=value):
+                self.assertEqual(_detected_stars_count(value), 100)
+
+        path = str(self.frame)
+        unique, diagnostics = deduplicate_imaging_rows(
+            [
+                self._row(path, detected_stars="100"),
+                self._row(path, detected_stars="100.0"),
+                self._row(path, detected_stars="1e2"),
+            ]
+        )
+
+        self.assertEqual(len(unique), 1)
+        self.assertEqual(diagnostics, [])
+
+    def test_adjacent_large_integer_counts_conflict(self):
+        """Counts beyond float precision stay distinguishable."""
+        low = "9007199254740992"
+        high = "9007199254740993"
+        self.assertEqual(_detected_stars_count(low), 9007199254740992)
+        self.assertEqual(_detected_stars_count(high), 9007199254740993)
+
+        path = str(self.frame)
+        unique, diagnostics = deduplicate_imaging_rows(
+            [
+                self._row(path, detected_stars=low),
+                self._row(path, detected_stars=high),
+            ]
+        )
+
+        self.assertEqual(unique, [])
+        self.assertEqual(diagnostics[0]["conflicting_fields"], ["detected_stars"])
+
+    def test_star_count_magnitude_boundary(self):
+        """19-digit counts fit the bound; 20-digit and 1e19 do not."""
+        self.assertEqual(
+            _detected_stars_count("9999999999999999999"), 9999999999999999999
+        )
+        self.assertEqual(_detected_stars_count("1e18"), 10**18)
+        self.assertIsNone(_detected_stars_count("1" + "0" * 19))
+        self.assertIsNone(_detected_stars_count("1e19"))
+
+    def test_zero_star_spellings_are_one_exact_count(self):
+        """Every zero spelling parses to 0 and fingerprints identically."""
+        for value in ("0", "0.0", "0e19", "-0"):
+            with self.subTest(value=value):
+                self.assertEqual(_detected_stars_count(value), 0)
+
+        path = str(self.frame)
+        unique, diagnostics = deduplicate_imaging_rows(
+            [
+                self._row(path, detected_stars="0"),
+                self._row(path, detected_stars="0e19"),
+            ]
+        )
+        self.assertEqual(len(unique), 1)
+        self.assertEqual(diagnostics, [])
+
+    def test_huge_star_counts_rejected_without_materializing(self):
+        """Absurd exponents and thousands-of-digits literals are not counts."""
+        # A finite Decimal can still be astronomically large. Rejecting it by
+        # magnitude avoids materializing a huge int/str or raising, while a
+        # real 16-digit count stays exact (see the adjacent-integer test).
+        huge = ("1e5000", "1" + "0" * 5000, "1e100000000")
+        for label, value in enumerate(huge):
+            with self.subTest(huge=label):
+                self.assertIsNone(_detected_stars_count(value))
+
+    def test_huge_star_counts_dedup_without_raising(self):
+        """Identical huge values collapse; huge vs normal is a star conflict."""
+        path = str(self.frame)
+        huge = ("1e5000", "1" + "0" * 5000, "1e100000000")
+        for label, value in enumerate(huge):
+            with self.subTest(huge=label):
+                unique, diagnostics = deduplicate_imaging_rows(
+                    [
+                        self._row(path, detected_stars=value),
+                        self._row(path, detected_stars=value),
+                    ]
+                )
+                self.assertEqual(len(unique), 1)
+                self.assertEqual(diagnostics, [])
+
+                unique, diagnostics = deduplicate_imaging_rows(
+                    [
+                        self._row(path, detected_stars=value),
+                        self._row(path, detected_stars="100"),
+                    ]
+                )
+                self.assertEqual(unique, [])
+                self.assertEqual(
+                    diagnostics[0]["conflicting_fields"], ["detected_stars"]
+                )
+
+    def test_invalid_counts_rejected_and_fingerprinted_conservatively(self):
+        """Fractional, non-finite, negative and malformed values are not counts."""
+        for value in (
+            "100.5",
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "abc",
+            "-5",
+            "",
+            None,
+            "   ",
+        ):
+            with self.subTest(value=value):
+                self.assertIsNone(_detected_stars_count(value))
+
+        path = str(self.frame)
+        unique, diagnostics = deduplicate_imaging_rows(
+            [
+                self._row(path, detected_stars="100"),
+                self._row(path, detected_stars="100.5"),
+            ]
+        )
+        self.assertEqual(unique, [])
+        self.assertEqual(diagnostics[0]["conflicting_fields"], ["detected_stars"])
+
+        # Malformed values never raise, and identical malformed values collapse.
+        unique, diagnostics = deduplicate_imaging_rows(
+            [
+                self._row(path, detected_stars="abc"),
+                self._row(path, detected_stars="abc"),
+            ]
+        )
+        self.assertEqual(len(unique), 1)
+        self.assertEqual(diagnostics, [])
+
+        # Missing and blank keep one empty fingerprint, as before.
+        unique, diagnostics = deduplicate_imaging_rows(
+            [self._row(path), self._row(path, detected_stars="")]
+        )
+        self.assertEqual(len(unique), 1)
+        self.assertEqual(diagnostics, [])
+
+
+class ImagingReaderShapeTest(unittest.TestCase):
+    """Public reader return shapes stay list / (rows, dropped)."""
+
+    def test_public_reader_shapes_unchanged(self):
+        """Default reads a list; report_dropped reads a two-item tuple."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            light_dir = root / "2026-09-21" / "LIGHT"
+            light_dir.mkdir(parents=True)
+            image = light_dir / "frame.fits"
+            image.write_text("fits")
+            _write_csv(
+                light_dir / "ImageMetaData.csv",
+                ["ImageType", "Duration", "FilterName", "FilePath"],
+                [["LIGHT", "60.0", "LP", str(image)]],
+            )
+
+            default = read_imaging_csv(root, "light")
+            self.assertIsInstance(default, list)
+            self.assertEqual(len(default), 1)
+
+            reported = read_imaging_csv(root, "light", report_dropped=True)
+            self.assertIsInstance(reported, tuple)
+            self.assertEqual(len(reported), 2)
+            rows, dropped = reported
+            self.assertIsInstance(rows, list)
+            self.assertIsInstance(dropped, list)
+            self.assertEqual(len(rows), 1)
+
+            detailed = _read_imaging_csv_detailed(root, "light", report_dropped=True)
+            self.assertEqual(len(detailed), 3)
 
 
 class RealNinaSampleTest(unittest.TestCase):
