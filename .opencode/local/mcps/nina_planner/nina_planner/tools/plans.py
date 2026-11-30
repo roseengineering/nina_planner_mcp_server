@@ -2,6 +2,7 @@
 
 import json
 import os
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,7 @@ from pydantic import ConfigDict
 
 from .. import client, config, metadata, plan_utils
 from ..app import mcp
+from ..completion import PlanCompletion, plan_done
 from ..imaging import (
     _prunable_dir,
     _walk_visible,
@@ -201,6 +203,22 @@ async def write_plan_file(plan: ObservationPlan) -> str:
     return f"Plan successfully written to {path}{grid_note}"
 
 
+def _completion_deficits(report: PlanCompletion) -> list[dict[str, Any]]:
+    """The incomplete groups of a completion report, counts only (no rows)."""
+    return [
+        {
+            "frame_type": group.frame_type,
+            "pointing_index": group.pointing_index,
+            "group_index": group.group_index,
+            "expected": group.expected,
+            "acquired": group.acquired,
+            "deficit": group.deficit,
+            "verdict": group.verdict,
+        }
+        for group in report.deficits()
+    ]
+
+
 @mcp.tool()
 async def get_plan_progress(file_path: str) -> dict[str, Any]:
     """Per-frame-type acquisition progress for every pointing of an observation-plan JSON: each exposure group's `total_count` (from the plan), `acquired_count` (attributed from ImageMetaData.csv), `remaining_count`, and `deficit_count` (raw total − acquired, never window-adjusted). Call before load_sequence to decide what still needs acquiring; one plan per call — use audit_plans for a whole-project sweep.
@@ -209,7 +227,9 @@ async def get_plan_progress(file_path: str) -> dict[str, Any]:
 
     Light-frame quality thresholds come from the plan file's `quality` section (`max_hfr`, `max_hfr_st_dev`, `min_detected_stars`, `max_guiding_rms_arcsec`), never from this call — the response's `quality` field echoes what was applied, so you can see the active rules without opening the file. A light frame failing an enabled threshold, or missing the metric it needs (NINA writes 0 for unmeasured values), is not counted; with no thresholds set every attributed frame counts, as before. The same section drives load_sequence's remaining-mode count, so the two can never disagree. `audit_plans` deliberately ignores it — it reports what is on disk, not what qualifies.
 
-    Returns `plan_id`, `target`, `quality`, `pointing_count`, `complete`, `expired_with_deficit`, `overshot`, `warning`, and `pointings[]` — per pane `pointing_index`, `label`, `plan_id`, `complete`, `status` (`complete` / `incomplete` / `expired_with_deficit`) and `frame_types` — so panes can be acquired sequentially. `complete` is decided from acquired counts and window state, NEVER from `remaining_count == 0` alone: a closed window zeroes remaining under a real deficit, and that case is `expired_with_deficit`, whose fix is a raised window or a new plan, never more shooting. `overshot` (with the light rows' `surplus_count`) marks frames beyond `total_count` — acquired counts are cumulative across runs while the plan total is fixed, so a truncated `mode="full"` re-shoot still reads `complete: true`; treat that as "these frames exist", not "the last run succeeded", and verify the latest run with audit_plans. Read-only.
+    `done_for_archive` is the ARCHIVE answer, deliberately not the acquisition one: true when every pointing's light groups are satisfied and every flat/dark/bias group is satisfiable from the shared calibration pool, **ignoring light quality thresholds and calibration age** (see `archive_completion` for the supporting counts). A plan can therefore read `complete: false` here — the window closed, or a light missed its `quality` bar — and still be `done_for_archive: true`, which is the predicate nina-archive and nina-purge act on. `complete` keeps its sequencing meaning (what still needs shooting), so do not use it to decide whether to archive.
+
+    Returns `plan_id`, `target`, `quality`, `pointing_count`, `complete`, `expired_with_deficit`, `overshot`, `warning`, `done_for_archive`, `archive_completion` (`done`, `lights_complete`, `calibration_complete`, `never_shot`, `calibration_expired`, `window`, `deficits` — counts only, no rows), and `pointings[]` — per pane `pointing_index`, `label`, `plan_id`, `complete`, `status` (`complete` / `incomplete` / `expired_with_deficit`) and `frame_types` — so panes can be acquired sequentially. `complete` is decided from acquired counts and window state, NEVER from `remaining_count == 0` alone: a closed window zeroes remaining under a real deficit, and that case is `expired_with_deficit`, whose fix is a raised window or a new plan, never more shooting. `overshot` (with the light rows' `surplus_count`) marks frames beyond `total_count` — acquired counts are cumulative across runs while the plan total is fixed, so a truncated `mode="full"` re-shoot still reads `complete: true`; treat that as "these frames exist", not "the last run succeeded", and verify the latest run with audit_plans. Read-only.
     """
     plan = await plan_utils.load_plan(file_path)
     inventory = await plan_utils.load_plan_token_inventory(extra_plans=(plan,))
@@ -311,6 +331,19 @@ async def get_plan_progress(file_path: str) -> dict[str, Any]:
             res["warning"] = f"{res['warning']} ALSO: {warning}"
         else:
             res["warning"] = warning
+    # The archive predicate, kept apart from `complete` above: no quality
+    # thresholds, no calibration-age gate (see the docstring).
+    archive = plan_done(plan, rows, now=now, inventory=inventory)
+    res["done_for_archive"] = archive.done
+    res["archive_completion"] = {
+        "done": archive.done,
+        "lights_complete": archive.lights_complete,
+        "calibration_complete": archive.calibration_complete,
+        "never_shot": archive.never_shot,
+        "calibration_expired": archive.window.calibration_expired,
+        "window": asdict(archive.window),
+        "deficits": _completion_deficits(archive),
+    }
     client.log_payload("Progress:", json.dumps(res, indent=2))
     return res
 
@@ -787,7 +820,9 @@ async def audit_plans(
     - `OVERSHOT` — lights above expected from a full-mode re-run; harmless.
     - `OK`.
 
-    Top level: `all_saved` (false if any row is MISSING_FILES/EXPIRED/NEVER_SHOT/SUSPECT_JUNK, any error, or `never_shot` is non-empty), `totals` (incl. `never_shot` count), `left_to_do` (ONLY what a sequence run can fix — MISSING_FILES and row-level NEVER_SHOT with `missing` = remaining, plus one NEVER_SHOT entry per unshot pointing of a wholly unshot plan), `blocked` (EXPIRED), `never_shot` (loadable plan files no recorded light frame references — the LEFT JOIN's blind spot, since a plan with zero frames has no CSV row; matched on plan id so a rewritten twin of an already-shot plan is not flagged, deduped shallowest-first, carrying `plan_id`/`file`/`target`/`intent`/`pointing_count`/`light_expected`/`written`; empty in explicit mode), `rows` (every plan × type, plus per-pointing light rows for mosaics — `pointing_index` null for single-pointing plans), `orphans` (landing-token directories no current plan claims — deleted plans, the dual of `never_shot`), `errors` (light frames no loadable plan file claims, plus plan files that fail to load *while the CSV references their id*; never fatal to the sweep), and `root` (the imaging directory actually scanned).
+    Top level: `all_saved` (false if any row is MISSING_FILES/EXPIRED/NEVER_SHOT/SUSPECT_JUNK, any error, or `never_shot` is non-empty), `totals` (incl. `never_shot` count), `left_to_do` (ONLY what a sequence run can fix — MISSING_FILES and row-level NEVER_SHOT with `missing` = remaining, plus one NEVER_SHOT entry per unshot pointing of a wholly unshot plan), `blocked` (EXPIRED), `never_shot` (loadable plan files no recorded light frame references — the LEFT JOIN's blind spot, since a plan with zero frames has no CSV row; matched on plan id so a rewritten twin of an already-shot plan is not flagged, deduped shallowest-first, carrying `plan_id`/`file`/`target`/`intent`/`pointing_count`/`light_expected`/`written`; empty in explicit mode), `archive` (the plan-level archive verdict for every audited plan — `done`/`not_done`/`never_shot` plan-id lists plus `by_plan[plan_id]` = `done`, `lights_complete`, `calibration_complete`, `never_shot`, `calibration_expired`, `deficits`), `rows` (every plan × type, plus per-pointing light rows for mosaics — `pointing_index` null for single-pointing plans), `orphans` (landing-token directories no current plan claims — deleted plans, the dual of `never_shot`), `errors` (light frames no loadable plan file claims, plus plan files that fail to load *while the CSV references their id*; never fatal to the sweep), and `root` (the imaging directory actually scanned).
+
+    The row statuses above answer "what is on disk and what to shoot"; `archive.done` answers a different question — "may nina-archive archive this plan" — computed from the same `completion.plan_done` predicate the archive and purge use, so it ignores light quality and calibration age (out-of-window matching frames still count, and an EXPIRED row can sit under an `archive.done` plan while a quality-failing light can leave `archive.done` true). The two verdicts are independent: `archive.done` may be true while `all_saved` is false and vice versa.
 
     A missing/unmounted imaging root RAISES rather than reporting empty counts — "no frames" and "no mount" must never look alike (check the site profile's image save path and, on non-Windows hosts, `NINA_DRIVE_MOUNT`). There is deliberately no disk-vs-CSV cross-check: a frame the Session Metadata plugin never recorded appears in neither source and surfaces as an ordinary MISSING_FILES deficit — rare and safe to re-shoot. Read-only; makes no N.I.N.A. calls beyond the site profile.
     """
@@ -1000,6 +1035,7 @@ async def audit_plans(
             "left_to_do": never_shot_todos,
             "blocked": [],
             "never_shot": never_shot,
+            "archive": {"done": [], "not_done": [], "never_shot": [], "by_plan": {}},
             "rows": [],
             "orphans": [],
             "errors": errors,
@@ -1223,6 +1259,32 @@ async def audit_plans(
     # is the whole light ask, and it is work a sequence run fixes exactly
     # like a MISSING_FILES row.
     left_to_do.extend(never_shot_todos)
+    # The archive answer for every audited plan, from the one predicate
+    # nina-archive and nina-purge gate on: lights plus plan-level calibration
+    # from the shared pool, with no quality thresholds and no calibration-age
+    # gate. Additive only — `all_saved`, row statuses and `left_to_do` keep the
+    # "what is on disk / what to shoot" meaning above.
+    archive_by_plan: dict[str, dict[str, Any]] = {}
+    for _path, plan in audited:
+        completion = plan_done(plan, rows, now=now, inventory=inventory)
+        archive_by_plan[plan._base_plan_id()] = {
+            "done": completion.done,
+            "lights_complete": completion.lights_complete,
+            "calibration_complete": completion.calibration_complete,
+            "never_shot": completion.never_shot,
+            "calibration_expired": completion.window.calibration_expired,
+            "deficits": _completion_deficits(completion),
+        }
+    archive = {
+        "done": [pid for pid, entry in archive_by_plan.items() if entry["done"]],
+        "not_done": [
+            pid for pid, entry in archive_by_plan.items() if not entry["done"]
+        ],
+        "never_shot": [
+            pid for pid, entry in archive_by_plan.items() if entry["never_shot"]
+        ],
+        "by_plan": archive_by_plan,
+    }
     res = {
         # never_shot breaks the verdict on purpose: "are all captures saved"
         # is answered by the frames that exist, and these plans have none.
@@ -1240,6 +1302,7 @@ async def audit_plans(
         "left_to_do": left_to_do,
         "blocked": blocked,
         "never_shot": never_shot,
+        "archive": archive,
         "rows": rows_out,
         "orphans": orphans,
         "errors": errors,

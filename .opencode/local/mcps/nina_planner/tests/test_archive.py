@@ -796,14 +796,15 @@ class ArchiveGateTest(ArchiveBase):
         )
 
     def test_never_shot_plan_never_archives(self):
-        """An unshot plan reports incomplete, and --all refuses with no frames."""
+        """An unshot plan reports never shot, and --all refuses with no frames."""
         self.write_plan(_plan())  # no CSV, no frames at all
 
-        # Default: the completeness gate reports it as incomplete.
+        # Default: the completion gate reports it distinctly from a deficit.
         code, out, _err = self.run_cli()
         self.assertEqual(code, 1)
         self.assertEqual(self.folders(), [])
-        self.assertIn("incomplete", out)
+        self.assertIn("never shot", out)
+        self.assertIn("no light frames attributed", out)
         self.assertIn("LIGHT 0/20", out)
 
         # --all cannot conjure frames: explicit "no frames" error, no folder.
@@ -812,15 +813,12 @@ class ArchiveGateTest(ArchiveBase):
         self.assertIn("no frames on disk match this plan", err)
         self.assertEqual(self.folders(), [])
 
-    def test_expired_window_plan_is_not_complete(self):
-        # Lights are complete, but the plan's calibration window closed
-        # (lights dated well outside calibration_window_days=7) with NO
-        # calibration frames ever shot. plan_progress zeroes remaining_count
-        # for a closed window, so every group reads remaining 0 — the old
-        # `remaining_count == 0` gate archived this as complete. The shared
-        # verdict reads acquired vs total + window_open: expired_with_deficit
-        # → not archivable without --all.
-        """A closed calibration window with a deficit blocks the archive gate."""
+    def test_calibration_deficit_without_pool_is_not_done(self):
+        # Lights are complete, but NO calibration was ever shot: the
+        # plan-level groups are short from the shared pool too, so the plan
+        # is not done (age is irrelevant — the frames simply do not exist).
+        # The closed window shows up as a warning, never as the verdict.
+        """A true calibration deficit keeps the plan out, with or without a window."""
         self.seed_full(light_count=20, flat_count=0, dark_count=0, bias_count=0)
 
         code, out, err = self.run_cli()
@@ -828,7 +826,8 @@ class ArchiveGateTest(ArchiveBase):
         self.assertEqual(code, 1, err)  # nothing archivable
         self.assertEqual(self.folders(), [])
         self.assertIn("incomplete", out)
-        self.assertIn("DARK 0/10", out)  # the expired deficit, named
+        self.assertIn("DARK 0/10", out)  # the deficit, named
+        self.assertIn("DARK 0/10 (incomplete)", out)  # plan-level, not per pane
 
         # --all still archives it, honestly flagged.
         code, out, err = self.run_cli("--all")
@@ -837,6 +836,7 @@ class ArchiveGateTest(ArchiveBase):
             (self.dest / self.folders()[0] / archive_mod._MANIFEST_NAME).read_text()
         )
         self.assertFalse(manifest["complete"])
+        self.assertFalse(manifest["done"])
         self.assertTrue(any("incomplete" in w for w in manifest["warnings"]))
         incomplete_warning = next(
             warning
@@ -844,12 +844,13 @@ class ArchiveGateTest(ArchiveBase):
             if warning.startswith("archived with --all while incomplete:")
         )
         self.assertIn(
-            "DARK group 1 deficit=10 (expired_with_deficit)", incomplete_warning
+            "DARK group 1 deficit=10 (incomplete; window expired)",
+            incomplete_warning,
         )
         self.assertNotIn("remaining counts were nonzero", incomplete_warning)
 
-    def test_all_warning_describes_open_and_expired_deficits(self):
-        """The --all warning distinguishes open-window and expired deficits."""
+    def test_all_warning_uses_plan_level_calibration_deficits(self):
+        """The --all warning names plan-level calibration, never per-pane copies."""
         plan = _plan(
             pointings=[
                 {"ra_hours": 0.71, "dec_deg": 41.27, "label": "M31 West"},
@@ -895,10 +896,17 @@ class ArchiveGateTest(ArchiveBase):
             for warning in manifest["warnings"]
             if warning.startswith("archived with --all while incomplete:")
         )
-        self.assertIn("P1 DARK group 1 deficit=1 (incomplete)", incomplete_warning)
-        self.assertIn(
-            "P2 DARK group 1 deficit=1 (expired_with_deficit)", incomplete_warning
-        )
+        # Calibration is reported once, plan-level: no per-pane duplicates.
+        self.assertIn("FLAT group 1 deficit=1 (incomplete)", incomplete_warning)
+        self.assertIn("DARK group 1 deficit=1 (incomplete)", incomplete_warning)
+        self.assertIn("BIAS group 1 deficit=1 (incomplete)", incomplete_warning)
+        self.assertNotIn("P1 DARK", incomplete_warning)
+        self.assertNotIn("P2 DARK", incomplete_warning)
+        # One pane's window is still open, so no group claims an expired one.
+        self.assertNotIn("window expired", incomplete_warning)
+        # Lights stay per pointing and do not gate calibration.
+        self.assertIn("P1 LIGHT group 1 deficit=1 (incomplete)", incomplete_warning)
+        self.assertIn("P2 LIGHT group 1 deficit=1 (incomplete)", incomplete_warning)
         self.assertNotIn("remaining", incomplete_warning)
 
     def test_dry_run_writes_nothing(self):
@@ -1042,8 +1050,8 @@ class ArchiveEligibilityExplanationTest(ArchiveBase):
                 self.assertEqual(group["shared_pool_acquired"], 1)
                 self.assertEqual(group["unknown_source_acquired"], 0)
 
-    def test_mosaic_explains_every_pointing_and_gates_on_each_window(self):
-        """A later mosaic pane's expired deficits block the all-pointings gate."""
+    def test_mosaic_calibration_is_plan_level_not_per_pane(self):
+        """A later pane's expired diagnostic cannot block plan-level calibration."""
         plan = _plan(
             pointings=[
                 {"ra_hours": 0.71, "dec_deg": 41.27, "label": "M31 West"},
@@ -1103,34 +1111,678 @@ class ArchiveEligibilityExplanationTest(ArchiveBase):
 
         code, out, err = self.run_cli("--explain-progress")
 
-        self.assertEqual(code, 1, err)
-        self.assertIn("decision=skip_incomplete", out)
-        self.assertIn("pointing 1 'M31 West': natural completion=complete", out)
-        self.assertIn("pointing 2 'M31 East': natural completion=incomplete", out)
-        dark_lines = [line for line in out.splitlines() if "DARK group 1:" in line]
-        self.assertEqual(len(dark_lines), 2)
-        self.assertNotEqual(
-            dark_lines[0].split("window_end=")[1].split()[0],
-            dark_lines[1].split("window_end=")[1].split()[0],
-        )
-        self.assertIn("verdict=complete", dark_lines[0])
-        self.assertIn("verdict=expired_with_deficit", dark_lines[1])
-        self.assertEqual(self.folders(), [])
-
-        # The explicit acquisition override stages the same facts honestly.
-        code, out, err = self.run_cli("--all", "--explain-progress")
+        # Plan-level calibration is satisfied from pane 1's window: no --all.
         self.assertEqual(code, 0, err)
-        self.assertIn("decision=stage_with_all_override", out)
+        self.assertEqual(len(self.folders()), 1)
+        self.assertIn("done=true", out)
+        self.assertIn("decision=stage", out)
+        self.assertIn("pointing 1 'M31 West': natural completion=complete", out)
+        self.assertIn("pointing 2 'M31 East': natural completion=complete", out)
+        diagnostic_lines = [
+            line for line in out.splitlines() if "diagnostic (not a gate)" in line
+        ]
+        self.assertTrue(diagnostic_lines)
+        self.assertTrue(
+            any("verdict=expired_with_deficit" in line for line in diagnostic_lines)
+        )
+        self.assertFalse(
+            any("[blocks archive gate]" in line for line in diagnostic_lines)
+        )
+
         manifest = json.loads(
             (self.dest / self.folders()[0] / archive_mod._MANIFEST_NAME).read_text()
         )
-        self.assertFalse(manifest["complete"])
-        self.assertTrue(manifest["eligibility"]["override_applied"])
-        self.assertEqual(len(manifest["eligibility"]["pointings"]), 2)
+        self.assertTrue(manifest["complete"])
+        self.assertTrue(manifest["done"])
+        self.assertFalse(manifest["eligibility"]["override_applied"])
+        eligibility = manifest["eligibility"]
+        self.assertTrue(eligibility["done"])
+        self.assertTrue(eligibility["calibration_complete"])
+        self.assertTrue(
+            all(g["verdict"] == "complete" for g in eligibility["calibration"])
+        )
+        self.assertEqual(len(eligibility["pointings"]), 2)
+        # Per-pane window diagnostics survive for humans; they never gate.
+        self.assertFalse(eligibility["pointings"][1]["window_open"])
+        self.assertFalse(eligibility["pointings"][1]["calibration_diagnostic_complete"])
         self.assertEqual(
-            manifest["eligibility"]["pointings"][1]["groups"][2]["verdict"],
+            eligibility["pointings"][1]["groups"][2]["verdict"],
             "expired_with_deficit",
         )
+        self.assertFalse(eligibility["pointings"][1]["groups"][2]["blocks_gate"])
+
+    def test_explain_progress_shows_window_and_done_verdict(self):
+        """--explain-progress carries done, plan-level calibration, and the window."""
+        self.seed_full()
+
+        code, out, err = self.run_cli("--explain-progress")
+
+        self.assertEqual(code, 0, err)
+        self.assertIn("natural completion=complete", out)
+        self.assertIn("done=true", out)
+        self.assertIn("decision=stage", out)
+        self.assertIn(
+            "calibration FLAT group 1: expected=10 acquired=10 "
+            "in_window=10 out_of_window=0",
+            out,
+        )
+        self.assertIn("verdict=complete", out)
+        self.assertIn(
+            "window: days=7 any_open=false calibration_expired=false "
+            "out_of_window_credited=0",
+            out,
+        )
+        manifest = json.loads(
+            (self.dest / self.folders()[0] / archive_mod._MANIFEST_NAME).read_text()
+        )
+        self.assertTrue(manifest["done"])
+        self.assertFalse(manifest["calibration_expired"])
+        self.assertFalse(manifest["eligibility"]["window"]["calibration_expired"])
+        self.assertEqual(manifest["version"], 3)
+
+
+class ArchiveDoneSweepTest(ArchiveBase):
+    """The default sweep archives every done plan and partitions the rest."""
+
+    def test_default_run_archives_done_plans_and_reports_not_done(self):
+        """Done plans archive; deficits and never-shot plans are named apart."""
+        # A is done, with its calibration living under another plan's token.
+        self.seed_full(plan=_plan())
+        for image_type in ("FLAT", "DARK", "BIAS"):
+            rows = self.csv_rows()[image_type]
+            for row in rows:
+                old = Path(row["FilePath"])
+                shared = (
+                    self.root
+                    / "POOL_plan-shared999_"
+                    / "2026-09-20"
+                    / image_type
+                    / old.name
+                )
+                shared.parent.mkdir(parents=True, exist_ok=True)
+                old.rename(shared)
+                row["FilePath"] = str(shared)
+            self.write_metadata(image_type, rows)
+
+        # B is short of lights (12 of 20); its calibration is shared too.
+        self.token_dir = "M33_plan-bbb456_"
+        plan_b = _plan(plan_id="plan-bbb456", target="M33")
+        self.write_plan(plan_b, name="m33.json")
+        b_rows = []
+        for index in range(12):
+            name = f"2026-10-25_07-00-00_L__60.00s_{index:04d}.fits"
+            path = self.frame("LIGHT", name, date="2026-10-25")
+            b_rows.append(
+                {
+                    "ImageType": "LIGHT",
+                    "FilePath": str(path),
+                    "FilterName": "L",
+                    "Duration": "60.0",
+                    "ExposureStartUTC": "2026-10-25T07:00:00Z",
+                }
+            )
+        self.write_metadata("LIGHT", b_rows, date="2026-10-25")
+
+        # C was never shot.
+        self.token_dir = "NGC7000_plan-ccc789_"
+        plan_c = _plan(plan_id="plan-ccc789", target="NGC7000")
+        self.write_plan(plan_c, name="ngc7000.json")
+
+        code, out, err = self.run_cli()
+
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.folders()), 1)
+        self.assertIn("not done m33.json: incomplete", out)
+        self.assertIn("P1 LIGHT 12/20 (incomplete)", out)
+        self.assertIn(
+            "never shot ngc7000.json: no light frames attributed (LIGHT 0/20)",
+            out,
+        )
+        self.assertIn(
+            "📊 archive summary: 1 staged, 0 upgraded, 0 already archived, "
+            "1 not done, 1 never shot, 0 error(s)",
+            out,
+        )
+        manifest = json.loads(
+            (self.dest / self.folders()[0] / archive_mod._MANIFEST_NAME).read_text()
+        )
+        self.assertEqual(manifest["plan_id"], "plan-abc123")
+        self.assertTrue(manifest["complete"])
+        for group in manifest["eligibility"]["calibration"]:
+            self.assertEqual(group["own_token_acquired"], 0)
+            self.assertEqual(group["shared_pool_acquired"], 10)
+
+    def test_out_of_window_calibration_archives_into_type_folders(self):
+        """Age-independent credit ships old matching frames into type folders."""
+        plan = self.seed_full()
+        for image_type, timestamp in (
+            ("FLAT", "2026-10-25T02:00:00Z"),
+            ("DARK", "2026-10-25T03:00:00Z"),
+            ("BIAS", "2026-10-25T03:30:00Z"),
+        ):
+            rows = self.csv_rows()[image_type]
+            for row in rows:
+                row["ExposureStartUTC"] = timestamp
+            self.write_metadata(image_type, rows)
+
+        code, out, err = self.run_cli(
+            "--explain-progress",
+            "--report-json",
+            str(self.dest.parent / "expired-report.json"),
+        )
+
+        self.assertEqual(code, 0, err)
+        folder = archive_mod._folder_name(self.proj / "m31.json", plan)
+        self.assertEqual(self.folders(), [folder])
+        base = self.dest / folder
+        for image_type in ("FLAT", "DARK", "BIAS"):
+            frames = [
+                p
+                for p in (base / archive_mod._FOLDER_NAMES[image_type]).iterdir()
+                if p.suffix == ".fits"
+            ]
+            self.assertEqual(len(frames), 10, image_type)
+        self.assertFalse((base / "junk").exists())
+        self.assertIn("decision=stage", out)
+        self.assertNotIn("--all supplied", out)
+        self.assertIn("⚠ m31.json: calibration window expired", out)
+
+        manifest = json.loads((base / archive_mod._MANIFEST_NAME).read_text())
+        self.assertTrue(manifest["complete"])
+        self.assertTrue(manifest["calibration_expired"])
+        for image_type in ("flat", "dark", "bias"):
+            self.assertEqual(manifest["counts"][image_type]["archived"], 10)
+            self.assertEqual(
+                manifest["counts"][image_type]["out_of_window_acquired"], 10
+            )
+        eligibility = manifest["eligibility"]
+        self.assertFalse(eligibility["override_applied"])
+        self.assertTrue(eligibility["window"]["calibration_expired"])
+        self.assertEqual(eligibility["window"]["out_of_window_credited"], 30)
+        self.assertTrue(
+            any(
+                warning.startswith("calibration window expired:")
+                and "DARK 10" in warning
+                for warning in manifest["warnings"]
+            ),
+            manifest["warnings"],
+        )
+        first_report = json.loads(
+            (self.dest.parent / "expired-report.json").read_text(encoding="utf-8")
+        )
+        self.assertGreaterEqual(first_report["summary"]["calibration_expired"], 1)
+
+        # An already-archived rerun stages nothing, so it reports 0 even
+        # though the plan's window is still expired.
+        code, _out, err = self.run_cli(
+            "--report-json", str(self.dest.parent / "rerun-report.json")
+        )
+        self.assertEqual(code, 0, err)
+        rerun = json.loads(
+            (self.dest.parent / "rerun-report.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(rerun["summary"]["already_archived"], 1)
+        self.assertEqual(rerun["summary"]["calibration_expired"], 0)
+
+    def test_true_calibration_deficit_is_skipped_and_named(self):
+        """No matching calibration anywhere: not done, with the deficit named."""
+        self.seed_full(flat_count=0, dark_count=0, bias_count=0)
+
+        code, out, err = self.run_cli()
+
+        self.assertEqual(code, 1, err)
+        self.assertEqual(self.folders(), [])
+        self.assertIn("not done m31.json: incomplete (", out)
+        self.assertIn("DARK 0/10 (incomplete)", out)
+        self.assertNotIn("🌑 never shot", out)
+
+    def test_never_shot_is_reported_distinctly(self):
+        """A plan with no attributed lights is never shot, not merely short."""
+        self.write_plan(_plan())
+
+        code, out, _err = self.run_cli()
+
+        self.assertEqual(code, 1)
+        self.assertIn(
+            "never shot m31.json: no light frames attributed (LIGHT 0/20)", out
+        )
+        self.assertNotIn("⏭  not done", out)
+        self.assertEqual(self.folders(), [])
+
+    def test_token_lights_matching_no_group_archive_with_all(self):
+        """A token light matching no group is not "never shot": --all ships it."""
+        plan = _plan()
+        self.write_plan(plan)
+        # The frame carries the plan's token — so the plan WAS shot — but its
+        # filter matches no configured light group. Group counts stay 0/20.
+        path = self.frame("LIGHT", "2026-09-20_21-00-00_R__60.00s_0000.fits")
+        self.write_metadata(
+            "LIGHT",
+            [
+                {
+                    "ImageType": "LIGHT",
+                    "FilePath": str(path),
+                    "FilterName": "R",
+                    "Duration": "60.0",
+                    "ExposureStartUTC": "2026-09-21T01:00:00Z",
+                }
+            ],
+        )
+
+        # Default gate: not done (the group is short), never "never shot".
+        code, out, _err = self.run_cli()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.folders(), [])
+        self.assertIn("not done m31.json: incomplete", out)
+        self.assertIn("LIGHT 0/20", out)
+        self.assertNotIn("🌑 never shot", out)
+
+        # --all archives the attributed light: token-only selection is a
+        # superset of per-group credit, so the real frame is not stranded.
+        code, out, err = self.run_cli("--all")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("no frames on disk match this plan", err)
+        [folder_name] = self.folders()
+        base = self.dest / folder_name
+        self.assertEqual(
+            [p.name for p in (base / "lights").glob("*.fits")], [path.name]
+        )
+        manifest = json.loads((base / archive_mod._MANIFEST_NAME).read_text())
+        self.assertFalse(manifest["complete"])
+        self.assertFalse(manifest["done"])
+        self.assertFalse(manifest["eligibility"]["never_shot"])
+        self.assertEqual(manifest["counts"]["light"]["acquired"], 0)
+        self.assertEqual(manifest["counts"]["light"]["archived"], 1)
+        incomplete_warning = next(
+            warning
+            for warning in manifest["warnings"]
+            if warning.startswith("archived with --all while incomplete:")
+        )
+        self.assertIn("P1 LIGHT group 1 deficit=20 (incomplete)", incomplete_warning)
+
+    def test_never_shot_calibration_groups_do_not_block_gate(self):
+        """A never-shot plan's calibration groups are not the blocker."""
+        self.write_plan(_plan())
+
+        code, out, _err = self.run_cli("--explain-progress")
+
+        self.assertEqual(code, 1)
+        self.assertIn("never shot m31.json", out)
+        calibration_lines = [
+            line for line in out.splitlines() if line.startswith("  calibration ")
+        ]
+        self.assertTrue(calibration_lines)
+        self.assertFalse(
+            any("[blocks archive gate]" in line for line in calibration_lines)
+        )
+
+    def test_never_shot_with_pool_all_still_refuses(self):
+        """--all cannot stage a calibration-only folder for a never-shot plan."""
+        plan = _plan(
+            light_frames=[
+                {"filter_name": "L", "exposure_time_seconds": 60.0, "total_count": 1}
+            ],
+            flat_frames=[{"filter_name": "L", "total_count": 1}],
+            dark_frames=[{"exposure_time_seconds": 60.0, "total_count": 1}],
+            bias_frames=[{"total_count": 1}],
+        )
+        self.write_plan(plan)
+        # A populated shared pool the plan could match — but never shot.
+        self.token_dir = "POOL_plan-shared999_"
+        for image_type, extra in (
+            ("FLAT", {"FilterName": "L", "Duration": "2.0"}),
+            ("DARK", {"Duration": "60.0"}),
+            ("BIAS", {"Duration": "0.0"}),
+        ):
+            name = f"2026-09-21_00-00-00_{image_type.lower()}.fits"
+            path = self.frame(image_type, name)
+            self.write_metadata(
+                image_type,
+                [
+                    {
+                        "ImageType": image_type,
+                        "FilePath": str(path),
+                        "ExposureStartUTC": "2026-09-21T00:00:00Z",
+                        **extra,
+                    }
+                ],
+            )
+
+        code, _out, err = self.run_cli("--all")
+
+        self.assertEqual(code, 1)
+        self.assertIn("no frames on disk match this plan", err)
+        self.assertEqual(self.folders(), [])
+
+    def test_never_shot_plan_does_not_hold_done_plan_surplus(self):
+        """A never-shot plan claims nothing, so a done plan still junks its surplus."""
+        plan_a = self.seed_full()
+        # A's calibration lives in the shared pool (another token).
+        for image_type in ("FLAT", "DARK", "BIAS"):
+            rows = self.csv_rows()[image_type]
+            for row in rows:
+                old = Path(row["FilePath"])
+                shared = (
+                    self.root
+                    / "POOL_plan-shared999_"
+                    / "2026-09-20"
+                    / image_type
+                    / old.name
+                )
+                shared.parent.mkdir(parents=True, exist_ok=True)
+                old.rename(shared)
+                row["FilePath"] = str(shared)
+            self.write_metadata(image_type, rows)
+        # A's own-token surplus flat no A group asks for: it must reach junk/.
+        self.token_dir = "M31_plan-abc123_"
+        surplus = self.frame(
+            "FLAT", "2026-09-21_00-00-00_R_flat.fits", date="2026-09-21"
+        )
+        self.write_metadata(
+            "FLAT",
+            [
+                {
+                    "ImageType": "FLAT",
+                    "FilePath": str(surplus),
+                    "FilterName": "R",
+                    "Duration": "2.0",
+                    "ExposureStartUTC": "2026-09-21T02:00:00Z",
+                }
+            ],
+            date="2026-09-21",
+        )
+        # A never-shot plan whose flat group matches that surplus: it must not
+        # select (and so must not shield) the frame.
+        self.token_dir = "NGC7000_plan-ccc789_"
+        plan_c = _plan(
+            plan_id="plan-ccc789",
+            target="NGC7000",
+            flat_frames=[{"filter_name": "R", "total_count": 1}],
+        )
+        self.write_plan(plan_c, name="ngc7000.json")
+
+        code, out, err = self.run_cli()
+
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.folders()), 1)
+        self.assertIn("never shot ngc7000.json", out)
+        base = self.dest / archive_mod._folder_name(self.proj / "m31.json", plan_a)
+        self.assertIn(surplus.name, {p.name for p in (base / "junk").iterdir()})
+        manifest = json.loads((base / archive_mod._MANIFEST_NAME).read_text())
+        entry = [
+            item for item in manifest["files"] if item["path"] == f"junk/{surplus.name}"
+        ]
+        self.assertEqual(len(entry), 1)
+        self.assertEqual(entry[0]["reason"], "uncredited")
+        for group in manifest["eligibility"]["calibration"]:
+            self.assertEqual(group["own_token_acquired"], 0)
+            self.assertEqual(group["shared_pool_acquired"], 10)
+
+    def test_report_json_written_with_expected_schema(self):
+        """--report-json writes the documented per-plan report atomically."""
+        self.seed_full()
+        self.token_dir = "M33_plan-bbb456_"
+        plan_b = _plan(plan_id="plan-bbb456", target="M33")
+        self.write_plan(plan_b, name="m33.json")
+        b_rows = []
+        for index in range(12):
+            name = f"2026-10-25_07-00-00_L__60.00s_{index:04d}.fits"
+            path = self.frame("LIGHT", name, date="2026-10-25")
+            b_rows.append(
+                {
+                    "ImageType": "LIGHT",
+                    "FilePath": str(path),
+                    "FilterName": "L",
+                    "Duration": "60.0",
+                    "ExposureStartUTC": "2026-10-25T07:00:00Z",
+                }
+            )
+        self.write_metadata("LIGHT", b_rows, date="2026-10-25")
+        report_path = self.dest.parent / "archive-report.json"
+
+        code, _out, err = self.run_cli("--report-json", str(report_path))
+
+        self.assertEqual(code, 0, err)
+        payload = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertEqual(payload["tool"], "nina-archive")
+        self.assertEqual(payload["version"], 1)
+        self.assertEqual(payload["dest"], str(self.dest))
+        self.assertEqual(payload["imaging_root"], str(self.root))
+        self.assertFalse(payload["dry_run"])
+        self.assertTrue(
+            datetime.fromisoformat(payload["generated_at"]).tzinfo is not None
+        )
+        archived = next(
+            entry for entry in payload["plans"] if entry["plan_id"] == "plan-abc123"
+        )
+        self.assertEqual(archived["outcome"], "archived")
+        self.assertTrue(archived["done"])
+        self.assertTrue(archived["lights_complete"])
+        self.assertTrue(archived["calibration_complete"])
+        self.assertFalse(archived["never_shot"])
+        self.assertFalse(archived["calibration_expired"])
+        self.assertEqual(archived["deficits"], [])
+        self.assertEqual(archived["file_count"], 50)
+        self.assertGreater(archived["total_bytes"], 0)
+        self.assertIsNone(archived["error"])
+        self.assertEqual(
+            set(archived["window"]),
+            {
+                "calibration_window_days",
+                "anchors",
+                "any_open",
+                "expired_with_deficit",
+                "calibration_expired",
+                "out_of_window_credited",
+            },
+        )
+        not_done = next(
+            entry for entry in payload["plans"] if entry["plan_id"] == "plan-bbb456"
+        )
+        self.assertEqual(not_done["outcome"], "not_done")
+        self.assertFalse(not_done["done"])
+        self.assertEqual(
+            [
+                (d["frame_type"], d["acquired"], d["expected"])
+                for d in not_done["deficits"]
+            ],
+            [("light", 12, 20)],
+        )
+        self.assertEqual(
+            payload["summary"],
+            {
+                "archived": 1,
+                "upgraded": 0,
+                "would_archive": 0,
+                "would_upgrade": 0,
+                "already_archived": 0,
+                "not_done": 1,
+                "never_shot": 0,
+                "calibration_expired": 0,
+                "errors": 0,
+                "ignored": 0,
+            },
+        )
+        # Atomic: no temp sibling survives.
+        self.assertEqual(list(report_path.parent.glob(f".{report_path.name}.*")), [])
+
+        # A write failure is a warning, never an exit-code change.
+        code, _out, err = self.run_cli(
+            "--report-json", str(self.dest.parent / "missing" / "report.json")
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("could not write --report-json", err)
+
+
+class ArchiveUpgradeTest(ArchiveBase):
+    """Existing folders: idempotent when complete, rebuilt when stale."""
+
+    def test_previously_all_archived_incomplete_plan_is_rebuilt_when_done(self):
+        """A complete-now plan auto-upgrades a folder archived incomplete."""
+        self.seed_full(write_light_files=12)
+
+        code, _out, err = self.run_cli("--all")
+        self.assertEqual(code, 0, err)
+        [folder_name] = self.folders()
+        folder = self.dest / folder_name
+        before = json.loads((folder / archive_mod._MANIFEST_NAME).read_text())
+        self.assertFalse(before["complete"])
+        self.assertTrue(
+            any(
+                warning.startswith("archived with --all while incomplete:")
+                for warning in before["warnings"]
+            )
+        )
+        self.assertEqual(len(self.index_lines()), 1)
+
+        # The remaining light files land on disk: the plan is now done.
+        for row in self.csv_rows()["LIGHT"]:
+            path = Path(row["FilePath"])
+            if not path.is_file():
+                path.write_bytes(b"fits-bytes:" + path.name.encode())
+
+        code, out, err = self.run_cli("--explain-progress")
+
+        self.assertEqual(code, 0, err)
+        self.assertIn("decision=rebuild_upgrade", out)
+        manifest = json.loads((folder / archive_mod._MANIFEST_NAME).read_text())
+        self.assertTrue(manifest["complete"])
+        self.assertTrue(manifest["done"])
+        self.assertFalse(manifest["eligibility"]["override_applied"])
+        self.assertFalse(
+            any(
+                warning.startswith("archived with --all while incomplete:")
+                for warning in manifest["warnings"]
+            ),
+            manifest["warnings"],
+        )
+        self.assertEqual(len(self.index_lines()), 2)
+        self.assertIn("upgraded", out)
+        last = json.loads(self.index_lines()[-1])
+        self.assertTrue(last["done"])
+        self.assertFalse(last["calibration_expired"])
+        self.assertFalse(list(self.dest.glob(".*.replaced")))
+
+    def test_complete_manifest_stays_idempotent(self):
+        """A complete folder is never rewritten, and no index record is added."""
+        self.seed_full()
+        self.assertEqual(self.run_cli()[0], 0)
+        [folder_name] = self.folders()
+        folder = self.dest / folder_name
+        before = self.path_snapshot(folder)
+        index = self.dest / archive_mod._INDEX_NAME
+        before_index = index.read_bytes()
+
+        code, out, err = self.run_cli("--explain-progress")
+
+        self.assertEqual(code, 0, err)
+        self.assertIn("decision=already_archived", out)
+        self.assertEqual(self.path_snapshot(folder), before)
+        self.assertEqual(index.read_bytes(), before_index)
+        self.assertEqual(len(self.index_lines()), 1)
+
+    def test_unreadable_manifest_is_rebuilt(self):
+        """A folder whose manifest cannot be trusted is rebuilt, not skipped."""
+        self.seed_full()
+        self.assertEqual(self.run_cli()[0], 0)
+        [folder_name] = self.folders()
+        folder = self.dest / folder_name
+        (folder / archive_mod._MANIFEST_NAME).write_text("{not json", encoding="utf-8")
+
+        code, out, err = self.run_cli("--explain-progress")
+
+        self.assertEqual(code, 0, err)
+        self.assertIn("decision=rebuild_upgrade", out)
+        manifest = json.loads((folder / archive_mod._MANIFEST_NAME).read_text())
+        self.assertTrue(manifest["complete"])
+        self.assertEqual(len(self.index_lines()), 2)
+
+    def test_all_does_not_rebuild_an_incomplete_archive(self):
+        """--all on a still-not-done plan leaves its incomplete folder alone."""
+        self.seed_full(write_light_files=12)
+        self.assertEqual(self.run_cli("--all")[0], 0)
+        [folder_name] = self.folders()
+        folder = self.dest / folder_name
+        before = self.path_snapshot(folder)
+        index = self.dest / archive_mod._INDEX_NAME
+        before_index = index.read_bytes()
+
+        code, out, err = self.run_cli("--all", "--explain-progress")
+
+        self.assertEqual(code, 0, err)
+        self.assertIn("decision=already_archived", out)
+        self.assertEqual(self.path_snapshot(folder), before)
+        self.assertEqual(index.read_bytes(), before_index)
+
+    def test_force_rebuilds_a_done_archive(self):
+        """--force rebuilds a done archive and appends a new index record."""
+        self.seed_full()
+        self.assertEqual(self.run_cli()[0], 0)
+        self.assertEqual(len(self.index_lines()), 1)
+
+        code, out, err = self.run_cli("--force", "--explain-progress")
+
+        self.assertEqual(code, 0, err)
+        self.assertIn("decision=rebuild_with_force", out)
+        self.assertEqual(len(self.index_lines()), 2)
+
+    def test_force_all_on_still_not_done_plan_reports_archived(self):
+        """--all --force on a still-not-done plan is a rebuild, not an upgrade."""
+        self.seed_full(write_light_files=12)
+        self.assertEqual(self.run_cli("--all")[0], 0)
+        [folder_name] = self.folders()
+        folder = self.dest / folder_name
+        report_path = self.dest.parent / "force-report.json"
+
+        code, out, err = self.run_cli(
+            "--all", "--force", "--explain-progress", "--report-json", str(report_path)
+        )
+
+        self.assertEqual(code, 0, err)
+        self.assertIn("decision=rebuild_with_force", out.replace("\n", " "))
+        self.assertNotIn("🆙 upgraded", out)
+        manifest = json.loads((folder / archive_mod._MANIFEST_NAME).read_text())
+        self.assertFalse(manifest["complete"])
+        self.assertFalse(manifest["done"])
+        payload = json.loads(report_path.read_text(encoding="utf-8"))
+        entry = next(
+            plan for plan in payload["plans"] if plan["plan_id"] == "plan-abc123"
+        )
+        self.assertEqual(entry["outcome"], "archived")
+        self.assertEqual(payload["summary"]["upgraded"], 0)
+        self.assertEqual(payload["summary"]["archived"], 1)
+
+    def test_dry_run_force_on_incomplete_folder_reports_would_upgrade(self):
+        """A dry-run --force over an incomplete archive predicts an upgrade."""
+        self.seed_full(write_light_files=12)
+        self.assertEqual(self.run_cli("--all")[0], 0)
+        [folder_name] = self.folders()
+        folder = self.dest / folder_name
+        before = self.path_snapshot(folder)
+        for row in self.csv_rows()["LIGHT"]:
+            path = Path(row["FilePath"])
+            if not path.is_file():
+                path.write_bytes(b"fits-bytes:" + path.name.encode())
+        report_path = self.dest.parent / "dry-run-report.json"
+
+        code, out, err = self.run_cli(
+            "--dry-run",
+            "--force",
+            "--report-json",
+            str(report_path),
+        )
+
+        self.assertEqual(code, 0, err)
+        self.assertIn("would upgrade", out)
+        payload = json.loads(report_path.read_text(encoding="utf-8"))
+        entry = next(
+            plan for plan in payload["plans"] if plan["plan_id"] == "plan-abc123"
+        )
+        self.assertEqual(entry["outcome"], "would_upgrade")
+        self.assertEqual(payload["summary"]["would_upgrade"], 1)
+        self.assertEqual(payload["summary"]["would_archive"], 0)
+        self.assertEqual(self.path_snapshot(folder), before)
+        self.assertEqual(len(self.index_lines()), 1)
 
 
 class ArchiveIdempotencyTest(ArchiveBase):
@@ -1343,10 +1995,9 @@ class ArchiveAttributionTest(ArchiveBase):
         # never attributed -> must not be archived.
         """A row lacking the plan token is recorded on disk but never archived."""
         plan = self.seed_full(
-            # The gate now reads the shared verdict: calibration must be
-            # SATISFIED (5/5 here) for the plan to archive by default —
-            # a partial set under the long-closed fixture window reads
-            # expired_with_deficit, not complete.
+            # Calibration must exist in the shared pool for the plan to be
+            # done; 5/5 here keeps the lights' attribution assertion the
+            # only thing under test.
             plan=_plan(
                 flat_frames=[{"filter_name": "L", "total_count": 5}],
                 dark_frames=[{"exposure_time_seconds": 60.0, "total_count": 5}],
@@ -1394,13 +2045,13 @@ class ArchiveAttributionTest(ArchiveBase):
         self.assertEqual(len([n for n in archived_names if n.endswith(".fits")]), 20)
 
     def test_dark_outside_window_ships_to_junk_not_dark(self):
-        # Plan anchored on 2026-09-21 lights; a dark shot 30 days later is
-        # outside calibration_window_days=7 -> never selected for darks/,
-        # never credited, and the plan still reads complete (window-closed
-        # semantics). It is still this plan's OWN live frame, so it now
-        # ships to junk/ rather than sitting in disk.not_selected and
-        # holding the landing directory in nina-purge for ever.
-        """An out-of-window own dark ships to junk/, not darks/ or not_selected."""
+        # The plan already has its 10 darks in-window; a dark shot 30 days
+        # later is SURPLUS, not "outside the window": age no longer withholds
+        # credit, but the group claims only what it needs, so the extra frame
+        # is uncredited. It is still this plan's OWN live frame, so it ships
+        # to junk/ rather than sitting in disk.not_selected and holding the
+        # landing directory in nina-purge for ever.
+        """A surplus own dark ships to junk/, not darks/ or not_selected."""
         plan = self.seed_full()
         late = self.root / "M31_plan-abc123_" / "2026-10-25" / "DARK"
         late.mkdir(parents=True, exist_ok=True)
@@ -1605,13 +2256,13 @@ class ArchiveJunkTest(ArchiveBase):
         self.assertEqual(manifest["disk"]["junk"][0]["reason"], "uncredited")
         self.assertEqual(manifest["disk"]["not_selected"], [])
 
-    def test_frame_another_plan_ships_is_not_diverted(self):
-        # A's late dark (30 days after A's lights) is outside A's window
-        # but inside B's, so B's pooled matcher ships it into B's own
-        # darks/. Diverting it into A's junk/ would duplicate a good dark
-        # and mislabel it, so A leaves it in disk.not_selected — preserved
-        # by B's manifest instead.
-        """A dark another plan's window claims is left alone, shipped once."""
+    def test_shared_pool_calibration_archives_both_plans(self):
+        # A's late dark (30 days after A's lights) is outside A's window but
+        # inside B's. Calibration is a shared, age-independent pool now, so B
+        # (lights 3/3 + calibration from the pool) is DONE and archives on the
+        # very first run. B's darks/ holds the late dark; A leaves it in
+        # disk.not_selected because another plan ships it — one copy, no dup.
+        """A plan done from the shared pool archives, and its frame ships once."""
         plan_a = self.seed_full()
         late_dir = self.root / "M31_plan-abc123_" / "2026-10-25" / "DARK"
         late_dir.mkdir(parents=True, exist_ok=True)
@@ -1674,7 +2325,7 @@ class ArchiveJunkTest(ArchiveBase):
         code, _out, err = self.run_cli()
 
         self.assertEqual(code, 0, err)
-        self.assertEqual(len(self.folders()), 1)  # B is incomplete: no folder
+        self.assertEqual(len(self.folders()), 2)  # B is done from the shared pool
         base = self.dest / archive_mod._folder_name(self.proj / "m31.json", plan_a)
         self.assertNotIn(late.name, self.junk_names(self.proj / "m31.json", plan_a))
         manifest = json.loads((base / archive_mod._MANIFEST_NAME).read_text())
@@ -1683,12 +2334,9 @@ class ArchiveJunkTest(ArchiveBase):
         )
         self.assertEqual(manifest["disk"]["junk"], [])
 
-        # Under --all B archives too, and the dark lands in B's darks/ —
-        # shipped once, by the plan whose window claims it.
-        code, _out, err = self.run_cli("--all")
-        self.assertEqual(code, 0, err)
-        self.assertEqual(len(self.folders()), 2)
         b_base = self.dest / archive_mod._folder_name(self.proj / "m33.json", plan_b)
+        b_manifest = json.loads((b_base / archive_mod._MANIFEST_NAME).read_text())
+        self.assertTrue(b_manifest["complete"], b_manifest["warnings"])
         self.assertIn(late.name, {p.name for p in (b_base / "darks").iterdir()})
         self.assertNotIn(late.name, self.junk_names(self.proj / "m31.json", plan_a))
 
@@ -1766,8 +2414,8 @@ class ArchiveErrorPathTest(ArchiveBase):
         )
         original = archive_mod._select_frames
 
-        def inject(plan_arg, rows_arg, now_arg):
-            selected = original(plan_arg, rows_arg, now_arg)
+        def inject(plan_arg, rows_arg, now_arg, *, report=None):
+            selected = original(plan_arg, rows_arg, now_arg, report=report)
             selected["light"].append({"file_path": vanished})
             return selected
 
@@ -1807,8 +2455,8 @@ class ArchiveErrorPathTest(ArchiveBase):
         )
         original = archive_mod._select_frames
 
-        def inject(plan_arg, rows_arg, now_arg):
-            selected = original(plan_arg, rows_arg, now_arg)
+        def inject(plan_arg, rows_arg, now_arg, *, report=None):
+            selected = original(plan_arg, rows_arg, now_arg, report=report)
             selected["dark"].append({"file_path": vanished})
             return selected
 

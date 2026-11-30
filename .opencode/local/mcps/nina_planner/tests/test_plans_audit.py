@@ -1146,6 +1146,75 @@ class AuditTest(AuditBase):
         self.assertTrue(res["all_saved"])
 
 
+class AuditArchiveBlockTest(AuditBase):
+    """The additive `archive` block: archive-done, independent of all_saved."""
+
+    async def test_audit_reports_archive_done_block(self):
+        """A fully captured plan lands in archive.done with no deficits.
+
+        The block answers a different question from `all_saved`: whether
+        nina-archive may archive the plan (lights + plan-level calibration,
+        no quality or age gate). Here everything is present and in-window, so
+        both agree — the point is the shape and the plan-id lists.
+        """
+        self.seed_full()
+
+        res = await self.audit(project_dir=str(self.proj))
+
+        archive = res["archive"]
+        self.assertEqual(archive["done"], ["plan-abc123"])
+        self.assertEqual(archive["not_done"], [])
+        self.assertEqual(archive["never_shot"], [])
+        entry = archive["by_plan"]["plan-abc123"]
+        self.assertTrue(entry["done"])
+        self.assertTrue(entry["lights_complete"])
+        self.assertTrue(entry["calibration_complete"])
+        self.assertFalse(entry["never_shot"])
+        self.assertFalse(entry["calibration_expired"])
+        self.assertEqual(entry["deficits"], [])
+        # The existing verdict machinery is untouched by the addition.
+        self.assertTrue(res["all_saved"])
+        self.assertEqual(self.row_by(res, "dark")["status"], "OK")
+
+    async def test_audit_all_saved_is_unchanged_when_archive_done(self):
+        """archive.done can be true while all_saved stays false (EXPIRED row).
+
+        The lights are 10 days old and the darks were shot today: the audit's
+        window-aware dark row is EXPIRED (so `all_saved` is false, exactly as
+        before), while the archive predicate credits the existing darks
+        regardless of age and reports the plan done — flagging that it relied
+        on out-of-window calibration.
+        """
+        old = (datetime.now(UTC) - timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.seed_full(exposure_start=old, skip={"dark"})
+        self.rows += [
+            _row(
+                image_type="DARK",
+                target="Calibration pool",
+                exposure_start=now,
+            )
+            for _ in range(10)
+        ]
+
+        res = await self.audit(project_dir=str(self.proj))
+
+        dark = self.row_by(res, "dark")
+        # The old verdict is preserved: expired window, no remaining work.
+        self.assertEqual(dark["status"], "EXPIRED")
+        self.assertFalse(dark["window_open"])
+        self.assertFalse(res["all_saved"])
+        self.assertEqual(len(res["blocked"]), 1)
+        # ...and the archive answer is separately, deliberately true.
+        self.assertEqual(res["archive"]["done"], ["plan-abc123"])
+        self.assertEqual(res["archive"]["not_done"], [])
+        entry = res["archive"]["by_plan"]["plan-abc123"]
+        self.assertTrue(entry["done"])
+        self.assertTrue(entry["calibration_complete"])
+        self.assertTrue(entry["calibration_expired"])
+        self.assertEqual(entry["deficits"], [])
+
+
 class ListPlansTest(AuditBase):
     """Plan listing via list_plans: entries, errors, and pruning."""
 

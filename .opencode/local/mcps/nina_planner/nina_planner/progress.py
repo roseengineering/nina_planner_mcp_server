@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 import math
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -26,6 +26,7 @@ from .models.plan import ObservationPlan
 from .nina_utils import to_local_display
 
 __all__ = [
+    "allocate_group_rows",
     "classify_plan_token",
     "filter_metadata_rows",
     "group_verdict",
@@ -559,20 +560,35 @@ def _select_matching(
     ]
 
 
-def _matched_group_rows(
+def allocate_group_rows(
     plan: ObservationPlan,
     rows: list[dict[str, Any]],
     image_type: str,
     *,
-    pointing_index: int,
-    session_start: datetime,
+    pointing_index: int = 1,
+    max_age_days: int | None = None,
+    session_start: datetime | None = None,
+    inventory: PlanTokenInventory | None = None,
+    prefer: Callable[[dict[str, Any]], bool] | None = None,
     max_hfr: float | None = None,
     min_detected_stars: int | None = None,
     max_guiding_rms_arcsec: float | None = None,
     max_hfr_st_dev: float | None = None,
-    inventory: PlanTokenInventory | None = None,
 ) -> list[list[dict[str, Any]]]:
-    """Return each group's exact matches using plan_progress' first-fit claims."""
+    """Return each group's matches using first-fit claims over unique sources.
+
+    One implementation backs both ``plan_progress`` (window-aware counting) and
+    ``completion.plan_done`` (age-independent archive-done allocation), so a
+    group can never mean different frames to the two policies.
+
+    ``matched`` is every unclaimed row the group's constraints accept, in input
+    order. Each group then claims ``matched[:total]`` by canonical source path,
+    removing those identities from the pool the later groups see. When
+    ``prefer`` is supplied, a stable sort moves rows it accepts ahead of the
+    rest before claiming, so a required frame is taken from the preferred set
+    first while any surplus stays available to later groups. Passing
+    ``prefer=None`` leaves order, claims and results byte-for-byte unchanged.
+    """
     groups = getattr(plan, f"{image_type.lower()}_frames")
     unclaimed, _diagnostics = deduplicate_imaging_rows(rows)
     matched_groups: list[list[dict[str, Any]]] = []
@@ -589,10 +605,14 @@ def _matched_group_rows(
             min_detected_stars=min_detected_stars,
             max_guiding_rms_arcsec=max_guiding_rms_arcsec,
             max_hfr_st_dev=max_hfr_st_dev,
-            max_age_days=plan.calibration_window_days,
+            max_age_days=max_age_days,
             session_start=session_start,
             inventory=inventory,
         )
+        if prefer is not None and matched:
+            # Stable: rows the predicate accepts keep their relative order
+            # ahead of the ones it does not.
+            matched = sorted(matched, key=lambda row: not prefer(row))
         matched_groups.append(matched)
         total = group.total_count
         if matched:
@@ -610,6 +630,35 @@ def _matched_group_rows(
                     keep.append(row)
             unclaimed = keep
     return matched_groups
+
+
+def _matched_group_rows(
+    plan: ObservationPlan,
+    rows: list[dict[str, Any]],
+    image_type: str,
+    *,
+    pointing_index: int,
+    session_start: datetime,
+    max_hfr: float | None = None,
+    min_detected_stars: int | None = None,
+    max_guiding_rms_arcsec: float | None = None,
+    max_hfr_st_dev: float | None = None,
+    inventory: PlanTokenInventory | None = None,
+) -> list[list[dict[str, Any]]]:
+    """Return each group's exact matches using plan_progress' first-fit claims."""
+    return allocate_group_rows(
+        plan,
+        rows,
+        image_type,
+        pointing_index=pointing_index,
+        max_age_days=plan.calibration_window_days,
+        session_start=session_start,
+        inventory=inventory,
+        max_hfr=max_hfr,
+        min_detected_stars=min_detected_stars,
+        max_guiding_rms_arcsec=max_guiding_rms_arcsec,
+        max_hfr_st_dev=max_hfr_st_dev,
+    )
 
 
 def _calibration_row_source(

@@ -24,27 +24,38 @@ four case-sensitive directories — ``lights``, ``darks``, ``flats``,
 ``biases``. Matching those costs the header-driven tools nothing. The
 manifest's ``type`` stays uppercase: N.I.N.A.'s ``ImageType`` verbatim.
 
-Frame selection reuses the attribution matchers behind ``get_plan_progress``
-/ ``audit_plans`` (``progress.filter_metadata_rows``), so "archived" means
-"attributed to this plan" — a deliberate superset of what progress *credits*
-for lights (attribution is token-only: every pointing of a mosaic, any
-filter/exposure, surplus included), while calibration pools by
-type+filter / type+exposure / type alone inside ``calibration_window_days``
-of the earliest attributed light, unioned across pointings.
+Frame selection: lights reuse the attribution matchers behind
+``get_plan_progress`` / ``audit_plans`` (``progress.filter_metadata_rows``),
+so "archived" means "attributed to this plan" — a deliberate superset of what
+progress *credits* for lights (attribution is token-only: every pointing of a
+mosaic, any filter/exposure, surplus included). Calibration copies the rows
+``completion.plan_done`` credits (plan-level and shared-pool, matched by
+type+filter / type+exposure / type alone, with in-window frames preferred but
+age never a gate) PLUS any in-window matching pool frame, so surplus beyond
+every group's total is still preserved rather than stranded. Out-of-window
+surplus is not copied.
 
 Decisions: originals are always COPIED, never moved; a plan is archivable
-when the shared completion verdict (``progress.progress_verdict`` — the same
-rule ``get_plan_progress`` reports as ``complete``) says every pointing is
-done; ``--all`` overrides the completeness gate, ``--force`` rebuilds an
-existing folder, ``--dry-run`` writes nothing.
+when it is DONE for archive (``completion.plan_done``: every pointing's light
+groups satisfied and every flat/dark/bias group satisfiable from the shared
+pool, independent of calibration age); ``--all`` overrides the completeness
+gate, ``--force`` rebuilds an existing folder, a previously ``--all``-archived
+incomplete folder is rebuilt automatically once its plan is done, and
+``--dry-run`` writes nothing. The calibration window still drives acquisition
+planning (what N.I.N.A. is asked to shoot), but here it is only a warning:
+out-of-window matching frames are credited and archived into their type
+folders, never diverted to ``junk/`` for age.
 
 JUNK diversion: a live row carrying THIS plan's token that no plan ships
 into a type folder is copied to ``junk/`` instead of being skipped, so every
 such row lands in ``manifest.files[]`` and reads *preserved* to
 ``nina-purge``. Two kinds share the folder with the reason kept per file —
 ``degenerate`` (a capture with no data in it: ``progress.is_junk_row``, the
-0.00003s Smart Exposure dark) and ``uncredited`` (real data no group
-credited: calibration outside every window, an exposure no group asked for).
+0.00003s Smart Exposure dark) and ``uncredited`` (real calibration data no
+group credited: surplus frames, an exposure no group asked for, or a row with
+no timestamp — never merely "outside the window", because age no longer
+withholds credit). Pathless rows are skipped entirely and never reach
+``junk/``.
 A row ANY plan selects is left alone. The invariant this buys: **every live
 own-token row is in the manifest**, either in its type folder or in
 ``junk/`` — only a genuine cross-plan claim can still hold a landing
@@ -84,11 +95,13 @@ import shutil
 import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterator
 
 from . import config, metadata, plan_utils
+from .completion import PlanCompletion, plan_done
 from .imaging import (
     _read_imaging_csv_detailed,
     canonical_file_identity,
@@ -96,6 +109,7 @@ from .imaging import (
     read_weather_rows,
 )
 from .models.plan import ObservationPlan
+from .nina_utils import to_local_display
 from .progress import (
     PlanTokenInventory,
     _calibration_source_counts,
@@ -104,7 +118,6 @@ from .progress import (
     group_verdict,
     is_junk_row,
     plan_progress,
-    progress_verdict,
 )
 
 _ARCHIVE_TYPES = ("LIGHT", "FLAT", "DARK", "BIAS")
@@ -260,6 +273,61 @@ def _recover_replaced(final: Path) -> None:
         previous.rename(final)
 
 
+def _existing_archive_state(final: Path, *, dry_run: bool) -> dict[str, Any]:
+    """Describe an existing archive folder without mutating anything.
+
+    Returns ``{"exists", "complete", "manifest", "error"}``. ``complete`` is
+    the manifest's ``complete`` flag, or ``None`` when there is no readable
+    manifest carrying one — an unreadable, non-dict, or ``complete``-less
+    manifest is treated exactly like a missing one, so the run rebuilds it
+    rather than trusting an unknown receipt.
+
+    A dry run predicts ``_recover_replaced``: when the live folder is absent
+    but its ``.<name>.replaced`` sibling survives an interrupted swap, the
+    replaced manifest is read (that copy would be restored before the real
+    run decided anything).
+    """
+    replaced = final.with_name(f".{final.name}.replaced")
+    live = final
+    if not live.exists() and dry_run and replaced.exists():
+        live = replaced
+    if not live.exists():
+        return {"exists": False, "complete": None, "manifest": None, "error": None}
+    manifest_path = live / _MANIFEST_NAME
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        return {
+            "exists": True,
+            "complete": None,
+            "manifest": None,
+            "error": f"cannot read {manifest_path.name}: {exc}",
+        }
+    except ValueError as exc:
+        return {
+            "exists": True,
+            "complete": None,
+            "manifest": None,
+            "error": f"cannot parse {manifest_path.name}: {exc}",
+        }
+    if not isinstance(manifest, dict):
+        return {
+            "exists": True,
+            "complete": None,
+            "manifest": None,
+            "error": f"{manifest_path.name} is not a JSON object",
+        }
+    complete = manifest.get("complete")
+    if not isinstance(complete, bool):
+        complete = None
+    return {
+        "exists": True,
+        "complete": complete,
+        "manifest": manifest,
+        "error": None,
+    }
+
+
 def _merge_weather(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Merge sibling WeatherData.csv columns into light rows.
 
@@ -325,64 +393,28 @@ def _write_image_metadata_csv(
 # ------------------------------------------------------------ collection
 
 
-def _progress_facts(
-    plan: ObservationPlan, rows: list[dict[str, Any]], now: datetime
-) -> tuple[bool, dict[str, dict[str, int]]]:
-    """Completeness + expected/credited counts per frame type.
-
-    Mirrors ``get_plan_progress``: a plan is complete when the SHARED
-    completion verdict (``progress.progress_verdict``) says every pointing
-    is complete — acquired vs total plus window state, NEVER
-    ``remaining_count``, which ``plan_progress`` deliberately zeroes once a
-    calibration window closes, so an expired window reads incomplete here
-    (``--all`` still overrides, flagged in the manifest). Light counts sum
-    across pointings (each pane asks its own set); calibration is
-    plan-level and read from pointing 1 exactly as ``audit_plans`` does —
-    the manifest's separate ``archived`` count (set by the copy loop from
-    what actually shipped) carries the union actually copied.
-    """
-    complete = True
-    light_expected = 0
-    light_acquired = 0
-    plan_level: dict[str, list[dict[str, Any]]] | None = None
-    for index in range(1, len(plan.pointings) + 1):
-        progress = plan_progress(
-            plan,
-            rows,
-            pointing_index=index,
-            now=now,
-            inventory=_TOKEN_INVENTORY.get(),
-        )
-        if index == 1:
-            plan_level = progress
-        if not progress_verdict(progress)["complete"]:
-            complete = False
-        light_expected += sum(g["total_count"] for g in progress["light"])
-        light_acquired += sum(g["acquired_count"] for g in progress["light"])
-    assert plan_level is not None  # plans always have >= 1 pointing
-    counts: dict[str, dict[str, int]] = {
-        "light": {"expected": light_expected, "acquired": light_acquired}
-    }
-    for image_type in ("flat", "dark", "bias"):
-        groups = plan_level[image_type]
-        counts[image_type] = {
-            "expected": sum(g["total_count"] for g in groups),
-            "acquired": sum(g["acquired_count"] for g in groups),
-        }
-    return complete, counts
-
-
 def _eligibility_facts(
     plan: ObservationPlan,
     rows: list[dict[str, Any]],
     now: datetime,
     *,
+    report: PlanCompletion | None = None,
     inventory: PlanTokenInventory | None = None,
 ) -> dict[str, Any]:
-    """Return the natural per-pointing/per-group archive eligibility report."""
+    """Return the archive-done report, with per-pointing diagnostics.
+
+    ``done``/``lights_complete``/``calibration_complete``/``never_shot`` and
+    the plan-level ``calibration``/``window`` blocks come from
+    ``completion.plan_done``. The per-pointing groups keep their historical
+    shape (window-aware verdicts, remaining, source counts) purely as
+    diagnostics: only an unsatisfied LIGHT group, or a short plan-level
+    calibration group, sets ``blocks_gate`` — except for a never-shot plan,
+    whose calibration groups never block (its lights are the blocker).
+    """
+    report = report or plan_done(plan, rows, now=now, inventory=inventory)
     pointings: list[dict[str, Any]] = []
-    complete = True
-    for index, pointing in enumerate(plan.pointings, start=1):
+    for completion_pointing in report.pointings:
+        index = completion_pointing.pointing_index
         progress = plan_progress(
             plan,
             rows,
@@ -391,7 +423,6 @@ def _eligibility_facts(
             inventory=inventory,
         )
         groups: list[dict[str, Any]] = []
-        pointing_complete = True
         for frame_type in ("light", "flat", "dark", "bias"):
             source_counts = (
                 _calibration_source_counts(
@@ -407,8 +438,6 @@ def _eligibility_facts(
             )
             for group_index, item in enumerate(progress[frame_type], start=1):
                 verdict = group_verdict(item)
-                if verdict != "complete":
-                    pointing_complete = False
                 group: dict[str, Any] = {
                     "frame_type": frame_type,
                     "group_index": group_index,
@@ -419,73 +448,137 @@ def _eligibility_facts(
                     ),
                     "remaining": int(item["remaining_count"]),
                     "verdict": verdict,
+                    "blocks_gate": frame_type == "light" and verdict != "complete",
                 }
                 if frame_type != "light":
                     group["window_open"] = item.get("window_open")
                     group["window_end"] = item.get("window_end")
                     group.update(source_counts[group_index - 1])
                 groups.append(group)
-        complete = complete and pointing_complete
+        diagnostic_groups = [
+            group for group in groups if group["frame_type"] != "light"
+        ]
         pointings.append(
             {
                 "pointing_index": index,
-                "label": getattr(pointing, "label", None),
-                "complete": pointing_complete,
+                "label": completion_pointing.label,
+                "complete": completion_pointing.lights_complete,
+                "lights_complete": completion_pointing.lights_complete,
+                "calibration_diagnostic_complete": all(
+                    group["verdict"] == "complete" for group in diagnostic_groups
+                ),
+                "never_shot": completion_pointing.never_shot,
+                "window_open": completion_pointing.window_open,
+                "window_end": completion_pointing.window_end,
                 "groups": groups,
             }
         )
-    return {"complete": complete, "pointings": pointings}
+
+    calibration: list[dict[str, Any]] = [
+        {
+            "frame_type": group.frame_type.upper(),
+            "pointing_index": None,
+            "group_index": group.group_index,
+            "expected": group.expected,
+            "acquired": group.acquired,
+            "deficit": group.deficit,
+            "verdict": group.verdict,
+            "in_window_acquired": group.in_window_acquired,
+            "out_of_window_acquired": group.out_of_window_acquired,
+            "own_token_acquired": group.own_token_acquired,
+            "shared_pool_acquired": group.shared_pool_acquired,
+            "unknown_source_acquired": group.unknown_source_acquired,
+            "window_open": group.window_open,
+            "window_end": group.window_end,
+            # A never-shot plan's blocker is its lights: its calibration groups
+            # are empty only because nothing was acquired, so they must not
+            # read as the reason the gate is closed.
+            "blocks_gate": group.verdict != "complete" and not report.never_shot,
+        }
+        for group in report.calibration
+    ]
+    return {
+        "complete": report.done,
+        "done": report.done,
+        "lights_complete": report.lights_complete,
+        "calibration_complete": report.calibration_complete,
+        "never_shot": report.never_shot,
+        "window": asdict(report.window),
+        "calibration": calibration,
+        "pointings": pointings,
+    }
 
 
 def _manifest_eligibility(
     facts: dict[str, Any], *, all_override: bool
 ) -> dict[str, Any]:
     """Add the policy and explicit acquisition-override fields to eligibility."""
-    override_applied = bool(all_override and not facts["complete"])
+    done = bool(facts["done"])
+    override_applied = bool(all_override and not done)
     return {
-        "complete": facts["complete"],
+        "complete": done,
+        "done": done,
         "override_applied": override_applied,
         "override_flag": "--all" if override_applied else None,
         "policy": "shared_calibration_pool",
+        "lights_complete": facts["lights_complete"],
+        "calibration_complete": facts["calibration_complete"],
+        "never_shot": facts["never_shot"],
+        "window": facts["window"],
+        "calibration": facts["calibration"],
         "pointings": facts["pointings"],
     }
 
 
 def _eligibility_decision(
     *,
-    complete: bool,
+    done: bool,
     all_override: bool,
     existing: bool,
+    existing_complete: bool | None,
     force: bool,
 ) -> str:
-    """Name the gate outcome independently from a plan's natural verdict."""
-    if not complete and not all_override:
+    """Name the gate outcome independently from a plan's natural verdict.
+
+    ``skip_incomplete`` still precedes all existing-folder handling: neither
+    ``--force`` nor a stale folder can bypass "not done". ``rebuild_upgrade``
+    is the automatic rebuild of a folder archived while incomplete once its
+    plan is done; ``rebuild_with_force`` is the explicit rebuild.
+    """
+    if not done and not all_override:
         return "skip_incomplete"
-    if existing and not force:
-        return "already_archived"
-    if existing and force:
+    if force and existing:
         return "rebuild_with_force"
-    if not complete:
-        return "stage_with_all_override"
+    if existing and existing_complete is True:
+        return "already_archived"
+    if not done:
+        return "already_archived" if existing else "stage_with_all_override"
+    if existing:
+        return "rebuild_upgrade"
     return "stage"
 
 
 def _print_eligibility(
     plan_file: Path, facts: dict[str, Any], decision: str, *, all_supplied: bool
 ) -> None:
-    """Print every pointing and group in the structured eligibility facts."""
+    """Print the archive-done verdict and the diagnostic group detail."""
     natural = "complete" if facts["complete"] else "incomplete"
+    done = "true" if facts["done"] else "false"
+    lights = "complete" if facts["lights_complete"] else "incomplete"
+    calibration = "complete" if facts["calibration_complete"] else "incomplete"
     override = "; --all supplied" if all_supplied else ""
     print(
-        f"📊 {plan_file.name}: natural completion={natural}; "
-        f"decision={decision}{override}; policy=shared_calibration_pool"
+        f"📊 {plan_file.name}: natural completion={natural}; done={done}; "
+        f"lights={lights}; calibration={calibration}; decision={decision}"
+        f"{override}; policy=shared_calibration_pool"
     )
+    mosaic = len(facts["pointings"]) > 1
     for pointing in facts["pointings"]:
         label = f" {pointing['label']!r}" if pointing["label"] else ""
         result = "complete" if pointing["complete"] else "incomplete"
         print(
             f"  pointing {pointing['pointing_index']}{label}: "
-            f"natural completion={result}"
+            f"natural completion={result} (lights; calibration is plan-level)"
         )
         for group in pointing["groups"]:
             detail = (
@@ -493,34 +586,80 @@ def _print_eligibility(
                 f"deficit={group['deficit']} remaining={group['remaining']} "
                 f"verdict={group['verdict']}"
             )
-            if group["frame_type"] != "light":
-                detail += (
-                    f" window_open={group['window_open']} "
-                    f"window_end={group['window_end']} "
-                    f"own_token_acquired={group['own_token_acquired']} "
-                    f"shared_pool_acquired={group['shared_pool_acquired']} "
-                    f"unknown_source_acquired={group['unknown_source_acquired']}"
-                )
-            blocker = " [blocks default gate]" if group["verdict"] != "complete" else ""
+            if group["frame_type"] == "light":
+                blocker = " [blocks archive gate]" if group["blocks_gate"] else ""
+                print(f"    LIGHT group {group['group_index']}: {detail}{blocker}")
+                continue
+            # Per-pane calibration is a diagnostic only: it is window-aware
+            # and never gates, because calibration is credited plan-level.
+            if not mosaic:
+                continue
             print(
-                f"    {group['frame_type'].upper()} group {group['group_index']}: "
-                f"{detail}{blocker}"
+                f"    calibration {group['frame_type'].upper()} group "
+                f"{group['group_index']} [diagnostic (not a gate)]: "
+                f"{detail} window_open={group['window_open']} "
+                f"window_end={group['window_end']} "
+                f"own_token_acquired={group['own_token_acquired']} "
+                f"shared_pool_acquired={group['shared_pool_acquired']} "
+                f"unknown_source_acquired={group['unknown_source_acquired']}"
             )
+    for group in facts["calibration"]:
+        blocker = " [blocks archive gate]" if group["blocks_gate"] else ""
+        print(
+            f"  calibration {group['frame_type']} group {group['group_index']}: "
+            f"expected={group['expected']} acquired={group['acquired']} "
+            f"in_window={group['in_window_acquired']} "
+            f"out_of_window={group['out_of_window_acquired']} "
+            f"own_token_acquired={group['own_token_acquired']} "
+            f"shared_pool_acquired={group['shared_pool_acquired']} "
+            f"unknown_source_acquired={group['unknown_source_acquired']} "
+            f"verdict={group['verdict']}{blocker}"
+        )
+    window = facts["window"]
+    print(
+        f"  window: days={window['calibration_window_days']} "
+        f"any_open={str(window['any_open']).lower()} "
+        f"calibration_expired={str(window['calibration_expired']).lower()} "
+        f"out_of_window_credited={window['out_of_window_credited']}"
+    )
 
 
 def _select_frames(
-    plan: ObservationPlan, rows: list[dict[str, Any]], now: datetime
+    plan: ObservationPlan,
+    rows: list[dict[str, Any]],
+    now: datetime,
+    *,
+    report: PlanCompletion | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Rows to archive per frame type: everything ATTRIBUTED to the plan.
+    """Rows to archive per frame type: lights attributed, calibration matched.
 
     For lights that is a deliberate superset of per-group *credited*
     frames: attribution is token-only (see ``filter_metadata_rows``), so
     any filter/exposure the plan shot ships — credited counts answer a
-    narrower, per-group question.  Calibration: the pooled matchers,
-    unioned across pointings' session windows and deduped by canonical path
-    identity.  Rows
-    with no recorded file path are dropped — they can never be copied.
+    narrower, per-group question.
+
+    Calibration ships the union of (i) the rows ``completion.plan_done``
+    credits (age-independent, possibly out-of-window) and (ii) every row
+    ``filter_metadata_rows`` matches inside the calibration window of any
+    pointing. Part (ii) is the historical whole-window preservation: an
+    in-window frame beyond every group's ``total_count`` still ships, so
+    pooled surplus cannot be stranded with no plan to archive it.
+
+    A never-shot plan (no LIGHT row carries any pane token) selects no
+    calibration: it has no attributed lights, so crediting pool frames would
+    let ``--all`` stage a calibration-only folder and let ``nina-purge`` read
+    pool frames as its claim. Its token-only LIGHT loop still runs, because a
+    plan whose captured lights match no group was shot and its frames must
+    remain archivable with ``--all``; a truly frameless plan still ends with
+    zero selected frames and the ``no frames on disk match this plan``
+    refusal.
+
+    Deduped by canonical path identity and sorted by path.  A frame outside
+    every calibration window is copied into its type folder when credited,
+    never diverted to ``junk/`` for age.  Rows with no recorded file path are
+    dropped — they can never be copied (and can never reach ``junk/``).
     """
+    report = report or plan_done(plan, rows, now=now, inventory=_TOKEN_INVENTORY.get())
     selected: dict[str, dict[str, dict[str, Any]]] = {
         t.lower(): {} for t in _ARCHIVE_TYPES
     }
@@ -539,17 +678,21 @@ def _select_frames(
             plan, unique_rows, "LIGHT", pointing_index=index, inventory=inventory
         ):
             add("light", row)
-        for image_type in ("FLAT", "DARK", "BIAS"):
-            for row in filter_metadata_rows(
-                plan,
-                unique_rows,
-                image_type,
-                pointing_index=index,
-                max_age_days=plan.calibration_window_days,
-                now=now,
-                inventory=inventory,
-            ):
-                add(image_type.lower(), row)
+    if not report.never_shot:
+        for image_type in ("flat", "dark", "bias"):
+            for row in report.credited.get(image_type, []):
+                add(image_type, row)
+            for index in range(1, len(plan.pointings) + 1):
+                for row in filter_metadata_rows(
+                    plan,
+                    unique_rows,
+                    image_type,
+                    pointing_index=index,
+                    max_age_days=plan.calibration_window_days,
+                    now=now,
+                    inventory=inventory,
+                ):
+                    add(image_type, row)
     return {
         image_type: sorted(bucket.values(), key=lambda r: str(r.get("file_path")))
         for image_type, bucket in selected.items()
@@ -590,8 +733,10 @@ def _divert_frames(
 
     - ``degenerate`` — no data in the frame at all
       (``progress.is_junk_row``): the 0.00003s Smart Exposure dark.
-    - ``uncredited`` — real data no group credited: calibration outside
-      every window, an exposure no group asked for.
+    - ``uncredited`` — real calibration data no group credited: a surplus
+      frame, an exposure no group asked for, or a row with no timestamp. Age
+      is never the reason: out-of-window matching frames are credited and
+      copied into their type folder.
 
     ``shipped`` is the union of EVERY plan's canonical file identities, so a
     pooled frame another plan archives into its own ``darks/`` is left alone
@@ -977,6 +1122,9 @@ def _archive_one(
 
         # plan.json verbatim, then manifest.json.
         shutil.copy2(plan_file, staging / "plan.json")
+        window = (eligibility or {}).get("window", {})
+        done = bool((eligibility or {}).get("done", complete))
+        calibration_expired = bool(window.get("calibration_expired", False))
         warnings: list[str] = []
         if not complete:
             deficits = [
@@ -987,24 +1135,42 @@ def _archive_one(
                 )
                 for pointing in (eligibility or {}).get("pointings", [])
                 for group in pointing.get("groups", [])
+                if group["frame_type"] == "light"
+                and int(group.get("deficit", 0)) > 0
+                and group.get("verdict") != "complete"
+            ]
+            deficits += [
+                (
+                    f"{group['frame_type'].upper()} group "
+                    f"{group['group_index']} deficit={group['deficit']} "
+                    f"(incomplete"
+                    f"{'' if group.get('window_open') else '; window expired'})"
+                )
+                for group in (eligibility or {}).get("calibration", [])
                 if int(group.get("deficit", 0)) > 0
                 and group.get("verdict") != "complete"
             ]
             detail = "; ".join(deficits) or "one or more groups have deficits"
             warnings.append(f"archived with --all while incomplete: {detail}")
+        if calibration_expired:
+            credited = ", ".join(
+                f"{image_type.upper()} {numbers['out_of_window_acquired']}"
+                for image_type, numbers in counts.items()
+                if image_type != "light" and numbers["out_of_window_acquired"]
+            )
+            warnings.append(
+                "calibration window expired: out-of-window matching frames "
+                f"credited and archived ({credited}) — policy: acquisition "
+                "completeness, not calibration age"
+            )
         for diagnostic in metadata_conflicts or []:
             warnings.append(diagnostic["message"])
         for image_type, numbers in counts.items():
             if numbers["archived"] < numbers["expected"]:
-                window_note = ""
-                if image_type != "light":
-                    window_note = (
-                        " (the calibration window may be closed — frames "
-                        "outside it are never credited)"
-                    )
                 warnings.append(
                     f"{image_type.upper()}: {numbers['archived']} archived "
-                    f"of {numbers['expected']} expected{window_note}"
+                    f"of {numbers['expected']} expected — credited frames "
+                    "could not be copied"
                 )
         if junk_kept:
             degenerate = sum(1 for _row, reason in junk_kept if reason == "degenerate")
@@ -1029,7 +1195,11 @@ def _archive_one(
             # version says nothing about FOLDER NAMES: files[].path carries
             # the lowercase plural Siril wants, files[].type the uppercase
             # ImageType, and neither is read back to find a file.
-            "version": 2,
+            # 3 changes what ``complete`` MEANS (window-aware acquisition
+            # verdict -> age-independent archive-done) and adds the ``done``,
+            # ``calibration_expired``, window and plan-level calibration
+            # fields; every v2 field is retained, so older readers still work.
+            "version": 3,
             "archived_at": datetime.now(UTC).isoformat(timespec="seconds"),
             "plan_file": str(plan_file),
             "plan_id": plan._base_plan_id(),
@@ -1038,12 +1208,20 @@ def _archive_one(
             "pointing_count": len(plan.pointings),
             "imaging_root": str(imaging_root),
             "complete": complete,
+            "done": done,
+            "calibration_expired": calibration_expired,
             "eligibility": eligibility
             or {
                 "complete": complete,
+                "done": complete,
                 "override_applied": False,
                 "override_flag": None,
                 "policy": "shared_calibration_pool",
+                "lights_complete": complete,
+                "calibration_complete": complete,
+                "never_shot": False,
+                "window": window,
+                "calibration": [],
                 "pointings": [],
             },
             "archive_integrity": {
@@ -1099,6 +1277,8 @@ def _archive_one(
         "folder": folder,
         "target": plan.target,
         "complete": complete,
+        "done": done,
+        "calibration_expired": calibration_expired,
         "archive_integrity": {
             "status": "verified",
             "selected_source_count": len(selected_source_identities),
@@ -1124,9 +1304,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="nina-archive",
         description=(
-            "Archive completed observation plans (their frames + JSON) into "
-            "a self-contained directory for cloud transfer and local "
-            "calibration/stacking. Frames are copied, never moved."
+            "Archive every done observation plan (its frames + JSON) into a "
+            "self-contained directory for cloud transfer and local "
+            "calibration/stacking. A plan is done when its lights are complete "
+            "and its flat/dark/bias groups are satisfiable from the shared "
+            "calibration pool, regardless of calibration age. Frames are "
+            "copied, never moved."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
@@ -1134,7 +1317,8 @@ def _build_parser() -> argparse.ArgumentParser:
             "  nina-archive --dest ~/cloud/nina-archive\n"
             "  nina-archive --dry-run\n"
             "  nina-archive plans/m15_globular-cluster_20261003T112008.json\n"
-            "  nina-archive --imaging-root /mnt/c/Users/me/Documents/N.I.N.A"
+            "  nina-archive --imaging-root /mnt/c/Users/me/Documents/N.I.N.A\n"
+            "  nina-archive --report-json archive-report.json"
         ),
     )
     parser.add_argument(
@@ -1166,12 +1350,21 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--all",
         action="store_true",
-        help="also archive incomplete plans (default: complete only)",
+        help=(
+            "also archive plans that are NOT done (explicit acquisition "
+            "override); done plans are always archived"
+        ),
     )
     parser.add_argument(
         "--force",
         action="store_true",
         help="rebuild folders that already exist in the destination",
+    )
+    parser.add_argument(
+        "--report-json",
+        default=None,
+        metavar="PATH",
+        help="write a machine-readable per-plan archive report to PATH",
     )
     parser.add_argument(
         "--dry-run",
@@ -1181,7 +1374,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--explain-progress",
         action="store_true",
-        help="show per-pointing progress, calibration pool credit, and gate decisions",
+        help=(
+            "show per-pointing progress, plan-level calibration credit, the "
+            "calibration-window diagnostic, and gate decisions"
+        ),
     )
     parser.add_argument(
         "--checksum",
@@ -1207,12 +1403,175 @@ async def _resolve_root(args: argparse.Namespace) -> Path:
     return await metadata.resolve_cli_root(args.imaging_root, ArchiveError, "archive")
 
 
-async def run(args: argparse.Namespace) -> int:
-    """Archive the plans selected by ``args``; return the process exit code.
+def _light_deficit_text(facts: dict[str, Any]) -> str:
+    """``LIGHT acquired/expected`` for every unsatisfied light group."""
+    return "; ".join(
+        f"LIGHT {group['acquired']}/{group['expected']}"
+        for pointing in facts["pointings"]
+        for group in pointing["groups"]
+        if group["frame_type"] == "light" and group["verdict"] != "complete"
+    )
 
-    Discoverable plans are gated on the shared completion verdict unless
-    ``--all``; per-plan failures are reported and counted without aborting
-    the remaining archives.
+
+def _deficit_text(facts: dict[str, Any]) -> str:
+    """The compact per-group deficit list used in skip lines and warnings."""
+    parts = [
+        f"P{pointing['pointing_index']} LIGHT {group['acquired']}/"
+        f"{group['expected']} ({group['verdict']})"
+        for pointing in facts["pointings"]
+        for group in pointing["groups"]
+        if group["frame_type"] == "light" and group["verdict"] != "complete"
+    ]
+    parts += [
+        f"{group['frame_type']} {group['acquired']}/{group['expected']} "
+        f"({group['verdict']})"
+        for group in facts["calibration"]
+        if group["verdict"] != "complete"
+    ]
+    return "; ".join(parts) or "one or more groups have deficits"
+
+
+def _deficit_records(report: PlanCompletion | None) -> list[dict[str, Any]]:
+    """The unsatisfied groups of a completion report, as JSON-safe dicts."""
+    if report is None:
+        return []
+    return [
+        {
+            "frame_type": group.frame_type,
+            "pointing_index": group.pointing_index,
+            "group_index": group.group_index,
+            "expected": group.expected,
+            "acquired": group.acquired,
+            "deficit": group.deficit,
+            "verdict": group.verdict,
+        }
+        for group in report.deficits()
+    ]
+
+
+def _is_upgrade(decision: str, state: dict[str, Any], *, done: bool) -> bool:
+    """Whether this run replaces an incomplete archive with a complete one.
+
+    True for the automatic ``rebuild_upgrade`` and for ``--force`` rebuilding
+    a folder whose manifest said ``complete: false`` — but only when the plan
+    is now done. ``--all --force`` rebuilding a folder while the plan is
+    still not done produces another ``complete: false`` manifest; calling that
+    an upgrade would misreport it. ``--force`` rebuilding a complete folder
+    is a plain rebuild, not an upgrade.
+    """
+    if not done:
+        return False
+    return decision == "rebuild_upgrade" or (
+        decision == "rebuild_with_force" and state.get("complete") is False
+    )
+
+
+def _print_calibration_expired(plan_file: Path, report: PlanCompletion) -> None:
+    """One ``⚠`` line naming a plan that leaned on out-of-window calibration."""
+    credited = ", ".join(
+        f"{image_type.upper()} {numbers['out_of_window_acquired']}"
+        for image_type, numbers in report.counts().items()
+        if image_type != "light" and numbers["out_of_window_acquired"]
+    )
+    print(
+        f"  ⚠ {plan_file.name}: calibration window expired — "
+        f"out-of-window matching frames credited and archived ({credited}); "
+        "policy: acquisition completeness, not calibration age"
+    )
+
+
+def _outcome_entry(
+    plan_file: Path,
+    plan: ObservationPlan | None,
+    report: PlanCompletion | None,
+    outcome: str,
+    *,
+    decision: str | None = None,
+    reason: str | None = None,
+    folder: str | None = None,
+    file_count: int = 0,
+    total_bytes: int = 0,
+    error: str | None = None,
+) -> dict[str, Any]:
+    """One per-plan record for the summary partition and ``--report-json``."""
+    return {
+        "plan_file": plan_file,
+        "plan_id": plan._base_plan_id() if plan is not None else None,
+        "target": plan.target if plan is not None else None,
+        "intent": plan.intent if plan is not None else None,
+        "outcome": outcome,
+        "decision": decision,
+        "reason": reason,
+        "folder": folder,
+        "file_count": file_count,
+        "total_bytes": total_bytes,
+        "error": error,
+        "report": report,
+    }
+
+
+def _report_plan(entry: dict[str, Any]) -> dict[str, Any]:
+    """Render one outcome entry in the ``--report-json`` schema."""
+    report = entry["report"]
+    window = asdict(report.window) if report is not None else None
+    return {
+        "plan_file": str(entry["plan_file"]),
+        "plan_id": entry["plan_id"],
+        "target": entry["target"],
+        "intent": entry["intent"],
+        "outcome": entry["outcome"],
+        "done": report.done if report is not None else None,
+        "lights_complete": report.lights_complete if report is not None else None,
+        "calibration_complete": (
+            report.calibration_complete if report is not None else None
+        ),
+        "never_shot": report.never_shot if report is not None else None,
+        "calibration_expired": (
+            report.window.calibration_expired if report is not None else None
+        ),
+        "window": window,
+        "deficits": _deficit_records(report),
+        "folder": entry["folder"],
+        "file_count": entry["file_count"],
+        "total_bytes": entry["total_bytes"],
+        "error": entry["error"],
+    }
+
+
+def _print_outcome(entry: dict[str, Any]) -> None:
+    """Print one summary partition line for a processed plan."""
+    name = entry["plan_file"].name
+    outcome = entry["outcome"]
+    folder = entry["folder"]
+    if outcome == "archived":
+        print(f"  📦 staged   {name} → {folder}/")
+    elif outcome == "upgraded":
+        print(f"  🆙 upgraded {name} → {folder}/ (previous archive was incomplete)")
+    elif outcome == "would_archive":
+        print(f"  🔍 would archive {name} → {folder}/")
+    elif outcome == "would_upgrade":
+        print(
+            f"  🔍 would upgrade {name} → {folder}/ (previous archive was incomplete)"
+        )
+    elif outcome == "already_archived":
+        print(f"  ✅ already  {name}")
+    elif outcome == "not_done":
+        print(
+            f"  ⏭  not done {name}: incomplete ({entry['reason']}) "
+            "— pass --all to archive"
+        )
+    elif outcome == "never_shot":
+        print(f"  🌑 never shot {name}: no light frames attributed ({entry['reason']})")
+
+
+async def run(args: argparse.Namespace) -> int:
+    """Archive every plan whose lights and calibration are done.
+
+    A plan is gated on ``completion.plan_done`` (age-independent archive-done)
+    unless ``--all``; an existing folder whose manifest says ``complete=false``
+    is rebuilt automatically once the plan is done, while a ``complete=true``
+    folder is left alone. Per-plan failures are reported and counted without
+    aborting the remaining archives. Returns the process exit code.
     """
     project_dir = (
         Path(args.project_dir).expanduser() if args.project_dir else config.PROJECT_DIR
@@ -1285,6 +1644,7 @@ async def run(args: argparse.Namespace) -> int:
     archived: list[dict[str, Any]] = []
     skipped: list[tuple[Path, str]] = []
     errors: list[tuple[Path, str]] = []
+    outcomes: list[dict[str, Any]] = []
     ignored = 0
 
     # PASS 1 — load every plan file first. A load failure is collected,
@@ -1299,7 +1659,11 @@ async def run(args: argparse.Namespace) -> int:
                 # Naming a file IS the request to archive it, so any
                 # failure counts; in discovery mode only plan-shaped JSON
                 # earns an error — opencode configs are ignored silently.
-                errors.append((plan_file, str(exc).splitlines()[0]))
+                message = str(exc).splitlines()[0]
+                errors.append((plan_file, message))
+                outcomes.append(
+                    _outcome_entry(plan_file, None, None, "error", error=message)
+                )
             else:
                 ignored += 1
             continue
@@ -1315,19 +1679,23 @@ async def run(args: argparse.Namespace) -> int:
         print(f"✗ cannot build plan-token inventory: {exc}", file=sys.stderr)
         return 1
 
-    # PASS 2 — selection for EVERY loaded plan, including the ones pass 3
-    # skips as incomplete: `shipped` is what tells _divert_frames whether
-    # another plan already archives a row (pooled calibration), and an
-    # incomplete plan's selection answers that too. Degenerate rows are
-    # dropped from every selection — they never ship into a type folder,
-    # they ride to junk/ instead (see _without_degenerate).
+    # PASS 2 — one completion report and one selection for EVERY loaded plan,
+    # including the ones pass 3 skips: `shipped` is what tells _divert_frames
+    # whether another plan already archives a row (pooled calibration), and an
+    # incomplete plan's selection answers that too. Degenerate rows are dropped
+    # from every selection — they never ship into a type folder, they ride to
+    # junk/ instead (see _without_degenerate).
     shipped: set[str] = set()
+    reports: list[PlanCompletion] = []
     selections: list[dict[str, list[dict[str, Any]]]] = []
     for _loaded_file, loaded_plan in loaded:
         with _using_token_inventory(inventory):
+            report = plan_done(loaded_plan, rows, now=now, inventory=inventory)
             selected = _without_degenerate(
-                loaded_plan, _select_frames(loaded_plan, rows, now)
+                loaded_plan,
+                _select_frames(loaded_plan, rows, now, report=report),
             )
+        reports.append(report)
         selections.append(selected)
         shipped.update(
             identity
@@ -1337,34 +1705,59 @@ async def run(args: argparse.Namespace) -> int:
         )
 
     # PASS 3 — gate, divert, report, copy.
-    for (plan_file, plan), selected in zip(loaded, selections, strict=True):
-        facts = _eligibility_facts(plan, rows, now, inventory=inventory)
-        complete = bool(facts["complete"])
-        with _using_token_inventory(inventory):
-            _progress_complete, counts = _progress_facts(plan, rows, now)
-        if not complete and not args.all:
+    for (plan_file, plan), report, selected in zip(
+        loaded, reports, selections, strict=True
+    ):
+        done = report.done
+        counts = report.counts()
+        facts = _eligibility_facts(plan, rows, now, report=report, inventory=inventory)
+
+        # The incomplete gate precedes existing-folder handling: --force alone
+        # never bypasses "not done" (only --all does).
+        if not done and not args.all:
             decision = _eligibility_decision(
-                complete=complete,
-                all_override=args.all,
+                done=done,
+                all_override=False,
                 existing=False,
+                existing_complete=None,
                 force=args.force,
             )
             if args.explain_progress:
                 _print_eligibility(plan_file, facts, decision, all_supplied=args.all)
-            deficit = ", ".join(
-                f"P{pointing['pointing_index']} {group['frame_type'].upper()} "
-                f"{group['acquired']}/{group['expected']} ({group['verdict']})"
-                for pointing in facts["pointings"]
-                for group in pointing["groups"]
-                if group["verdict"] != "complete"
-            )
-            skipped.append(
-                (
-                    plan_file,
-                    f"incomplete ({deficit}) — pass --all to archive "
-                    f"(decision={decision})",
+            if report.never_shot:
+                reason = _light_deficit_text(facts)
+                skipped.append(
+                    (plan_file, f"never shot (no light frames attributed: {reason})")
                 )
-            )
+                outcomes.append(
+                    _outcome_entry(
+                        plan_file,
+                        plan,
+                        report,
+                        "never_shot",
+                        decision=decision,
+                        reason=reason,
+                    )
+                )
+            else:
+                reason = _deficit_text(facts)
+                skipped.append(
+                    (
+                        plan_file,
+                        f"incomplete ({reason}) — pass --all to archive "
+                        f"(decision={decision})",
+                    )
+                )
+                outcomes.append(
+                    _outcome_entry(
+                        plan_file,
+                        plan,
+                        report,
+                        "not_done",
+                        decision=decision,
+                        reason=reason,
+                    )
+                )
             continue
 
         try:
@@ -1374,6 +1767,9 @@ async def run(args: argparse.Namespace) -> int:
             # per-plan error like any other — reported and swept past, never
             # raised out of the run, and never used to build dest/folder.
             errors.append((plan_file, str(exc)))
+            outcomes.append(
+                _outcome_entry(plan_file, plan, report, "error", error=str(exc))
+            )
             continue
 
         # An interrupted --force swap can leave the previous archive at
@@ -1381,20 +1777,22 @@ async def run(args: argparse.Namespace) -> int:
         # classifying a live destination. A dry-run predicts that recovery
         # without changing either sibling.
         final = dest / folder
-        previous = final.with_name(f".{final.name}.replaced")
         if not args.dry_run:
             try:
                 _recover_replaced(final)
             except OSError as exc:
-                errors.append((plan_file, f"could not restore interrupted swap: {exc}"))
+                message = f"could not restore interrupted swap: {exc}"
+                errors.append((plan_file, message))
+                outcomes.append(
+                    _outcome_entry(plan_file, plan, report, "error", error=message)
+                )
                 continue
-        existing = (
-            final.exists() or previous.exists() if args.dry_run else final.exists()
-        )
+        state = _existing_archive_state(final, dry_run=args.dry_run)
         decision = _eligibility_decision(
-            complete=complete,
+            done=done,
             all_override=args.all,
-            existing=existing,
+            existing=bool(state["exists"]),
+            existing_complete=state["complete"],
             force=args.force,
         )
         if args.explain_progress:
@@ -1404,7 +1802,17 @@ async def run(args: argparse.Namespace) -> int:
             skipped.append(
                 (
                     plan_file,
-                    f"already archived at {dest / folder} (decision={decision})",
+                    f"already archived at {final} (decision={decision})",
+                )
+            )
+            outcomes.append(
+                _outcome_entry(
+                    plan_file,
+                    plan,
+                    report,
+                    "already_archived",
+                    decision=decision,
+                    folder=folder,
                 )
             )
             continue
@@ -1425,7 +1833,18 @@ async def run(args: argparse.Namespace) -> int:
         file_count = sum(len(v) for v in selected.values())
         source_count = len(_archive_source_identities(selected, divert))
         if file_count == 0:
-            errors.append((plan_file, "no frames on disk match this plan"))
+            message = "no frames on disk match this plan"
+            errors.append((plan_file, message))
+            outcomes.append(
+                _outcome_entry(
+                    plan_file,
+                    plan,
+                    report,
+                    "error",
+                    decision=decision,
+                    error=message,
+                )
+            )
             continue
 
         eligibility = _manifest_eligibility(facts, all_override=args.all)
@@ -1449,14 +1868,17 @@ async def run(args: argparse.Namespace) -> int:
                     f"{len(disk['gone'])} gone on disk]"
                 )
             junk_part = f", {len(divert)} junk" if divert else ""
+            upgrade_decision = _is_upgrade(decision, state, done=done)
             print(
                 f"🔍 would archive {plan_file.name} → {folder}/ "
                 f"({file_count + len(divert)} frame files, {source_count} "
                 f"distinct source(s) selected for copy{junk_part}, "
                 f"{_human_bytes(total)}, "
-                f"natural completion={'complete' if complete else 'incomplete'}, "
+                f"natural completion={'complete' if done else 'incomplete'}, "
                 f"decision={decision}{anomalies})"
             )
+            if report.window.calibration_expired:
+                _print_calibration_expired(plan_file, report)
             archived.append(
                 {
                     "plan_id": plan._base_plan_id(),
@@ -1466,6 +1888,18 @@ async def run(args: argparse.Namespace) -> int:
                     "total_bytes": total,
                 }
             )
+            outcomes.append(
+                _outcome_entry(
+                    plan_file,
+                    plan,
+                    report,
+                    "would_upgrade" if upgrade_decision else "would_archive",
+                    decision=decision,
+                    folder=folder,
+                    file_count=file_count + len(divert),
+                    total_bytes=total,
+                )
+            )
             continue
 
         try:
@@ -1474,7 +1908,7 @@ async def run(args: argparse.Namespace) -> int:
                 plan,
                 selected,
                 dest=dest,
-                complete=complete,
+                complete=done,
                 counts=counts,
                 disk=disk,
                 divert=divert,
@@ -1486,8 +1920,31 @@ async def run(args: argparse.Namespace) -> int:
             )
         except ArchiveError as exc:
             errors.append((plan_file, str(exc)))
+            outcomes.append(
+                _outcome_entry(
+                    plan_file,
+                    plan,
+                    report,
+                    "error",
+                    decision=decision,
+                    error=str(exc),
+                )
+            )
             continue
         archived.append(record)
+        upgraded_now = _is_upgrade(decision, state, done=done)
+        outcomes.append(
+            _outcome_entry(
+                plan_file,
+                plan,
+                report,
+                "upgraded" if upgraded_now else "archived",
+                decision=decision,
+                folder=record["folder"],
+                file_count=record["file_count"],
+                total_bytes=record["total_bytes"],
+            )
+        )
         integrity = record["archive_integrity"]
         print(
             f"📦 {plan_file.name} → {record['folder']}/ "
@@ -1495,7 +1952,7 @@ async def run(args: argparse.Namespace) -> int:
             f"{integrity['selected_source_count']} distinct source(s) selected, "
             f"{integrity['copied_source_count']} copied+verified; "
             f"{_human_bytes(record['total_bytes'])}, "
-            f"natural completion={'complete' if complete else 'incomplete'}, "
+            f"natural completion={'complete' if done else 'incomplete'}, "
             f"decision={decision})"
         )
         if record.get("junk"):
@@ -1509,9 +1966,17 @@ async def run(args: argparse.Namespace) -> int:
                 f"(BAD_), {len(disk['gone'])} recorded-but-gone — see the "
                 "manifest's disk section"
             )
+        if record.get("calibration_expired"):
+            _print_calibration_expired(plan_file, report)
 
     # ---------------------------------------------------------- summary
-    already = sum(1 for _, r in skipped if r.startswith("already archived"))
+    staged = sum(1 for entry in outcomes if entry["outcome"] == "archived")
+    upgraded = sum(1 for entry in outcomes if entry["outcome"] == "upgraded")
+    would_archive = sum(1 for entry in outcomes if entry["outcome"] == "would_archive")
+    would_upgrade = sum(1 for entry in outcomes if entry["outcome"] == "would_upgrade")
+    already = sum(1 for entry in outcomes if entry["outcome"] == "already_archived")
+    not_done = sum(1 for entry in outcomes if entry["outcome"] == "not_done")
+    never_shot = sum(1 for entry in outcomes if entry["outcome"] == "never_shot")
     if args.dry_run:
         print(
             f"\n🔍 dry run: {len(archived)} plan(s) would be archived to "
@@ -1524,15 +1989,69 @@ async def run(args: argparse.Namespace) -> int:
             f"{len(skipped)} skipped, {len(errors)} error(s)"
             + (f", {ignored} unrelated JSON file(s) ignored" if ignored else "")
         )
-    for plan_file, reason in skipped:
-        print(f"  ⏭  {plan_file.name}: {reason}")
+    print(
+        f"📊 archive summary: {staged + would_archive} staged, "
+        f"{upgraded + would_upgrade} upgraded, {already} already archived, "
+        f"{not_done} not done, {never_shot} never shot, "
+        f"{len(errors)} error(s)"
+    )
+    for entry in outcomes:
+        _print_outcome(entry)
     for plan_file, reason in errors:
         print(f"  ✗ {plan_file.name}: {reason}", file=sys.stderr)
+
+    if getattr(args, "report_json", None):
+        report_path = Path(args.report_json).expanduser()
+        if not report_path.is_absolute():
+            report_path = Path.cwd() / report_path
+        payload = {
+            "tool": "nina-archive",
+            "version": 1,
+            "generated_at": to_local_display(datetime.now(UTC)),
+            "dest": str(dest),
+            "imaging_root": str(imaging_root),
+            "dry_run": bool(args.dry_run),
+            "plans": [_report_plan(entry) for entry in outcomes],
+            "summary": {
+                "archived": staged + upgraded,
+                "upgraded": upgraded,
+                "would_archive": would_archive,
+                "would_upgrade": would_upgrade,
+                "already_archived": already,
+                "not_done": not_done,
+                "never_shot": never_shot,
+                # Only outcomes that actually staged (or would stage) this run
+                # count: an already-archived or not-done plan changes nothing,
+                # however expired its window is.
+                "calibration_expired": sum(
+                    1
+                    for entry in outcomes
+                    if entry["outcome"]
+                    in ("archived", "upgraded", "would_archive", "would_upgrade")
+                    and entry["report"] is not None
+                    and entry["report"].window.calibration_expired
+                ),
+                "errors": len(errors),
+                "ignored": ignored,
+            },
+        }
+        try:
+            # Best effort: a report write failure must not change the exit
+            # code the sweep just computed.
+            plan_utils.write_text_atomic(
+                report_path,
+                json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            )
+        except OSError as exc:
+            print(
+                f"⚠ could not write --report-json {report_path}: {exc}",
+                file=sys.stderr,
+            )
 
     if errors:
         return 1
     if not archived and already == 0:
-        # Nothing archivable: every plan incomplete (or never shot).
+        # Nothing archivable: every plan not done (or never shot).
         return 1
     return 0
 
@@ -1540,10 +2059,10 @@ async def run(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point: parse ``argv`` (default ``sys.argv[1:]``) and archive.
 
-    Returns:
-        0 when at least one plan was archived (or already was), 1 when
-        nothing was archived or any plan failed; argparse exits 2 on bad
-        usage itself.
+    A plan that is merely not done is *not* an error: a sweep that archived or
+    found already archived at least one done plan still exits 0. Returns 1
+    when nothing was archived and nothing was already archived, or when any
+    plan failed; argparse exits 2 on bad usage itself.
     """
     args = _build_parser().parse_args(argv)
     return asyncio.run(run(args))

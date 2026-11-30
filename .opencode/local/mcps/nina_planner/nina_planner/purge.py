@@ -14,23 +14,24 @@ Session Metadata plugin recorded):
 
 ``released(P)`` needs both halves of "finished AND archived": P must have an
 archive folder (found by plan id across ``<dest>/*/manifest.json``), AND at
-purge time P must still read complete under the shared verdict
-(``_progress_facts``) or its manifest must carry the ``--all`` waiver. A
-plan that is complete but NOT yet archived protects its frames: archive
-before you purge. The completeness half is recomputed from live rows, so a
-plan whose own directory was already quarantined reads incomplete and keeps
-holding its remaining directories — the console's plan-file hint is the
-resolution (move the file out; the archive holds the verbatim
-``plan.json``). Frames no loaded plan's selection contains are orphans —
-prunable when preserved, reported and kept otherwise.
+purge time P must still read archive-done (``completion.plan_done``: every
+light group satisfied plus every plan-level flat/dark/bias group satisfiable
+from the shared pool, independent of calibration age) or its manifest must
+carry the ``--all`` waiver. A plan that is done but NOT yet archived protects
+its frames: archive before you purge. The completeness half is recomputed
+from live rows, so a plan whose own directory was already quarantined reads
+incomplete and keeps holding its remaining directories — the console's
+plan-file hint is the resolution (move the file out; the archive holds the
+verbatim ``plan.json``). Frames no loaded plan's selection contains are
+orphans — prunable when preserved, reported and kept otherwise.
 
 Claims reuse ``archive._select_frames`` verbatim — the same attribution
 ``nina-archive`` ships — so a light is claimed only by the plan whose
 ``_{plan_id}_`` token it carries, while pooled calibration (flats by
-type+filter, darks by type+exposure, bias by type, inside every claiming
-plan's calibration window) is claimed by EVERY plan that would credit it: a
-finished plan's darks stay put exactly as long as any unarchived plan still
-draws on them.
+type+filter, darks by type+exposure, bias by type, regardless of age — the
+credited set the archive copies) is claimed by EVERY plan that would credit
+it: a finished plan's darks stay put exactly as long as any unarchived plan
+still draws on them.
 
 Directories are the unit of quarantine and the verdict is an AND over every
 recorded frame in them: one held frame keeps the whole landing directory.
@@ -100,10 +101,10 @@ from .archive import (
     _human_bytes,
     _inside,
     _looks_like_plan_file,
-    _progress_facts,
     _select_frames,
 )
 from .client import _sequence_is_running
+from .completion import plan_done
 from .imaging import _prunable_dir, canonical_file_identity, read_imaging_csv
 from .models.plan import ObservationPlan
 
@@ -990,13 +991,14 @@ async def run(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
 
-    # Release: archived AND gates pass AND (complete now OR archived under
-    # --all). The manifest answers "archived", the shared verdict answers
-    # "still finished", the waiver covers a deliberately shipped incomplete
-    # plan, and the gates keep a stale or vanished archive from releasing
-    # anything. Computed per plan id after the loop: any file carrying a
-    # stale copy refuses the whole id, while an id archived through at least
-    # one gate-passing file stays eligible.
+    # Release: archived AND gates pass AND (archive-done now OR archived
+    # under --all). The manifest answers "archived", ``plan_done`` answers
+    # "still finished" (lights + plan-level calibration, age-independent),
+    # the waiver covers a deliberately shipped incomplete plan, and the gates
+    # keep a stale or vanished archive from releasing anything. Computed per
+    # plan id after the loop: any file carrying a stale copy refuses the whole
+    # id, while an id archived through at least one gate-passing file stays
+    # eligible.
     for plan_id in sorted({r["plan_id"] for r in plan_records}):
         records = [r for r in plan_records if r["plan_id"] == plan_id]
         if any(r["stale"] for r in records):
@@ -1013,14 +1015,13 @@ async def run(args: argparse.Namespace) -> int:
             notes[plan_id] = records[0]["gate_reason"]
             continue
         waived = manifest.get("complete") is False  # only an explicit --all
-        with archive._using_token_inventory(inventory):
-            complete_now, counts = _progress_facts(passing[0]["plan"], rows, now)
-        if waived or complete_now:
+        report = plan_done(passing[0]["plan"], rows, now=now, inventory=inventory)
+        if waived or report.done:
             released.add(plan_id)
         else:
             deficit = ", ".join(
                 f"{t.upper()} {n['acquired']}/{n['expected']}"
-                for t, n in counts.items()
+                for t, n in report.counts().items()
                 if n["acquired"] < n["expected"]
             )
             notes[plan_id] = f"archived, incomplete now ({deficit})"

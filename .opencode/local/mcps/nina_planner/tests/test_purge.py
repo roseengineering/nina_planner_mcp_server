@@ -30,6 +30,7 @@ import io
 import json
 import shutil
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -266,6 +267,170 @@ class PurgeDuplicateMetadataTest(PurgeBase):
         self.assertIn("archived, incomplete now (DARK 1/2)", out)
         self.assertNotIn("PRUNE", out)
         self.assertTrue((self.root / self.token_dir).is_dir())
+
+
+# --------------------------------------------------------- archive-done
+
+
+class PurgeArchiveDoneTest(PurgeBase):
+    """Release is archive-done: lights + calibration, independent of age."""
+
+    def test_window_expired_done_plan_is_released(self):
+        """Out-of-window calibration archives and then prunes, not holds."""
+        plan = self.seed_full()
+        # Matching calibration 30+ days past the light anchor: outside the
+        # 7-day window, still a done plan for archival.
+        for image_type, timestamp in (
+            ("FLAT", "2026-10-25T02:00:00Z"),
+            ("DARK", "2026-10-25T03:00:00Z"),
+            ("BIAS", "2026-10-25T03:30:00Z"),
+        ):
+            rows = self.csv_rows()[image_type]
+            for row in rows:
+                row["ExposureStartUTC"] = timestamp
+            self.write_metadata(image_type, rows)
+
+        self.assertEqual(self.run_archive(), 0)
+
+        folder = archive_mod._folder_name(self.proj / "m31.json", plan)
+        manifest = json.loads(
+            (self.dest / folder / archive_mod._MANIFEST_NAME).read_text()
+        )
+        self.assertTrue(manifest["complete"])
+        self.assertTrue(manifest["calibration_expired"])
+
+        code, out, _err = self.run_purge()
+
+        self.assertEqual(code, 0, out)
+        self.assertIn("PRUNE", out)
+        self.assertIn("preserved; all claims released", out)
+        self.assertNotIn("archived, incomplete now", out)
+
+        code, out, _err = self.run_purge("--apply")
+
+        self.assertEqual(code, 0, out)
+        self.assertIn("nothing was deleted", out)
+        self.assertEqual(self.root_dirs(), [])
+        self.assertTrue((self.quarantine / "M31_plan-abc123_").is_dir())
+
+    def test_never_shot_plan_does_not_claim_pool_frames(self):
+        """A never-shot plan makes no claims, so a done plan still releases."""
+        self.seed_full()
+        for image_type in ("FLAT", "DARK", "BIAS"):
+            rows = self.csv_rows()[image_type]
+            for row in rows:
+                old = Path(row["FilePath"])
+                shared = (
+                    self.root
+                    / "POOL_plan-shared999_"
+                    / "2026-09-20"
+                    / image_type
+                    / old.name
+                )
+                shared.parent.mkdir(parents=True, exist_ok=True)
+                old.rename(shared)
+                row["FilePath"] = str(shared)
+            self.write_metadata(image_type, rows)
+        # Its groups match the pool frames, but it never shot a light.
+        plan_c = _plan(plan_id="plan-ccc789", target="NGC7000")
+        self.write_plan(plan_c, name="ngc7000.json")
+
+        self.assertEqual(self.run_archive(), 0)
+
+        code, out, _err = self.run_purge()
+
+        self.assertEqual(code, 0, out)
+        self.assertIn("PRUNE", out)
+        self.assertIn("POOL_plan-shared999_", out)
+        self.assertIn("preserved; all claims released", out)
+        self.assertNotIn("archived, incomplete now", out)
+
+    def test_in_window_pool_surplus_archives_and_releases(self):
+        """In-window surplus beyond the group total is preserved, not stranded."""
+        now = datetime.now(UTC).replace(microsecond=0)
+        captured_at = now - timedelta(hours=1)
+        stamp = captured_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+        date = captured_at.date().isoformat()
+        plan = _plan(
+            light_frames=[
+                {"filter_name": "L", "exposure_time_seconds": 60.0, "total_count": 1}
+            ],
+            flat_frames=[{"filter_name": "L", "total_count": 1}],
+            dark_frames=[{"exposure_time_seconds": 60.0, "total_count": 2}],
+            bias_frames=[{"total_count": 1}],
+        )
+        self.write_plan(plan)
+        light = self.frame("LIGHT", f"{date}_L__60.00s_0001.fits", date=date)
+        self.write_metadata(
+            "LIGHT",
+            [
+                {
+                    "ImageType": "LIGHT",
+                    "FilePath": str(light),
+                    "FilterName": "L",
+                    "Duration": "60.0",
+                    "ExposureStartUTC": stamp,
+                }
+            ],
+            date=date,
+        )
+        # A shared pool with FIVE in-window darks for a two-dark group.
+        self.token_dir = "POOL_plan-shared999_"
+        dark_paths = [
+            self.frame("DARK", f"{date}_dark_60.00s_{index:04d}.fits", date=date)
+            for index in range(5)
+        ]
+        self.write_metadata(
+            "DARK",
+            [
+                {
+                    "ImageType": "DARK",
+                    "FilePath": str(path),
+                    "Duration": "60.0",
+                    "ExposureStartUTC": stamp,
+                }
+                for path in dark_paths
+            ],
+            date=date,
+        )
+        for image_type, extra in (
+            ("FLAT", {"FilterName": "L", "Duration": "2.0"}),
+            ("BIAS", {"Duration": "0.0"}),
+        ):
+            path = self.frame(
+                image_type, f"{date}_{image_type.lower()}.fits", date=date
+            )
+            self.write_metadata(
+                image_type,
+                [
+                    {
+                        "ImageType": image_type,
+                        "FilePath": str(path),
+                        "ExposureStartUTC": stamp,
+                        **extra,
+                    }
+                ],
+                date=date,
+            )
+
+        self.assertEqual(self.run_archive(), 0)
+
+        folder = archive_mod._folder_name(self.proj / "m31.json", plan)
+        base = self.dest / folder
+        archived_darks = [
+            path for path in (base / "darks").iterdir() if path.suffix == ".fits"
+        ]
+        self.assertEqual(len(archived_darks), 5)
+        manifest = json.loads((base / archive_mod._MANIFEST_NAME).read_text())
+        self.assertEqual(manifest["counts"]["dark"]["expected"], 2)
+        self.assertEqual(manifest["counts"]["dark"]["archived"], 5)
+
+        code, out, _err = self.run_purge()
+
+        self.assertEqual(code, 0, out)
+        self.assertIn("POOL_plan-shared999_", out)
+        self.assertIn("preserved; all claims released", out)
+        self.assertNotIn("HOLD", out)
 
 
 # ------------------------------------------------------------ dry run

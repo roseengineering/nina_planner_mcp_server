@@ -297,7 +297,9 @@ class ObservationPlan(StrictModel):
         "needs; once the current time falls outside it, no frame shot now "
         "could be credited, so remaining calibration is reported as 0 "
         "(window_open=false). Raise this value — or write a new plan — to "
-        "reopen the window.",
+        "reopen the window. This window governs acquisition and remaining "
+        "reporting, not whether an existing calibration set may be archived; "
+        "archive-done treats matching frames as sufficient regardless of age.",
     )
 
     # hardware

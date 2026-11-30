@@ -44,22 +44,40 @@ them. Those are separate steps below. A cloud sync may include archives from an
 earlier local run, so cloud presence alone does not prove this invocation
 staged a plan.
 
-Only naturally complete plans are archived by default; incomplete ones are
-listed as skipped. Calibration completion uses the shared pool: a plan can be
-complete with zero own-token flats, darks, or biases when matching frames from
-other plans satisfy its groups. The explanation reports this source attribution
-and each mosaic pointing's calibration window. Do not add `--all` to the normal
-workflow: it is an acquisition-completeness override only, and it never waives
-copy integrity. `--force` rebuilds an existing local folder but does not
-bypass completion. Originals are copied, never moved. Pass `--imaging-root`
+Every archive-done plan is archived — the default run sweeps every plan in the
+project and has no "done only if recent" switch. A plan is archive-done when
+every pointing's lights are complete **and** every flat/dark/bias group is
+satisfied from the shared pool, **independent of calibration age**: a plan can
+be done with zero own-token flats, darks, or biases when matching frames from
+other plans (including older frames outside its `calibration_window_days`) fill
+its groups. Out-of-window calibration is credited and copied into
+`flats/`/`darks/`/`biases/`, with a warning and
+`window.calibration_expired: true` in the manifest's `eligibility` — that is
+expected, not a reason to
+run the archive again. Calibration selection is the credited set **plus every
+in-window matching surplus frame** (so pooled surplus cannot be stranded);
+out-of-window surplus is not copied — and since no manifest lists it, `nina-purge`
+will hold that landing directory until it is archived or removed by hand. The
+explanation reports this source
+attribution and each mosaic pointing's calibration window as a **diagnostic**
+(plan-level calibration does not gate per pane). Do not add `--all` for
+out-of-window calibration: `--all` is only the explicit override that archives
+plans which are genuinely NOT done (missing lights or a real calibration
+deficit), it records `override_applied: true` with a deficit warning, and it
+never waives copy integrity. `--force` rebuilds an existing local folder but
+never bypasses the not-done gate. A folder an earlier `--all` run left with
+`manifest.complete: false` is rebuilt automatically once the plan is done —
+no `--force` needed. Originals are copied, never moved. Pass `--imaging-root`
 if N.I.N.A. is down.
 
 Before upload, confirm the newly committed manifest has
 `archive_integrity.status: "verified"` and matching distinct selected/copied
-source counts. `manifest.complete` is the natural acquisition verdict, not the
-copy receipt: a shared-pool dark may have no own-plan token, but it must still
-appear in this plan's archived `darks/` folder. Stop if a new archive lacks or
-fails its integrity receipt; do not upload or purge it.
+source counts. `manifest.complete` is the archive-done verdict, not the
+copy receipt: a shared-pool or out-of-window dark may have no relevant own-plan
+token or window, but it must still appear in this plan's archived `darks/`
+folder. A committed archive that was just re-built reports `version: 3`; an
+older `complete: true` v2 folder is left untouched and stays valid. Stop if a
+new archive lacks or fails its integrity receipt; do not upload or purge it.
 
 Degenerate or otherwise-uncredited own-token frames (e.g. a `0.00003s` Smart-Exposure dark) are copied to the folder's `junk/` and listed in `manifest.files[]` — a `🗑 … → junk/` line means they shipped, which is what lets `nina-purge` read them as preserved.
 
