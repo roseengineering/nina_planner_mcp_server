@@ -1408,6 +1408,7 @@ class ArchiveDoneSweepTest(ArchiveBase):
 
         self.assertEqual(code, 1)
         self.assertIn("never shot m31.json", out)
+        self.assertIn("calibration=n/a (never shot)", out)
         calibration_lines = [
             line for line in out.splitlines() if line.startswith("  calibration ")
         ]
@@ -1725,6 +1726,43 @@ class ArchiveUpgradeTest(ArchiveBase):
         self.assertEqual(code, 0, err)
         self.assertIn("decision=rebuild_with_force", out)
         self.assertEqual(len(self.index_lines()), 2)
+
+    def test_force_upgrades_a_previously_incomplete_folder(self):
+        """Real --force over a now-done plan reports and commits an upgrade."""
+        self.seed_full(write_light_files=12)
+        self.assertEqual(self.run_cli("--all")[0], 0)
+        [folder_name] = self.folders()
+        folder = self.dest / folder_name
+        self.assertEqual(len(self.index_lines()), 1)
+
+        for row in self.csv_rows()["LIGHT"]:
+            path = Path(row["FilePath"])
+            if not path.is_file():
+                path.write_bytes(b"fits-bytes:" + path.name.encode())
+
+        code, out, err = self.run_cli("--force", "--explain-progress")
+
+        self.assertEqual(code, 0, err)
+        self.assertIn("decision=rebuild_with_force", out)
+        self.assertIn("🆙 upgraded", out)
+        manifest = json.loads((folder / archive_mod._MANIFEST_NAME).read_text())
+        self.assertTrue(manifest["complete"])
+        self.assertTrue(manifest["done"])
+        self.assertFalse(manifest["eligibility"]["override_applied"])
+        self.assertEqual(len(self.index_lines()), 2)
+        self.assertTrue(json.loads(self.index_lines()[-1])["done"])
+        self.assertFalse(list(self.dest.glob(".*.replaced")))
+
+    def test_already_archived_line_names_the_folder(self):
+        """The idempotent summary line points at the existing archive folder."""
+        self.seed_full()
+        self.assertEqual(self.run_cli()[0], 0)
+        [folder_name] = self.folders()
+
+        code, out, err = self.run_cli()
+
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"✅ already  m31.json → {folder_name}/", out)
 
     def test_force_all_on_still_not_done_plan_reports_archived(self):
         """--all --force on a still-not-done plan is a rebuild, not an upgrade."""
