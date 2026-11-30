@@ -7,7 +7,7 @@
 ## 1. Module Overview
 
 - **File Path:** `.opencode/local/mcps/nina_planner/nina_planner/archive.py`
-- **Line Count:** 1,204 lines (`1-1204`)
+- **Line Count:** 1,553 lines (`1-1553`)
 - **Console Script Entrypoint:** `nina-archive = "nina_planner.archive:main"` (`pyproject.toml:60`)
 - **Architectural Layer:** CLI Archival Engine (`nina_planner` CLI layer; also exports shared selection/completeness helpers consumed by `nina_planner/purge.py`)
 - **Purpose & Module Docstring (`archive.py:1-75`):**
@@ -26,9 +26,9 @@
   - `argparse` (`79`), `asyncio` (`80`), `csv` (`81`), `hashlib` (`82`), `json` (`83`), `shutil` (`84`), `sys` (`85`), `from datetime import UTC, datetime` (`86`), `from pathlib import Path` (`87`), `from typing import Any` (`88`)
 - **Internal Package Imports (`archive.py:90-99`):**
   - `from . import config, metadata, plan_utils` (`90`)
-  - `from .imaging import read_imaging_csv, read_weather_rows` (`91`)
+  - `from .imaging import _read_imaging_csv_detailed, canonical_file_identity, deduplicate_imaging_rows, read_weather_rows` (`90-95`)
   - `from .models.plan import ObservationPlan` (`92`)
-  - `from .progress import filter_metadata_rows, is_junk_row, path_has_id, plan_progress, progress_verdict` (`93-99`)
+  - `from .progress import classify_plan_token, filter_metadata_rows, is_junk_row, plan_progress, plan_token_inventory, progress_verdict` (`96-106`)
 
 ### 1.3 Module Constants & Globals (`archive.py:101-115`)
 
@@ -48,14 +48,97 @@
 | `--dest` | `default=".archive"` | `".archive"` (`./.archive` relative to `cwd`) | Archive destination directory (must resolve outside `--imaging-root`). |
 | `--imaging-root` | `default=None` | `None` (queries N.I.N.A. site profile) | N.I.N.A. image save path override so archiving works while N.I.N.A. is offline. |
 | `--project-dir` | `default=None` | `None` (`config.PROJECT_DIR`) | Project directory holding plan JSON files. |
-| `--all` | `action="store_true"` | `False` | Also archive incomplete plans (sets `"complete": false` waiver in `manifest.json`). |
-| `--force` | `action="store_true"` | `False` | Rebuild archive folders that already exist in `--dest` via atomic `.partial` / `.replaced` swap. |
+| `--all` | `action="store_true"` | `False` | Also stage incomplete plans; top-level `complete` remains false and the applied override is recorded in `eligibility`. |
+| `--force` | `action="store_true"` | `False` | Rebuild archive folders that already exist in `--dest`; does not bypass the completion gate. |
 | `--dry-run` | `action="store_true"` | `False` | Report what would be archived without creating directories or writing files. |
+| `--explain-progress` | `action="store_true"` | `False` | Print natural completion and the gate decision, then every pointing/group's expected, acquired, deficit, remaining, verdict, and calibration window/source attribution. |
 | `--checksum` | `action="store_true"` | `False` | Compute and verify SHA-256 digests (`_sha256`) of every copied frame in addition to byte-size verification. |
 | `--no-image-metadata` | `action="store_true"` | `False` | Skip writing per-type `ImageMetaData.csv` sidecars inside `lights/`, `flats/`, `darks/`, `biases/`, and `junk/`. |
 | `--no-weather` | `dest="weather"`, `action="store_false"`, `default=True` | `args.weather = True` | Skip merging `WeatherData.csv` columns into `LIGHT` rows before selection/archival. |
 
-### 1.5 Exit Code Contract (`archive.py:949-994`, `1183-1188`, `1194-1200`)
+### 1.5 Progress, staging, and upload semantics
+
+- The default gate requires the shared progress verdict for every requested
+  group at every pointing. Calibration groups may be satisfied by matching
+  rows from the shared pool even when `own_token_acquired` is zero.
+- Progress, selection, shipped/diverted bookkeeping, and disk classifications
+  deduplicate by canonical source-file identity. Identical duplicate metadata
+  keeps the first stable row; duplicates that disagree on match or attribution
+  fields are excluded and diagnosed with their source path and conflicting
+  fields. Such conflicts are not missing/gone records.
+- Ownership-sensitive reporting uses exact supported plan tokens, with a
+  deterministic inventory of project plan IDs and pointing counts, augmented
+  by explicitly selected plans (including external selections). Explicit
+  selection controls which plans are archived, not which plans resolve
+  collisions. Project discovery excludes `--dest` and its descendants. A broad
+  `_<base-id>-` prefix is not enough to claim ownership; ambiguous base/pane
+  collisions are `unknown`. This does not narrow the shared calibration pool:
+  a source can still match another plan's calibration group.
+- `--explain-progress` shows natural completion separately from the local
+  decision (`stage`, `skip_incomplete`, `stage_with_all_override`,
+  `already_archived`, or `rebuild_with_force`). It reports every mosaic
+  pointing and lists each calibration group's `window_open`, `window_end`,
+  `own_token_acquired`, `shared_pool_acquired`, and `unknown_source_acquired`.
+  `remaining` is not the completion gate: a closed-window deficit remains
+  incomplete even when its remaining value is zero.
+- New manifests keep version 2 and all existing top-level fields. Their
+  additive `eligibility` object records the natural `complete` verdict,
+  whether `--all` actually overrode a deficit, `override_flag`, the
+  `shared_calibration_pool` policy, and per-pointing group facts. Top-level
+  `complete` remains the natural verdict; `--all` does not turn it true.
+- Each committed new manifest adds `archive_integrity` with
+  `status: "verified"`, distinct `selected_source_count`,
+  `copied_source_count`, and `unverified_source_count: 0`. The counts include
+  unique frame sources diverted to `junk/`; the selected and copied identity
+  sets must match before commit. The archive-index record carries the same
+  receipt. A dry run reports selected-source count only and never claims
+  copy verification.
+- Shared-pool calibration affects eligibility, not token ownership or
+  destination layout: a matching dark from another target is copied into this
+  plan's `darks/` folder when it satisfies the plan. The `archive_integrity`
+  receipt distinguishes that verified copy from `manifest.complete`, which
+  continues to describe natural acquisition completion.
+- A committed manifest also carries additive `archive_integrity` metadata:
+  `status: "verified"`, distinct `selected_source_count` and
+  `copied_source_count`, and `unverified_source_count: 0`. These counts cover
+  unique canonical image sources, including files diverted to `junk/`; the
+  archive is not committed if they do not agree. The `archive-index.jsonl`
+  record carries the same receipt.
+- A shared-pool calibration row can make a group naturally complete without
+  an own-plan token, but the selected source is still materialized in that
+  plan's corresponding type folder. The CLI distinguishes selected distinct
+  sources from successfully copied-and-verified sources; dry-run reports only
+  the selected count and does not claim copy verification.
+- `--all` is the only acquisition-completeness override. It cannot bypass
+  selected-file copy failures or an empty selection. The incomplete warning
+  lists positive group deficits and their natural verdicts, including expired
+  groups whose `remaining` is zero. `--force` only rebuilds an existing local
+  folder and does not waive completion.
+- A live run recovers `.replaced` before deciding whether an archive exists:
+  final-only is existing; replaced-only is restored and existing; both-present
+  keeps final and removes the stale sibling; neither-present is absent. Dry-run
+  predicts the same states without mutation. It labels eligible existing
+  folders `already_archived` or `rebuild_with_force`; an incomplete plan
+  without `--all` is `skip_incomplete` before destination handling. Dry-run
+  leaves final, `.replaced`, and `archive-index.jsonl` byte-for-byte unchanged.
+- Missing-at-read-time rows are classified as `disk.rejected` or `disk.gone`.
+  A selected file that passes the existence probe but disappears or raises
+  during copying aborts that plan, removes staging, and commits neither a
+  final folder nor an index record; under `--force`, the previous archive and
+  index remain intact. The legacy manifest `missing` field remains readable,
+  but current successful archives do not use it to describe omitted files.
+- `nina-archive` stages locally at `--dest`; it does not upload or verify the
+  cloud copy. Upload and verification are separate configured commands. A
+  cloud sync may include older local archives, so a cloud folder's presence
+  alone does not prove that this invocation staged the plan.
+
+Purge reads legacy v2 manifests without `archive_integrity` for compatibility.
+When the field is present, it validates the receipt counts, unique source
+identities, archive-relative file paths, and recorded sizes before treating the
+manifest as preserved or allowing it to release a plan. An invalid receipt is
+ignored with a warning, which leaves its source frames held.
+
+### 1.6 Exit Code Contract (`archive.py:949-994`, `1183-1188`, `1194-1200`)
 
 | Exit Code | Condition | Source |
 |---:|---|---|
@@ -304,7 +387,7 @@
    - **Filesystem Mutation:** Either deletes `.<folder>.replaced` (`shutil.rmtree`) or renames `.<folder>.replaced` back to `<folder>` (`Path.rename`).
 
 6. **Error Handling & Edge Cases**
-   - Called in **two** places: in `run` (`archive.py:1111`) before the `if (dest / folder).exists() and not args.force:` check (so an interrupted swap is restored before deciding whether the plan is already archived), and again in `_archive_one` (`archive.py:798`) right before committing.
+   - Called in `run` before a live destination decision and in `_archive_one` immediately before commit. Dry-run never calls it: it treats either existing sibling as an existing archive and makes no filesystem change. Thus final-only, replaced-only, and both-present all resolve as existing for preview; normal recovery restores the replaced-only case and cleans the stale sibling in the both-present case.
    - In `run` (`archive.py:1110-1114`), any `OSError` from `previous.rename(final)` is caught and recorded as a per-plan error.
 
 7. **Complexity & Risk Notes**
@@ -431,7 +514,7 @@
 ### 3.11 `_select_frames` (`archive.py:347-384`)
 
 1. **Purpose & Architectural Role**
-   Selects all metadata rows attributed to `plan` across all pointings, grouped by lowercase frame type (`"light"`, `"flat"`, `"dark"`, `"bias"`), deduplicated by `file_path`, and sorted deterministically by `file_path`. Also imported and called by `nina_planner/purge.py` (`purge.py:104`, `848`) to compute plan claims.
+   Selects all metadata rows attributed to `plan` across all pointings, grouped by lowercase frame type (`"light"`, `"flat"`, `"dark"`, `"bias"`), deduplicated by canonical source-path identity, and sorted deterministically by original `file_path`. Also imported and called by `nina_planner/purge.py` (`purge.py:104`, `848`) to compute plan claims.
 
 2. **Signature, Decorators & Inputs**
    ```python
@@ -448,14 +531,14 @@
      ```python
      def add(image_type: str, row: dict[str, Any]) -> None:
      ```
-     Strips `str(row.get("file_path") or "")`; if non-empty, inserts `selected[image_type][file_path] = row`.
+     Strips `str(row.get("file_path") or "")`, derives `canonical_file_identity(file_path)`, and inserts one row per identity while preserving the original path in the selected row for copying and manifest provenance.
 
 3. **Outputs & Return Semantics**
    - **Returns:** `dict[str, list[dict[str, Any]]]` — Dictionary with keys `"light"`, `"flat"`, `"dark"`, `"bias"`, each mapping to a list of row dicts sorted by `str(r.get("file_path"))`.
 
 4. **Step-by-Step Internal Logic**
    1. **Lines 359-361:** Initializes `selected: dict[str, dict[str, dict[str, Any]]] = {t.lower(): {} for t in _ARCHIVE_TYPES}`.
-   2. **Lines 363-366:** Defines inner helper `add(image_type, row)` to key rows by non-empty `file_path` (deduplicating pooled calibration frames matched across multiple mosaic pointings).
+   2. **Lines 485-489:** Deduplicates input rows defensively, then defines inner helper `add(image_type, row)` to key rows by canonical file identity (deduplicating aliases and pooled calibration matches across mosaic pointings).
    3. **Lines 368-380:** Loops `for index in range(1, len(plan.pointings) + 1):`:
       - Calls `filter_metadata_rows(plan, rows, "LIGHT", pointing_index=index)` and passes each row to `add("light", row)`.
       - For `image_type in ("FLAT", "DARK", "BIAS")`, calls `filter_metadata_rows(plan, rows, image_type, pointing_index=index, max_age_days=plan.calibration_window_days, now=now)` and passes each row to `add(image_type.lower(), row)`.
@@ -465,7 +548,7 @@
    - None (pure in-memory selection).
 
 6. **Error Handling & Edge Cases**
-   - Rows with empty/missing `file_path` are ignored (`if file_path:` at `archive.py:365`).
+   - Rows with empty/missing `file_path` are ignored; distinct source paths with the same basename remain distinct, while canonical aliases collapse.
    - Note that `_select_frames` includes degenerate light frames if they carry the plan's token; `archive.run` immediately pipes `_select_frames` into `_without_degenerate` (`archive.py:1029-1030`), whereas `purge.run` uses `_select_frames` directly (`purge.py:848`) so a plan claims all of its own-token frames (including degenerate ones archived under `junk/`).
 
 7. **Complexity & Risk Notes**
@@ -509,31 +592,34 @@
 ### 3.13 `_divert_frames` (`archive.py:406-441`)
 
 1. **Purpose & Architectural Role**
-   Identifies all live CSV rows carrying `plan`'s base ID token (`path_has_id(path, base_id)`) that **no loaded plan** ships into a type folder (`path not in shipped`), pairing each with its diversion reason (`"degenerate"` or `"uncredited"`) for archival into `<dest>/<folder>/junk/`.
+   Identifies all live CSV rows classified as **owned** by `plan`'s exact base or valid pane token that **no loaded plan** ships into a type folder (canonical identity absent from `shipped`), pairing each with its diversion reason (`"degenerate"` or `"uncredited"`) for archival into `<dest>/<folder>/junk/`.
 
 2. **Signature, Decorators & Inputs**
    ```python
-   def _divert_frames(
-       plan: ObservationPlan,
-       rows: list[dict[str, Any]],
-       shipped: set[str],
-   ) -> list[tuple[dict[str, Any], str]]:
+    def _divert_frames(
+        plan: ObservationPlan,
+        rows: list[dict[str, Any]],
+        shipped: set[str],
+        *,
+        inventory: PlanTokenInventory | None = None,
+    ) -> list[tuple[dict[str, Any], str]]:
    ```
    - **Decorators:** None.
    - **Parameters:**
      - `plan: ObservationPlan` — Target plan.
-     - `rows: list[dict[str, Any]]` — All live rows from `read_imaging_csv`.
-     - `shipped: set[str]` — Union of `file_path` strings selected into type folders across **every** loaded plan in Pass 2 (`archive.py:1026-1038`).
+     - `rows: list[dict[str, Any]]` — All live rows from the detailed imaging reader.
+     - `shipped: set[str]` — Union of canonical source-file identities selected into type folders across **every** loaded plan in Pass 2.
+     - `inventory: PlanTokenInventory | None` — Loaded plan-ID/pointing-count inventory for exact ownership classification.
 
 3. **Outputs & Return Semantics**
    - **Returns:** `list[tuple[dict[str, Any], str]]` — List of `(row, reason)` tuples sorted by `str(row.get("file_path"))`, where `reason` is `"degenerate"` if `is_junk_row(plan, row, image_type)` is `True`, else `"uncredited"`.
 
 4. **Step-by-Step Internal Logic**
    1. **Lines 429-430:** Extracts `base_id = plan._base_plan_id()` and initializes `diverted: list[tuple[dict[str, Any], str]] = []`.
-   2. **Lines 431-439:** Iterates `for row in rows:`:
+   2. **Lines 603-621:** Deduplicates the rows and iterates over each usable source:
       - Reads `path = str(row.get("file_path") or "")`.
-      - Skips if `not path or path in shipped`.
-      - Skips if `not path_has_id(path, base_id)` (matches bare `_{base_id}_`, pane-suffixed `_{base_id}-<N>_`, and bracketed/parenthesized forms).
+      - Derives canonical identity and skips if absent or already in `shipped`.
+      - Calls `classify_plan_token(path, plan_id, pointing_count, inventory=...)`; only `own_token` is diverted. Malformed, out-of-range, or ambiguous tokens are not claimed.
       - Reads `image_type = str(row.get("image_type") or "").upper()`.
       - Sets `reason = "degenerate" if is_junk_row(plan, row, image_type) else "uncredited"`.
       - Appends `(row, reason)` to `diverted`.
@@ -543,7 +629,7 @@
    - None (pure function).
 
 6. **Error Handling & Edge Cases**
-   - **Pooled Calibration Protection:** Because `shipped` is the union of selections across **all** loaded plans (including incomplete ones), an own-token calibration frame that falls outside this plan's window but inside another plan's window is in `shipped` and is **not** diverted to `junk/` here; instead, `disk_report` lists it under `disk.not_selected`.
+   - **Pooled Calibration Protection:** Because `shipped` is the union of canonical selections across **all** loaded plans (including incomplete ones), an own-token calibration frame that falls outside this plan's window but inside another plan's window is in `shipped` and is **not** diverted to `junk/` here; instead, `disk_report` lists it under `disk.not_selected`. Exact ownership diagnostics do not gate whether a frame matches the shared calibration pool.
 
 7. **Complexity & Risk Notes**
    - $O(R + J \log J)$ where $R = \text{len}(\text{rows})$ and $J = \text{len}(\text{diverted})$.
@@ -553,25 +639,28 @@
 ### 3.14 `disk_report` (`archive.py:444-525`)
 
 1. **Purpose & Architectural Role**
-   Public helper that builds the `manifest.json` `"disk"` section (`rejected`, `gone`, `not_selected`, `junk`) purely from CSV records (`rows` and `dropped_rows`) and targeted `Path.is_file()` existence probes on `BAD_<name>` twins—never performing an unguided filesystem directory walk.
+   Public helper that builds the `manifest.json` `"disk"` section (`rejected`, `gone`, `not_selected`, `junk`) from CSV records and targeted `Path.is_file()` existence probes on `BAD_<name>` twins—never performing an unguided filesystem directory walk. Canonical identities prevent duplicate/alias rows from appearing more than once, and exact inventory-aware token classification scopes `not_selected` and `junk`.
 
 2. **Signature, Decorators & Inputs**
    ```python
-   def disk_report(
-       plan: ObservationPlan,
-       rows: list[dict[str, Any]],
-       dropped: list[dict[str, Any]],
-       selected: dict[str, list[dict[str, Any]]],
-       divert: list[tuple[dict[str, Any], str]],
-   ) -> dict[str, list[dict[str, Any]]]:
+    def disk_report(
+        plan: ObservationPlan,
+        rows: list[dict[str, Any]],
+        dropped: list[dict[str, Any]],
+        selected: dict[str, list[dict[str, Any]]],
+        divert: list[tuple[dict[str, Any], str]],
+        *,
+        inventory: PlanTokenInventory | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
    ```
    - **Decorators:** None.
    - **Parameters:**
      - `plan: ObservationPlan` — Plan being archived.
      - `rows: list[dict[str, Any]]` — Live CSV rows for this plan's imaging root.
-     - `dropped: list[dict[str, Any]]` — Rows dropped by `read_imaging_csv(report_dropped=True)` because their recorded `file_path` no longer existed on disk at read time (classified by lines `485-496` into `rejected` when a `BAD_<name>` twin file exists on disk, or `gone` otherwise).
+     - `dropped: list[dict[str, Any]]` — Rows dropped because their recorded `file_path` no longer existed on disk at metadata-read time (classified into `rejected` when a `BAD_<name>` twin exists, or `gone` otherwise). Metadata conflicts are returned as diagnostics, not dropped rows.
      - `selected: dict[str, list[dict[str, Any]]]` — Non-degenerate frames selected for this plan's type folders.
      - `divert: list[tuple[dict[str, Any], str]]` — Frames diverted to `junk/` by `_divert_frames`.
+     - `inventory: PlanTokenInventory | None` — Loaded plan-ID/pointing-count inventory used to classify exact token ownership.
 
 3. **Outputs & Return Semantics**
    - **Returns:** `dict[str, list[dict[str, Any]]]` with four exact keys:
@@ -581,14 +670,15 @@
      - `"junk"`: `[{"type": <UPPER>, "source": <path>, "reason": "degenerate" | "uncredited"}, ...]`
 
 4. **Step-by-Step Internal Logic**
-   1. **Lines 478-482:** Builds `selected_paths` set from `str(row.get("file_path") or "")` across all lists in `selected.values()`.
+   1. Builds `selected_paths` from canonical identities across all lists in `selected.values()`.
    2. **Lines 483-496:** Initializes `rejected = []` and `gone = []`. Iterates `for row in dropped:`:
       - Builds `entry = {"type": str(row.get("image_type") or "").upper(), "source": path}`.
       - Computes `twin = Path(path).with_name(f"BAD_{Path(path).name}") if path else None`.
       - If `twin is not None and twin.is_file():`, sets `entry["found"] = twin.name` and appends `entry` to `rejected`; otherwise appends `entry` to `gone`.
-   3. **Lines 498-511:** Builds `divert_paths` set from `divert`. Extracts `base_id = plan._base_plan_id()`. Iterates `for row in rows:`:
-      - Skips if `not path or path in selected_paths or path in divert_paths`.
-      - If `path_has_id(path, base_id):`, appends `{"type": str(row.get("image_type") or "").upper(), "source": path}` to `not_selected` (these are own-token rows that another loaded plan selected into its type folder, so `path in shipped` kept them out of `divert`).
+   3. Builds `divert_paths` from canonical identities and deduplicates live rows:
+      - Skips identities already selected or diverted.
+      - Uses `classify_plan_token(..., inventory=...) == "own_token"` before
+        appending one source entry to `not_selected`.
    4. **Lines 512-519:** Builds `junk` list from `divert`, mapping each `(row, reason)` to `{"type": str(row.get("image_type") or "").upper(), "source": str(row.get("file_path") or ""), "reason": reason}`.
    5. **Lines 520-525:** Returns `{"rejected": rejected, "gone": gone, "not_selected": not_selected, "junk": junk}`.
 
@@ -602,9 +692,9 @@
        end
 
        subgraph LiveRows["2. Classify Live CSV Rows (lines 498-519)"]
-           L0["For each row in rows"] --> L1{"path empty OR<br/>path in selected_paths OR<br/>path in divert_paths?"}
+           L0["For each canonical row in rows"] --> L1{"identity empty OR<br/>identity in selected_paths OR<br/>identity in divert_paths?"}
            L1 -->|Yes| L2["Skip (already accounted for in<br/>type folders or junk/)"]
-           L1 -->|No| L3{"path_has_id(path, base_id)?"}
+           L1 -->|No| L3{"classify_plan_token(...)=own_token?"}
            L3 -->|Yes| L4["Append to not_selected[]<br/>(own-token row shipped by another plan)"]
            L3 -->|No| L5["Ignore (belongs to another plan)"]
            J0["For each (row, reason) in divert"] --> J1["Append {type, source, reason} to junk[]"]
@@ -617,7 +707,7 @@
    - **Filesystem Stat:** Calls `twin.is_file()` once per row in `dropped`.
 
 6. **Error Handling & Edge Cases**
-   - Note that `dropped` comes from `read_imaging_csv(root=imaging_root, image_type=None, report_dropped=True)` across the imaging root (`archive.py:984-986`), so `rejected` and `gone` reflect dropped rows across the root.
+   - `dropped` comes from `_read_imaging_csv_detailed(root=imaging_root, image_type=None, report_dropped=True)` across the imaging root, so `rejected` and `gone` reflect rows absent at metadata-read time. Conflicted identities are diagnosed separately.
 
 7. **Complexity & Risk Notes**
    - $O(|dropped| + |rows| + |divert|)$ time.
@@ -664,7 +754,7 @@
 ### 3.16 `_archive_one` (`archive.py:542-836`)
 
 1. **Purpose & Architectural Role**
-   Core transactional builder for a single observation plan's archive directory. Assembles `<dest>/.<folder>.partial` containing the four type folders (`lights/`, `flats/`, `darks/`, `biases/`), optional `junk/` folder, per-folder `ImageMetaData.csv` sidecars, verbatim `plan.json`, and `manifest.json` (v2); atomically swaps the staging directory into `<dest>/<folder>` (using `.<folder>.replaced` if `<dest>/<folder>` already exists); and appends a summary record to `<dest>/archive-index.jsonl`.
+   Core transactional builder for a single observation plan's archive directory. Assembles `<dest>/.<folder>.partial` containing the four type folders (`lights/`, `flats/`, `darks/`, `biases/`), optional `junk/` folder, per-folder `ImageMetaData.csv` sidecars, verbatim `plan.json`, and `manifest.json` (v2); atomically swaps the staging directory into `<dest>/<folder>` (using `.<folder>.replaced` if `<dest>/<folder>` already exists); and appends a summary record to `<dest>/archive-index.jsonl`. The receipt keeps natural acquisition eligibility separate from verified source-copy integrity.
 
 2. **Signature, Decorators & Inputs**
    ```python
@@ -681,6 +771,8 @@
        imaging_root: Path,
        write_metadata: bool,
        checksum: bool,
+       eligibility: dict[str, Any] | None = None,
+       metadata_conflicts: list[dict[str, Any]] | None = None,
    ) -> dict[str, Any]:
    ```
    - **Decorators:** None.
@@ -693,12 +785,14 @@
      - `counts: dict[str, dict[str, int]]` (keyword-only) — Per-type `{"expected": int, "acquired": int}` dict (mutated in-place at line 723 to add `"archived"`).
      - `disk: dict[str, list[dict[str, Any]]]` (keyword-only) — Output of `disk_report`.
      - `divert: list[tuple[dict[str, Any], str]]` (keyword-only) — Output of `_divert_frames`.
-     - `imaging_root: Path` (keyword-only) — Resolved N.I.N.A. imaging root.
-     - `write_metadata: bool` (keyword-only) — Whether to write `ImageMetaData.csv` sidecars (`not args.no_image_metadata`).
-     - `checksum: bool` (keyword-only) — Whether to verify SHA-256 hashes after copying (`args.checksum`).
-   - **Inner Helper (`copy_one`, `archive.py:592-626`):**
-     ```python
-     def copy_one(
+      - `imaging_root: Path` (keyword-only) — Resolved N.I.N.A. imaging root.
+      - `write_metadata: bool` (keyword-only) — Whether to write `ImageMetaData.csv` sidecars (`not args.no_image_metadata`).
+      - `checksum: bool` (keyword-only) — Whether to verify SHA-256 hashes after copying (`args.checksum`).
+      - `eligibility: dict[str, Any] | None` — Per-pointing facts used for manifest eligibility and deficit-based warning text.
+      - `metadata_conflicts: list[dict[str, Any]] | None` — Detailed-reader diagnostics to report in manifest warnings.
+    - **Inner Helper (`copy_one`, `archive.py:592-626`):**
+      ```python
+      def copy_one(
          row: dict[str, Any],
          *,
          type_name: str,
@@ -706,13 +800,20 @@
          rel_map: dict[str, str],
          used_names: set[str],
      ) -> tuple[Path, str, int] | None:
-     ```
-     - Checks `src = Path(str(row.get("file_path") or ""))`. If `not src.is_file()`, records `{"type": type_name, "source": str(src)}` in `missing` and returns `None` (`609-612`).
-     - Deduplicates colliding filenames from different date folders (`if name in used_names:`) by partitioning on `".fits"` and inserting `f"{stem}_dup{len(used_names)}{dot}{ext}"` (or `f"{name}_{len(used_names)}"` if `".fits"` is absent), then adds `name` to `used_names` (`613-622`).
-     - Calls `size = _copy_file(src, type_dir / name, checksum=checksum)`, records `rel_map[str(row["file_path"])] = f"{type_dir.name}/{name}"`, and returns `(src, rel_path, size)` (`623-626`).
+      ```
+      - Checks `src = Path(str(row.get("file_path") or ""))`. If `not src.is_file()`, records `{"type": type_name, "source": str(src)}` in `missing` and returns `None` (`609-612`).
+      - Resolves the canonical source identity and skips it if that identity has already been copied into this plan folder. This enforces at-most-once materialization even when one shared source could match multiple groups.
+      - Deduplicates colliding filenames from different date folders (`if name in used_names:`) by partitioning on `".fits"` and inserting `f"{stem}_dup{len(used_names)}{dot}{ext}"` (or `f"{name}_{len(used_names)}"` if `".fits"` is absent), then adds `name` to `used_names` (`613-622`).
+       - Calls `size = _copy_file(src, type_dir / name, checksum=checksum)`. Any exception is wrapped in a source-naming `ArchiveError`; staging is removed and no commit/index append occurs. The old final archive is untouched because replacement begins only after all copying and manifest assembly.
+
+   **Identity helper (`_archive_source_identities`, `archive.py:743-760`):**
+   Builds the set of distinct canonical source identities across the selected
+   type rows and diverted `junk/` rows. `_archive_one` compares this set to the
+   identities actually copied; duplicate aliases are copied once, and any
+   missing or unexpected identity prevents commit.
 
 3. **Outputs & Return Semantics**
-   - **Returns:** `dict[str, Any]` — The summary record appended to `<dest>/archive-index.jsonl` (`archive.py:820-836`).
+    - **Returns:** `dict[str, Any]` — The summary record appended to `<dest>/archive-index.jsonl`, including an `archive_integrity` receipt for distinct selected/copied sources.
    - **Raises:** `ArchiveError` if `_folder_name` or `_dest_child` refuses the folder name, if `copied == 0` (zero selected type-folder frames could be copied, `archive.py:709-718`), or if any copy/verify/filesystem operation fails (cleaning up `staging` first at `archive.py:811-818`).
 
 4. **Step-by-Step Internal Logic**
@@ -732,13 +833,17 @@
       - If `write_metadata and sidecar_rows:`, writes `junk_dir / "ImageMetaData.csv"`.
    6. **Lines 709-718 (Zero-Frame Refusal Gate):** If `copied == 0:`, raises `ArchiveError` (`none of the {selected_count} selected frame(s) could be copied...`). Note that `junk_copied > 0` deliberately does **not** rescue `copied == 0`.
    7. **Lines 722-723 (Update `archived` Counts):** Sets `counts[image_type.lower()]["archived"] = copied_by_type[image_type.lower()]` for each type in `_ARCHIVE_TYPES`.
-   8. **Lines 726-764 (Plan Copy & Warnings Assembly):** Copies `plan_file` to `staging / "plan.json"` via `shutil.copy2`. Builds `warnings: list[str]` for:
-      - `not complete` (`archived with --all while incomplete...`),
-      - `numbers["archived"] < numbers["expected"]` (with calibration window note if `image_type != "light"`),
-      - `missing` (`{len(missing)} frame(s) missing on disk...`),
-      - `junk_kept` (`{len(junk_kept)} own-token frame(s) no plan ships into a type folder...`),
-      - `disk["gone"]` (`{len(disk['gone'])} recorded frame(s) were already gone...`).
-   9. **Lines 765-793 (Write `manifest.json` v2):** Constructs `manifest` dict (`"tool": "nina-archive"`, `"version": 2`, etc.) and writes it to `staging / _MANIFEST_NAME` (`manifest.json`).
+    8. **Warnings & Manifest Assembly:** Copies `plan_file` to staging and
+       builds warnings for incomplete `--all` groups with positive deficits
+       and natural verdicts (not `remaining_count`), conflicts excluded by the
+       detailed metadata reader, per-type archived deficits, junk diversion,
+       and rows already gone at metadata-read time. It also compares the
+       selected and copied canonical identity sets; any mismatch aborts before
+       the final folder or index can be committed.
+    9. **Write `manifest.json` v2:** Writes natural eligibility separately
+       from `archive_integrity` (`status="verified"`, distinct selected/copied
+       counts, zero unverified sources), preserving the existing manifest
+       version and top-level fields.
    10. **Lines 798-810 (Atomic Commit & `.replaced` Swap):**
        - Calls `_recover_replaced(final)`.
        - Sets `previous = final.with_name(f".{final.name}.replaced")` and `had_previous = final.exists()`.
@@ -746,7 +851,9 @@
        - Tries `staging.rename(final)`; on any `BaseException`, restores `if had_previous: previous.rename(final)` and re-raises.
        - If `had_previous:`, deletes `shutil.rmtree(previous, ignore_errors=True)`.
    11. **Lines 811-818 (Exception Cleanup):** On `ArchiveError`, deletes `staging` (`shutil.rmtree(staging, ignore_errors=True)`) and re-raises; on any other `Exception as exc`, deletes `staging` and raises `ArchiveError(f"{exc}") from exc`.
-   12. **Lines 820-836 (Append `archive-index.jsonl`):** Builds `record` dict, appends it as a JSON line to `dest / _INDEX_NAME`, and returns `record`.
+    12. **Append `archive-index.jsonl`:** Builds a record with the same
+       `archive_integrity` receipt, appends it to `dest / _INDEX_NAME` only
+       after the folder commit, and returns it.
 
    ```mermaid
    flowchart TD
@@ -769,7 +876,8 @@
    - Creates `dest`, `staging`, type subdirectories, copies all selected + diverted FITS files, writes `ImageMetaData.csv` sidecars, copies `plan.json`, writes `manifest.json`, renames `staging` to `final` (replacing any prior `final`), and appends to `archive-index.jsonl`.
 
 6. **Error Handling & Edge Cases**
-   - **Mid-Run File Disappearance:** If a file existed during `read_imaging_csv` but vanished before `copy_one`, it is recorded in `missing` and skipped without failing the archive—unless **every** selected frame vanished (`copied == 0`), which raises `ArchiveError`.
+   - **Copy-Time Failure:** If any selected or diverted source passes `is_file()` and then vanishes or raises during `_copy_file` (including a verification error), the plan fails with the source path, its `.partial` staging directory is removed, and no final folder or index record is committed. Under `--force`, the old final archive and index remain unchanged because the swap occurs after copy completion. `--all` does not waive copy integrity.
+   - **Metadata-Read-Time Absence:** Rows already absent when the detailed reader runs are not sent to `copy_one`; they appear as `disk.rejected` or `disk.gone`. A metadata conflict is separately diagnosed, excluded from matching/selection, and is not a missing/gone row. The legacy `missing` field remains in v2 for compatibility; current successful archives do not omit a selected source.
    - **Filename Collisions Across Date Folders:** Handled deterministically by `copy_one` (`_dup<N>` before `.fits`).
    - **Rollback on Rename Failure:** Catching `BaseException` (`archive.py:805`) ensures even `KeyboardInterrupt` during `staging.rename(final)` restores `previous.rename(final)`.
 
@@ -791,12 +899,12 @@
    - **Parameters:** None.
 
 3. **Outputs & Return Semantics**
-   - **Returns:** `argparse.ArgumentParser` configured for `prog="nina-archive"` with positional `plans` (`nargs="*"`) and 9 optional flags (`--dest`, `--imaging-root`, `--project-dir`, `--all`, `--force`, `--dry-run`, `--checksum`, `--no-image-metadata`, `--no-weather`).
+   - **Returns:** `argparse.ArgumentParser` configured for `prog="nina-archive"` with positional `plans` (`nargs="*"`) and 10 optional flags (`--dest`, `--imaging-root`, `--project-dir`, `--all`, `--force`, `--dry-run`, `--explain-progress`, `--checksum`, `--no-image-metadata`, `--no-weather`).
 
 4. **Step-by-Step Internal Logic**
    1. **Lines 843-858:** Creates `argparse.ArgumentParser` with `prog="nina-archive"`, description, `RawDescriptionHelpFormatter`, and example epilog.
    2. **Lines 859-866:** Adds positional `"plans"` (`nargs="*"`, `metavar="PLAN.json"`).
-   3. **Lines 867-916:** Adds `"--dest"` (`default=".archive"`), `"--imaging-root"` (`default=None`), `"--project-dir"` (`default=None`), `"--all"`, `"--force"`, `"--dry-run"`, `"--checksum"`, `"--no-image-metadata"`, and `"--no-weather"` (`dest="weather"`, `action="store_false"`, `default=True`).
+   3. **Lines 867-916:** Adds `"--dest"` (`default=".archive"`), `"--imaging-root"` (`default=None`), `"--project-dir"` (`default=None`), `"--all"`, `"--force"`, `"--dry-run"`, `"--explain-progress"`, `"--checksum"`, `"--no-image-metadata"`, and `"--no-weather"` (`dest="weather"`, `action="store_false"`, `default=True`).
    4. **Line 917:** Returns `parser`.
 
 5. **Side Effects & I/O**
@@ -862,42 +970,38 @@
       - Else: discovers `[p for p in plan_utils.plan_files(project_dir) if not _inside(p, dest)]`.
       - If `not plan_files:`, prints `no plan files found under {project_dir}` to `stderr` and returns `1`.
    3. **Lines 966-979 (Imaging Root & Containment Check):** Awaits `imaging_root = await _resolve_root(args)` (returning `1` on `ArchiveError`). Checks `if _inside(dest, imaging_root):` and returns `1` if `--dest` is inside `--imaging-root`.
-   4. **Lines 981-994 (Single-Pass CSV + Weather Read):** Calls `rows, dropped_rows = read_imaging_csv(root=imaging_root, image_type=None, report_dropped=True)`. If `getattr(args, "weather", True):`, merges weather into `LIGHT` rows via `_merge_weather` and splices them back into `rows`. Catches `FileNotFoundError` and returns `1`.
+   4. **Single-Pass CSV + Weather Read:** Calls `_read_imaging_csv_detailed(...)` for active rows, read-time dropped rows, and duplicate-metadata diagnostics. Conflicts are printed to `stderr`, excluded from progress/selection, and are not treated as gone files. If weather joining is enabled, `_merge_weather` enriches `LIGHT` rows. Catches `FileNotFoundError` and returns `1`.
    5. **Lines 996-1000:** Sets `now = datetime.now(UTC).replace(microsecond=0)` and initializes `archived = []`, `skipped = []`, `errors = []`, `ignored = 0`.
-   6. **Lines 1002-1018 (PASS 1 — Load All Plan Files):** Awaits `plan_utils.load_plan(str(plan_file))` for each file. On exception, appends `(plan_file, str(exc).splitlines()[0])` to `errors` if `explicit or _looks_like_plan_file(plan_file)` else increments `ignored += 1`.
-   7. **Lines 1020-1038 (PASS 2 — Cross-Plan Selection & `shipped` Union):** For every `(loaded_file, loaded_plan)` in `loaded` (including incomplete plans!), computes `selected = _without_degenerate(loaded_plan, _select_frames(loaded_plan, rows, now))`, appends `selected` to `selections`, and adds all selected `file_path` strings to `shipped: set[str]`.
-   8. **Lines 1040-1163 (PASS 3 — Gate, Divert, Report, Copy):** Iterates `for (plan_file, plan), selected in zip(loaded, selections, strict=True):`:
-      - Calls `complete, counts = _progress_facts(plan, rows, now)`. If `not complete and not args.all:`, formats `deficit` string, appends to `skipped`, and continues (`1042-1052`).
-      - Calls `divert = _divert_frames(plan, rows, shipped)` and `disk = disk_report(plan, rows, dropped_rows, selected, divert)` (`1056-1059`).
-      - Computes `file_count = sum(len(v) for v in selected.values())` and calls `folder = _folder_name(plan_file, plan)` (catching `ArchiveError` into `errors`, `1060-1068`).
-      - **Dry-Run Branch (`1070-1104`):** Sums byte sizes of existing selected + diverted files, prints `🔍 would archive ...`, appends summary dict to `archived`, and continues.
-      - **Live Branch (`1106-1163`):**
-        - Calls `_recover_replaced(dest / folder)` (catching `OSError` into `errors`, `1110-1114`).
-        - If `(dest / folder).exists() and not args.force:`, appends `"already archived at ..."` to `skipped` and continues (`1116-1118`).
-        - If `file_count == 0:`, appends `"no frames on disk match this plan"` to `errors` and continues (`1120-1122`).
-        - Calls `_archive_one(...)` (catching `ArchiveError` into `errors`, `1124-1140`).
-        - Appends `record` to `archived` and prints `📦`, plus optional `🗑` (junk), `⚠` (missing), and `💽` (rejected/gone) lines (`1141-1162`).
+   6. **PASS 1 — Load All Plan Files:** Awaits `plan_utils.load_plan(...)` for each file. On exception, appends an error for explicit or plan-shaped files and otherwise increments `ignored`. Builds a deterministic plan-ID/pointing-count inventory from successfully loaded plans.
+   7. **PASS 2 — Cross-Plan Selection & `shipped` Union:** For every loaded plan, including incomplete plans, computes its non-degenerate selection using the inventory and adds each selected file's canonical identity to `shipped`.
+   8. **PASS 3 — Gate, Divert, Report, Copy:** Computes natural eligibility and counts. An incomplete plan without `--all` is `skip_incomplete` before destination checks. Otherwise `_divert_frames` and `disk_report` use canonical identities and exact ownership classification. After deriving `folder`, live runs recover `.replaced`; dry-runs do not mutate and treat either final or `.replaced` as existing. Eligible existing plans report `already_archived` without force and `rebuild_with_force` with force; absent destinations report `stage` or `stage_with_all_override`. Dry-run only estimates bytes and reports the decision. Live staging commits an index entry only after every copy and final rename succeeds; copy-time exceptions abort and clean staging.
    9. **Lines 1164-1188 (Summary & Exit Code):** Counts `already = sum(1 for _, r in skipped if r.startswith("already archived"))`, prints dry-run or live summary header, prints `⏭ ` lines for `skipped` and `✗` lines to `stderr` for `errors`. Returns `1` if `errors` or (`not archived and already == 0`), else `0`.
 
    ```mermaid
    flowchart TD
        START["run(args)"] --> INIT["Resolve project_dir &amp; dest<br/>Discover plan_files (explicit or plan_utils.plan_files excluding dest)<br/>Resolve imaging_root &amp; verify not _inside(dest, imaging_root)<br/>(lines 931-979)"]
        INIT -->|Validation Failure| EXIT1_EARLY["Print ✗ to stderr &amp; return 1"]
-       INIT -->|Valid| CSV["read_imaging_csv(root=imaging_root, report_dropped=True)<br/>If args.weather: _merge_weather(LIGHT rows)<br/>(lines 984-994)"]
-       CSV --> PASS1["PASS 1: Load every plan_file via load_plan()<br/>Explicit or _looks_like_plan_file failures -> errors[]<br/>Unrelated broken JSON -> ignored += 1 (lines 1005-1018)"]
-       PASS1 --> PASS2["PASS 2: For every loaded plan (even incomplete):<br/>selected = _without_degenerate(_select_frames())<br/>Add all selected file_paths to global shipped set<br/>(lines 1026-1038)"]
+        INIT -->|Valid| CSV["_read_imaging_csv_detailed()<br/>Rows + dropped + conflict diagnostics<br/>If args.weather: _merge_weather(LIGHT rows)"]
+        CSV --> PASS1["PASS 1: Load plans; build deterministic token inventory<br/>Explicit/plan-shaped failures -> errors[]<br/>Unrelated broken JSON -> ignored"]
+        PASS1 --> PASS2["PASS 2: For every loaded plan (even incomplete):<br/>Select unique canonical sources<br/>Add identities to global shipped set"]
        PASS2 --> PASS3["PASS 3: Loop over (plan_file, plan), selected (line 1041)"]
        PASS3 --> GATE{"complete or args.all?<br/>(line 1043)"}
        GATE -->|No| SKIP_INC["Append 'incomplete (...)' to skipped[] (lines 1044-1052)"]
-       GATE -->|Yes| DIV["divert = _divert_frames(plan, rows, shipped)<br/>disk = disk_report(plan, rows, dropped_rows, selected, divert)<br/>folder = _folder_name(plan_file, plan) (lines 1056-1068)"]
-       DIV --> DRY{"args.dry_run?<br/>(line 1070)"}
-       DRY -->|Yes| DRY_LOG["Stat existing files, print 🔍 would archive<br/>Append to archived[] (lines 1071-1104)"]
-       DRY -->|No| REC["_recover_replaced(dest / folder) (line 1111)"]
-       REC --> EXISTS{"(dest/folder).exists()<br/>and not args.force?<br/>(line 1116)"}
-       EXISTS -->|Yes| SKIP_EX["Append 'already archived at ...' to skipped[] (line 1117)"]
-       EXISTS -->|No| ZERO{"file_count == 0?<br/>(line 1120)"}
-       ZERO -->|Yes| ERR_ZERO["Append 'no frames on disk match this plan' to errors[] (line 1121)"]
-       ZERO -->|No| ARCH1["record = _archive_one(...)<br/>Append to archived[] &amp; print 📦 / 🗑 / ⚠ / 💽 (lines 1125-1162)"]
+        GATE -->|Yes| DIV["Exact-token diversion + canonical disk report<br/>folder = _folder_name(...)"]
+        DIV --> MODE{"Dry-run?"}
+        MODE -->|Yes| PREDICT["Predict existing = final OR .replaced<br/>No recovery mutation"]
+        MODE -->|No| REC["_recover_replaced(final)<br/>Restore replaced-only; clean sibling if both"]
+        PREDICT --> LABEL{"Eligible destination decision"}
+        REC --> LABEL
+        LABEL -->|Existing, no force| SKIP_EX["already_archived"]
+        LABEL -->|Existing, force| REBUILD["rebuild_with_force"]
+        LABEL -->|Absent, complete| STAGE["stage"]
+        LABEL -->|Absent, incomplete with --all| OVERRIDE["stage_with_all_override"]
+        REBUILD & STAGE & OVERRIDE --> DRY_CHECK{"Dry-run?"}
+        DRY_CHECK -->|Yes| DRY_LOG["Print predicted decision and bytes<br/>Final, .replaced, and index unchanged"]
+        DRY_CHECK -->|No| ZERO{"file_count == 0?"}
+        ZERO -->|Yes| ERR_ZERO["Append 'no frames on disk match this plan' to errors[]"]
+        ZERO -->|No| ARCH1["_archive_one(): copy all sources or abort<br/>Clean staging on any copy exception<br/>Commit final, then append index"]
        SKIP_INC & DRY_LOG & SKIP_EX & ERR_ZERO & ARCH1 --> SUMMARY["Print Summary + skipped[] + errors[]<br/>Return 1 if errors or (not archived and already == 0) else 0<br/>(lines 1165-1188)"]
    ```
 

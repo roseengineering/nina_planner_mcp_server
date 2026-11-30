@@ -1392,6 +1392,72 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
             "window_open", result["pointings"][0]["frame_types"]["light"][0]
         )
 
+    async def test_get_plan_progress_uses_unselected_project_collision(self):
+        """An unselected project plan makes a requested mosaic token ambiguous."""
+        from nina_planner.server import get_plan_progress
+
+        mosaic_id = "plan-progress123"
+        collision_id = f"{mosaic_id}-1"
+        mosaic = {
+            "plan_id": mosaic_id,
+            "target": "Mosaic",
+            "pointings": [
+                {"ra_hours": 5.0, "dec_deg": 10.0},
+                {"ra_hours": 5.5, "dec_deg": 10.5},
+            ],
+            "light_frames": [
+                {"filter_name": "L", "exposure_time_seconds": 60.0, "total_count": 1}
+            ],
+            "flat_frames": [{"filter_name": "L", "total_count": 1}],
+            "dark_frames": [{"exposure_time_seconds": 60.0, "total_count": 1}],
+            "bias_frames": [{"total_count": 1}],
+        }
+        collision = {
+            "plan_id": collision_id,
+            "target": "Collision",
+            "pointings": [{"ra_hours": 6.0, "dec_deg": 11.0}],
+            "light_frames": [
+                {"filter_name": "L", "exposure_time_seconds": 60.0, "total_count": 1}
+            ],
+            "flat_frames": [{"filter_name": "L", "total_count": 1}],
+            "dark_frames": [{"exposure_time_seconds": 60.0, "total_count": 1}],
+            "bias_frames": [{"total_count": 1}],
+        }
+        row = {
+            "image_type": "LIGHT",
+            "file_path": (
+                rf"C:\landing\Mosaic _{collision_id}_\2026-10-22"
+                r"\LIGHT\frame.fits.fz"
+            ),
+            "duration": "60.0",
+            "filter_name": "L",
+            "exposure_start_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            project = base / "project"
+            project.mkdir()
+            requested_path = base / "requested.json"
+            requested_path.write_text(json.dumps(mosaic), encoding="utf-8")
+            (project / "unselected.json").write_text(
+                json.dumps(collision), encoding="utf-8"
+            )
+            with (
+                patch("nina_planner.config.PROJECT_DIR", project),
+                patch(
+                    "nina_planner.metadata.read_metadata",
+                    AsyncMock(return_value=[row]),
+                ),
+            ):
+                result = await get_plan_progress(str(requested_path))
+
+        light = result["pointings"][0]["frame_types"]["light"][0]
+        self.assertEqual(result["plan_id"], mosaic_id)
+        self.assertEqual(light["acquired_count"], 0)
+        self.assertEqual(light["remaining_count"], 1)
+        self.assertFalse(result["complete"])
+
     @staticmethod
     def _quality_light_rows(hfrs):
         """Light rows attributed to plan-test123, one per HFR value."""
@@ -2392,6 +2458,7 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
         Any read/parse failure (unreadable file, bad UTF-8, malformed row)
         returns "" instead of aborting the load.
         """
+        from nina_planner import plan_utils
         from nina_planner.plan_utils import load_plan
         from nina_planner.tools.sequence import _full_mode_note
 
@@ -2418,6 +2485,7 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
             plan_path = Path(tmp) / "plan.json"
             plan_path.write_text(json.dumps(plan_dict))
             plan = await load_plan(str(plan_path))
+            inventory = await plan_utils.load_plan_token_inventory(extra_plans=(plan,))
             now = datetime.now(UTC).replace(microsecond=0)
             for label, exc in failures.items():
                 with self.subTest(label):
@@ -2425,7 +2493,9 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
                         "nina_planner.metadata.read_metadata",
                         new=AsyncMock(side_effect=exc),
                     ):
-                        note = await _full_mode_note(plan, "light", 1, 5, now)
+                        note = await _full_mode_note(
+                            plan, "light", 1, 5, now, inventory
+                        )
                     self.assertEqual(note, "")
 
     async def test_full_mode_note_scans_the_imaging_root_once(self):
@@ -2436,7 +2506,7 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
         matched in a single walk) — so one default (full-mode) light
         command never pays more than one pass over the imaging root.
         """
-        from nina_planner import imaging
+        from nina_planner import imaging, plan_utils
         from nina_planner.plan_utils import load_plan
         from nina_planner.tools.sequence import _full_mode_note
 
@@ -2463,6 +2533,7 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
             plan_path = root / "plan.json"
             plan_path.write_text(json.dumps(plan_dict))
             plan = await load_plan(str(plan_path))
+            inventory = await plan_utils.load_plan_token_inventory(extra_plans=(plan,))
             with (
                 patch(
                     "nina_planner.metadata.resolve_imaging_root",
@@ -2474,7 +2545,12 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
                 ),
             ):
                 note = await _full_mode_note(
-                    plan, "light", 1, 5, datetime.now(UTC).replace(microsecond=0)
+                    plan,
+                    "light",
+                    1,
+                    5,
+                    datetime.now(UTC).replace(microsecond=0),
+                    inventory,
                 )
 
         # Empty root → nothing attributed → frames outstanding → no warning.
@@ -3156,6 +3232,212 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
                 with patch("nina_planner.tools.sequence.plan_progress", **kwargs):
                     result = await load_sequence(requests)
         return result, api_post
+
+    async def _load_list_with_inventory(
+        self, requests, *, project_dir: Path, rows: list[dict[str, Any]]
+    ):
+        """Run a request list against an isolated plan project and metadata."""
+        from nina_planner.server import load_sequence
+
+        api_post = AsyncMock(return_value={})
+
+        async def read_metadata(image_type: str | None = None):
+            if image_type is None:
+                return rows
+            return [
+                row
+                for row in rows
+                if str(row.get("image_type") or "").upper() == image_type.upper()
+            ]
+
+        with (
+            patch("nina_planner.config.PROJECT_DIR", project_dir),
+            patch(
+                "nina_planner.tools.equipment.get_site_profile",
+                AsyncMock(return_value=self._full_profile()),
+            ),
+            patch(
+                "nina_planner.tools.equipment._get_site_equipment_status",
+                AsyncMock(return_value=self._payload_equipment()),
+            ),
+            patch("nina_planner.metadata.read_metadata", read_metadata),
+            patch("nina_planner.client.api_post", api_post),
+            patch(
+                "nina_planner.client.api_get",
+                AsyncMock(return_value=["Sequencer+"]),
+            ),
+        ):
+            result = await load_sequence(requests)
+        return result, api_post
+
+    async def test_remaining_and_full_notes_use_project_collision_inventory(self):
+        """Remaining and full modes ignore a token shared with an unselected plan."""
+        mosaic_id = "plan-sequence123"
+        collision_id = f"{mosaic_id}-1"
+        mosaic = self._entry_plan_dict(
+            plan_id=mosaic_id,
+            target="Mosaic",
+            pointings=[
+                {"ra_hours": 5.0, "dec_deg": 10.0},
+                {"ra_hours": 5.5, "dec_deg": 10.5},
+            ],
+            light_frames=[
+                {"filter_name": "L", "exposure_time_seconds": 60.0, "total_count": 1}
+            ],
+        )
+        collision = self._entry_plan_dict(
+            plan_id=collision_id,
+            target="Collision",
+            light_frames=[
+                {"filter_name": "L", "exposure_time_seconds": 60.0, "total_count": 1}
+            ],
+        )
+        row = {
+            "image_type": "LIGHT",
+            "file_path": (
+                rf"C:\landing\Mosaic _{collision_id}_\2026-10-22"
+                r"\LIGHT\frame.fits.fz"
+            ),
+            "duration": "60.0",
+            "filter_name": "L",
+            "exposure_start_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            project = base / "project"
+            project.mkdir()
+            requested_path = base / "mosaic.json"
+            requested_path.write_text(json.dumps(mosaic), encoding="utf-8")
+            (project / "unselected-collision.json").write_text(
+                json.dumps(collision), encoding="utf-8"
+            )
+
+            remaining, _ = await self._load_list_with_inventory(
+                [
+                    {
+                        "plan": str(requested_path),
+                        "action": "light",
+                        "pointing_index": 1,
+                        "mode": "remaining",
+                    }
+                ],
+                project_dir=project,
+                rows=[row],
+            )
+            full, _ = await self._load_list_with_inventory(
+                [
+                    {
+                        "plan": str(requested_path),
+                        "action": "light",
+                        "pointing_index": 1,
+                        "mode": "full",
+                    }
+                ],
+                project_dir=project,
+                rows=[row],
+            )
+
+        self.assertIn(
+            "request[0]: `light` pointing 1 — 1 frame(s) to acquire", remaining
+        )
+        self.assertIn("Sequence loaded (1 of 1 step(s))", remaining)
+        self.assertNotIn("already complete", full)
+        self.assertIn("Sequence loaded (1 of 1 step(s))", full)
+
+    async def test_multi_entry_inventory_includes_every_external_request_plan(self):
+        """A second external request plan participates in token collision checks."""
+        mosaic_id = "plan-request123"
+        collision_id = f"{mosaic_id}-1"
+        mosaic = self._entry_plan_dict(
+            plan_id=mosaic_id,
+            target="Mosaic",
+            pointings=[
+                {"ra_hours": 5.0, "dec_deg": 10.0},
+                {"ra_hours": 5.5, "dec_deg": 10.5},
+            ],
+            light_frames=[
+                {"filter_name": "L", "exposure_time_seconds": 60.0, "total_count": 1}
+            ],
+        )
+        collision = self._entry_plan_dict(plan_id=collision_id, target="Collision")
+        row = {
+            "image_type": "LIGHT",
+            "file_path": (
+                rf"C:\landing\Mosaic _{collision_id}_\2026-10-22"
+                r"\LIGHT\frame.fits.fz"
+            ),
+            "duration": "60.0",
+            "filter_name": "L",
+            "exposure_start_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            project = base / "project"
+            project.mkdir()
+            mosaic_path = base / "mosaic.json"
+            collision_path = base / "collision.json"
+            mosaic_path.write_text(json.dumps(mosaic), encoding="utf-8")
+            collision_path.write_text(json.dumps(collision), encoding="utf-8")
+            result, api_post = await self._load_list_with_inventory(
+                [
+                    {
+                        "plan": str(mosaic_path),
+                        "action": "light",
+                        "pointing_index": 1,
+                        "mode": "remaining",
+                    },
+                    {
+                        "plan": str(collision_path),
+                        "action": "dark",
+                        "mode": "full",
+                    },
+                ],
+                project_dir=project,
+                rows=[row],
+            )
+
+        self.assertIn("request[0]: `light` pointing 1 — 1 frame(s) to acquire", result)
+        self.assertIn("request[1]:", result)
+        self.assertIn("Sequence loaded (2 of 2 step(s))", result)
+        api_post.assert_awaited_once()
+
+    async def test_inventory_failure_fails_remaining_but_not_full_mode(self):
+        """Only acquisition decisions require a complete project inventory."""
+        complete_row = {
+            "image_type": "LIGHT",
+            "file_path": r"C:\landing\M31 _plan-test123_\2026-10-22\LIGHT\frame.fits",
+            "duration": "60.0",
+            "filter_name": "L",
+            "exposure_start_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        with patch(
+            "nina_planner.tools.sequence.plan_utils.load_plan_token_inventory",
+            AsyncMock(side_effect=OSError("project scan failed")),
+        ):
+            remaining, remaining_post = await self._load_entry(
+                "light",
+                request={"mode": "remaining"},
+                metadata=[complete_row],
+            )
+        self.assertIsInstance(remaining, ValueError)
+        self.assertIn("Cannot compute remaining frames", str(remaining))
+        remaining_post.assert_not_awaited()
+
+        with patch(
+            "nina_planner.tools.sequence.plan_utils.load_plan_token_inventory",
+            AsyncMock(side_effect=OSError("project scan failed")),
+        ):
+            full, full_post = await self._load_entry(
+                "light",
+                request={"mode": "full"},
+                metadata=[complete_row],
+            )
+        self.assertNotIsInstance(full, Exception, full)
+        self.assertNotIn("already complete", full)
+        self.assertIn("Sequence loaded", full)
+        full_post.assert_awaited_once()
 
     async def test_load_sequence_list_composes_one_sequence(self):
         """One request list composes one Start/Target/End sequence.

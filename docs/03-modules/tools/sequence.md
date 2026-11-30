@@ -13,7 +13,7 @@
 - **Purpose:** Provides four `@mcp.tool()` endpoints (`load_sequence`, `stop_sequence`, `start_sequence`, `get_sequence_state`) and three private helpers (`_full_mode_note`, `_require_sequencer_plus`, `_load_many`, plus five nested closures inside `_load_many`) that compose whole-night N.I.N.A. Advanced Sequences from declarative `SequenceRequest` items, enforce all hardware/plugin/attribution/park guardrails at load time, load the compiled JSON AST into N.I.N.A. in a single POST, start/stop sequence execution with state-polling barriers, and project sequencer state into a compact summary.
 - **Core Design Invariants:**
   1. **Unified Multi-Step Composition & Empty-List Park:** `load_sequence(request=[...])` composes an entire night's steps (`light`, `dark`, `bias`, `flat`) into one N.I.N.A. sequence with a single Start area, a Target area holding each step's containers in list order, and a closing End area that always runs a bounded 3-minute "On Safe" wait, parks the mount, and warms the camera. An empty request list (`load_sequence()` or `load_sequence([])`) is the canonical **park/teardown sequence**: an empty Target area plus that closing End area.
-  2. **Per-Call Memoized Context (`_load_many`):** `ObservatoryProfile`, `ObservatoryEquipment`, `ImageMetaData.csv` rows, and the UTC reference clock (`now`) are fetched lazily at most once per `load_sequence` call and shared across every `SequenceRequest` in the list (`lines 189-218`).
+  2. **Per-Call Shared Context (`_load_many`):** All request plans are loaded first and one collision-aware inventory is built from those plans plus the project. The inventory, `ObservatoryProfile`, `ObservatoryEquipment`, `ImageMetaData.csv` rows, and UTC reference clock (`now`) are reused across the request list; an empty list stays inventory-free and loads the park sequence.
   3. **Indexed Error Attribution (`request[i]: ...`):** Every validation or plan-file error during step processing is prefixed with its 0-based request index (`f"request[{i}]: {e}"`, `lines 62, 372`) so the caller knows immediately which entry failed.
   4. **Late Park & Plugin Guards (`lines 380-399`):** `plan_utils.require_parkable(eq)` and `_require_sequencer_plus()` run only when at least one non-empty payload is actually going to be POSTed (or when `requests` is the empty `[]` park list). A list whose steps are all already complete in `remaining` mode returns `"Nothing to load..."` without touching N.I.N.A.'s sequencer or failing on park/plugin checks.
 - **Inbound Callers:**
@@ -95,6 +95,7 @@ async def _full_mode_note(
     pointing_index: int,
     total: int,
     now: datetime,
+    inventory: dict[str, int] | None = None,
 ) -> str:
 ```
 - **Decorators:** None (private async helper).
@@ -111,10 +112,11 @@ async def _full_mode_note(
 
 #### 4. Step-by-Step Internal Logic
 1. **Lines 86–87:** If `group != "light"`, returns `""` immediately (calibration frames are pool-credited across plans and would read "already complete" on nearly every plan).
-2. **Lines 88–95:** Inside `try ... except Exception:`, awaits `rows = await metadata.read_metadata("light")` (`line 90`, scanning only light rows). If any exception occurs (e.g., unmounted drive, missing root, malformed CSV), returns `""` (`lines 94-95`) so a courtesy warning never aborts a `mode="full"` load.
-3. **Lines 99–105:** Computes `progress = plan_progress(plan, rows, pointing_index=pointing_index, **plan_utils.quality_kwargs(plan), now=now)`.
-4. **Lines 106–107:** If `any(item["remaining_count"] > 0 for item in progress[group])`, returns `""`.
-5. **Lines 108–113:** Otherwise (all light groups have `remaining_count == 0`), returns the formatted `" ⚠️ already complete ..."` warning string.
+2. If no project inventory could be read, returns `""`; the helper never falls back to a current-plan-only inventory for a completion claim.
+3. Inside `try ... except Exception:`, awaits `rows = await metadata.read_metadata("light")` (`line 90`, scanning only light rows). If any exception occurs (e.g., unmounted drive, missing root, malformed CSV), returns `""` so a courtesy warning never aborts a `mode="full"` load.
+4. Computes `progress = plan_progress(plan, rows, pointing_index=pointing_index, **plan_utils.quality_kwargs(plan), now=now, inventory=inventory)`.
+5. If `any(item["remaining_count"] > 0 for item in progress[group])`, returns `""`.
+6. Otherwise (all light groups have `remaining_count == 0`), returns the formatted `" ⚠️ already complete ..."` warning string.
 
 #### 5. Side Effects & I/O
 - Reads `ImageMetaData.csv` (filtered to `"light"`) via `metadata.read_metadata("light")` (`line 90`), which also queries `get_site_profile()` to resolve the imaging root.
@@ -165,7 +167,9 @@ async def _require_sequencer_plus() -> None:
 ### 2.4 `_load_many` (`nina_planner/tools/sequence.py:176-416`)
 
 #### 1. Purpose & Architectural Role
-Core multi-step sequence compiler, validator, and loader called by `load_sequence` (`line 63`). Validates each `SequenceRequest` in order, lazily fetches and caches `profile`, `equipment`, `rows` (`ImageMetaData.csv`), and `now` across all steps, computes remaining frames (or full-mode warnings), builds per-step target container payloads (`target_payload_lights`, `target_payload_darks`, `target_payload_flats`), enforces `require_parkable` and `_require_sequencer_plus` when a sequence will actually be sent, wraps the payloads in a full sequence AST via `build_sequence_many(eq, payloads)`, and POSTs the sequence to N.I.N.A. via `client.load_sequence_payload`.
+Core multi-step sequence compiler, validator, and loader called by `load_sequence` (`line 63`). Loads every named request plan with indexed file errors, builds one project-plus-request token inventory, then reuses it for all remaining-mode counts and `_full_mode_note`. It lazily fetches and caches `profile`, `equipment`, `rows` (`ImageMetaData.csv`), and `now` across steps, builds per-step target payloads, enforces `require_parkable` and `_require_sequencer_plus` when a sequence will actually be sent, wraps the payloads in a full sequence AST, and POSTs the sequence to N.I.N.A.
+
+Remaining mode fails closed if project inventory discovery fails, because a partial inventory could falsely report a plan complete. Full-mode notes are best-effort: if inventory discovery fails the sequence still loads but omits the advisory. Every loaded request plan participates, including external plans without scanning their parent directories; an empty request performs the existing park operation without requiring inventory.
 
 #### 2. Signature, Decorators & Inputs
 ```python
@@ -217,32 +221,33 @@ flowchart TD
     V --> W["Append loaded summary (steps or park)\nReturn '\\n'.join(lines) (lines 401-416)"]
 ```
 
-1. **Lines 189–218 (Per-Call Lazy Memoization Closures):** Initializes `state: dict[str, Any] = {}` (`line 189`) and defines four closures that populate `state` on first call:
+1. Loads each requested plan before step processing, preserving `request[i]: ...` errors, then calls `plan_utils.load_plan_token_inventory(extra_plans=all_loaded_plans)` once. If any request uses remaining mode, inventory discovery failure raises instead of allowing a current-plan-only acquisition decision; if all requests are full mode, failure only suppresses the advisory inventory.
+2. **Per-Call Lazy Memoization Closures:** Initializes `state: dict[str, Any] = {}` and defines four closures that populate `state` on first call:
    - `async def profile() -> ObservatoryProfile` (`lines 191-194`): Calls `await equipment_tools.get_site_profile()`.
    - `async def equipment() -> ObservatoryEquipment` (`lines 196-201`): Calls `await equipment_tools._get_site_equipment_status(await profile())`.
    - `async def rows() -> list[dict[str, Any]]` (`lines 203-212`): Calls `await metadata.read_metadata()`, wrapping `RuntimeError` or `FileNotFoundError` into `ValueError(f"Cannot compute remaining frames: {e}. Pass mode='full' to load the whole plan regardless.") from e`.
    - `async def now() -> datetime` (`lines 214-218`): Captures `datetime.now(UTC).replace(microsecond=0)` once so every step shares a single clock anchor.
-2. **Lines 220–360 (Inner `async def step(request: SequenceRequest)`):**
+3. **Inner `async def step(request: SequenceRequest, plan: ObservationPlan | None)`:**
    - **Lines 221–229:** Sets `action = request.action`, `group = action`, and `label = f"`{action}` ({request.variant})"` (or `f"`{action}`"` when `variant` is `None`).
-   - **Lines 230–235:** Verifies `request.plan is not None` (raising `ValueError` if missing) and loads the plan via `plan = await plan_utils.load_plan(request.plan)` (`line 235`).
+    - Verifies `request.plan is not None` (raising `ValueError` if missing); the corresponding plan is already loaded before the step loop.
    - **Lines 240–250:** Rejects `request.pointing_index is not None` when `action != "light"` with a `ValueError` (`lines 240-246`) because calibration is plan-level. Sets `pointing_index = request.pointing_index if request.pointing_index is not None else 1` (`lines 247-249`) and `where = f" pointing {pointing_index}" if action == "light" else ""` (`line 250`).
    - **Lines 251–256:** Fetches `site_profile = await profile()`, validates filters via `await plan_utils.validate_filters(plan, site_profile)` (`line 252`), validates PA via `plan_utils.validate_position_angle(plan, site_profile)` (`line 253`), checks `plan_utils.check_pointing_index(plan, pointing_index)` if `action == "light"` (`lines 254-255`), and fetches `eq = await equipment()` (`line 256`).
    - **Lines 264–274 (Hardware Capability Gates):**
      - If `action in ("dark", "bias")`, runs `validate_dark_variant(request.variant or "wheel", eq, site_profile)` (`lines 264-265`) *before* reading `rows()` so an unsupported variant fails immediately even when remaining count is 0 or the imaging root is offline.
      - If `action == "light"`, runs `plan_utils.require_light_capabilities(site_profile)` (`lines 273-274`) to ensure plate solver, guider, and focuser are configured.
    - **Lines 276–314 (`mode == "remaining"`):**
-     - Computes `progress = plan_progress(plan, await rows(), pointing_index=pointing_index, **plan_utils.quality_kwargs(plan), now=await now())` (`lines 277-283`) and extracts `items = progress[group]` (`line 284`).
+      - Computes `progress = plan_progress(plan, await rows(), pointing_index=pointing_index, **plan_utils.quality_kwargs(plan), now=await now(), inventory=inventory)` and extracts `items = progress[group]`.
      - If `all(item["remaining_count"] == 0 for item in items)` (`line 285`), sums `total = sum(item["total_count"] for item in items)` (`line 286`) and evaluates `verdicts = [group_verdict(item) for item in items]` (`line 291`).
      - If `"expired_with_deficit" in verdicts` (`line 292`), sums `expired_deficit` across expired items (`lines 295-299`) and returns `[], f"{label}{where} — calibration window EXPIRED with {expired_deficit} frame(s) short of {total} total. Nothing to load: no frame shot now could be credited. Raise the plan's calibration_window_days or write a new plan to reopen the window."` (`lines 300-306`).
      - Otherwise returns `[], f"{label}{where} is complete — {total} of {total} frames already acquired; nothing to load."` (`lines 307-310`).
      - If frames remain, sets `note = f"{sum(item['remaining_count'] for item in items)} frame(s) to acquire"` (`lines 311-313`) and rewrites the plan with remaining counts via `plan = plan_with_remaining(plan, progress)` (`line 314`).
    - **Lines 315–330 (`mode == "full"` or invalid mode):**
-     - If `request.mode == "full"`, sums `total = sum(f.total_count for f in frames)` (`line 323`) and sets `note = f"{total} frame(s), mode=full" + await _full_mode_note(plan, group, pointing_index, total, await now())` (`lines 324-326`).
+      - If `request.mode == "full"`, sums `total = sum(f.total_count for f in frames)` and passes the same operation inventory to `_full_mode_note`; an inventory or metadata failure can only omit this advisory.
      - Otherwise raises `ValueError(f"Unsupported mode: {request.mode} (use 'remaining' or 'full')")` (`lines 328-330`).
    - **Lines 332–338 (`$$TARGETNAME$$` Attribution Gate):** If `action == "light"` and `"$$TARGETNAME$$" not in (site_profile.file_pattern or "")`, raises `ValueError("N.I.N.A. FilePattern must contain $$TARGETNAME$$ for light-frame plan attribution.")`.
    - **Lines 340–360 (Payload Compilation):** Dispatches to `target_payload_lights` (`lines 340-343`), `target_payload_darks(..., bias=True, variant=request.variant or "wheel")` (`lines 344-351`), `target_payload_darks(..., variant=request.variant or "wheel")` (`lines 352-355`), or `target_payload_flats(..., dusk=request.variant == "dusk")` (`lines 356-359`), returning `payload, f"{label}{where} — {note}"` (`line 360`).
-3. **Lines 362–375 (Step Execution Loop):** Iterates `for i, request in enumerate(requests):`, calling `await step(request)`. Catches `(ValueError, OSError) as e` and re-raises `ValueError(f"request[{i}]: {e}") from e` (`lines 367-372`). Appends `payload` to `payloads` and `f"request[{i}]: {note}"` to `lines`.
-4. **Lines 376–416 (Final Guards, Sequence Assembly & POST):**
+4. Iterates `for i, (request, plan) in enumerate(zip(requests, loaded_plans, strict=True))`, calling `await step(request, plan)`. Validation errors retain their `request[i]: ...` prefix. Appends each payload and note.
+5. **Final Guards, Sequence Assembly & POST:**
    - Appends `""` to `lines` if `requests` is non-empty (`lines 376-377`).
    - If `any(payloads) or not requests` (`line 380`):
      - Awaits `eq = await equipment()` and enforces `plan_utils.require_parkable(eq)` (`lines 388-389`).

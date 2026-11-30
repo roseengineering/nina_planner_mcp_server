@@ -158,6 +158,116 @@ class PurgeBase(ArchiveBase):
         return plan
 
 
+class PurgeInventoryContextTest(PurgeBase):
+    """Purge applies and reliably scopes its collision-aware token inventory."""
+
+    def _seed_collision(self):
+        mosaic_id = "plan-purge123"
+        collision_id = f"{mosaic_id}-1"
+        mosaic = _plan(
+            plan_id=mosaic_id,
+            target="Mosaic",
+            pointings=[
+                {"ra_hours": 0.71, "dec_deg": 41.27},
+                {"ra_hours": 0.72, "dec_deg": 41.28},
+            ],
+            light_frames=[
+                {"filter_name": "L", "exposure_time_seconds": 60.0, "total_count": 1}
+            ],
+        )
+        collision = _plan(plan_id=collision_id, target="Collision")
+        self.write_plan(mosaic, "mosaic.json")
+        self.write_plan(collision, "collision.json")
+        path = self.root / f"Mosaic _{collision_id}_" / "2026-09-20" / "LIGHT"
+        path.mkdir(parents=True)
+        frame = path / "ambiguous.fits.fz"
+        frame.write_bytes(b"ambiguous")
+        self.write_metadata(
+            "LIGHT",
+            [
+                {
+                    "ImageType": "LIGHT",
+                    "FilePath": str(frame),
+                    "FilterName": "L",
+                    "Duration": "60.0",
+                    "ExposureStartUTC": "2026-09-21T01:00:00Z",
+                }
+            ],
+        )
+        return mosaic_id, collision_id
+
+    def test_collision_inventory_is_used_and_context_resets_after_success(self):
+        """Both colliding plans see the shared inventory without owning token."""
+        mosaic_id, collision_id = self._seed_collision()
+        selected_by_plan: dict[str, list[dict]] = {}
+        inventories: list[dict[str, int] | None] = []
+        real_select = archive_mod._select_frames
+
+        def inspect_selection(plan, rows, now):
+            inventories.append(archive_mod._TOKEN_INVENTORY.get())
+            selected = real_select(plan, rows, now)
+            selected_by_plan[plan._base_plan_id()] = selected["light"]
+            return selected
+
+        with mock.patch.object(
+            purge_mod, "_select_frames", side_effect=inspect_selection
+        ):
+            self.run_purge()
+
+        expected = {mosaic_id: 2, collision_id: 1}
+        self.assertEqual(inventories, [expected, expected])
+        self.assertEqual(selected_by_plan[mosaic_id], [])
+        self.assertEqual(selected_by_plan[collision_id], [])
+        self.assertIsNone(archive_mod._TOKEN_INVENTORY.get())
+
+    def test_context_resets_when_frame_selection_raises(self):
+        """The archive ContextVar is restored even when selection raises."""
+        self._seed_collision()
+        with mock.patch.object(
+            purge_mod, "_select_frames", side_effect=RuntimeError("selection failed")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "selection failed"):
+                self.run_purge()
+        self.assertIsNone(archive_mod._TOKEN_INVENTORY.get())
+
+
+class PurgeDuplicateMetadataTest(PurgeBase):
+    """Duplicate CSV occurrences must not release an incomplete archive."""
+
+    def test_duplicate_paths_do_not_make_purge_treat_plan_as_complete(self):
+        """Purge rechecks unique captures instead of trusting row occurrences."""
+        plan = _plan(
+            light_frames=[
+                {"filter_name": "L", "exposure_time_seconds": 60.0, "total_count": 1}
+            ],
+            flat_frames=[{"filter_name": "L", "total_count": 1}],
+            dark_frames=[{"exposure_time_seconds": 60.0, "total_count": 2}],
+            bias_frames=[{"total_count": 1}],
+        )
+        self.seed_full(
+            plan=plan, light_count=1, flat_count=1, dark_count=1, bias_count=1
+        )
+        dark_row = self.csv_rows()["DARK"][0]
+        self.write_metadata("DARK", [dark_row, dict(dark_row)])
+        self.assertEqual(self.run_archive("--all"), 0)
+
+        # Model a v2 archive receipt claiming natural completion, so purge's
+        # independent live-progress recheck must catch the duplicate-count bug.
+        folder = archive_mod._folder_name(self.proj / "m31.json", plan)
+        manifest_path = self.dest / folder / archive_mod._MANIFEST_NAME
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["complete"] = True
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+        code, out, _err = self.run_purge()
+
+        self.assertEqual(code, 1)
+        self.assertIn("HOLD", out)
+        self.assertIn("archived, incomplete now (DARK 1/2)", out)
+        self.assertNotIn("PRUNE", out)
+        self.assertTrue((self.root / self.token_dir).is_dir())
+
+
 # ------------------------------------------------------------ dry run
 
 
@@ -359,6 +469,25 @@ class PurgeApplyTest(PurgeBase):
 
 class PurgeReleaseTest(PurgeBase):
     """Release rules: what holds a preserved directory and what frees it."""
+
+    def test_invalid_new_archive_integrity_receipt_holds_sources(self):
+        """Purge never releases files from a committed folder with a bad receipt."""
+        self.seed_full()
+        self.assertEqual(self.run_archive(), 0)
+        folder = self.dest / archive_mod._folder_name(self.proj / "m31.json", _plan())
+        manifest_path = folder / archive_mod._MANIFEST_NAME
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["archive_integrity"]["unverified_source_count"] = 1
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+        code, out, err = self.run_purge("--apply")
+
+        self.assertEqual(code, 1)
+        self.assertIn("invalid archive integrity", err)
+        self.assertIn("HOLD", out)
+        self.assertNotIn("PRUNE", out)
+        self.assertEqual(self.root_dirs(), ["M31_plan-abc123_"])
+        self.assertFalse(self.quarantine.exists())
 
     def test_reopened_plan_held_then_released_by_moving_plan_file(self):
         """Archived complete, then frames lost → held; plan file out → prunable."""
@@ -937,6 +1066,113 @@ class PurgeDetailTest(PurgeBase):
         self.assertEqual(len(warnings), 2)
         self.assertTrue(any("unreadable manifest" in w for w in warnings), warnings)
         self.assertTrue(any("no plan_id" in w for w in warnings), warnings)
+
+    def test_read_manifests_accepts_legacy_and_additive_eligibility(self):
+        """Old v2 manifests and v2 manifests with eligibility remain readable."""
+        legacy = self.dest / "legacy"
+        legacy.mkdir(parents=True)
+        (legacy / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "plan_id": "plan-legacy123",
+                    "complete": True,
+                    "files": [{"source": str(self.root / "legacy.fits")}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        current = self.dest / "current"
+        current.mkdir(parents=True)
+        eligibility = {
+            "complete": False,
+            "override_applied": True,
+            "override_flag": "--all",
+            "policy": "shared_calibration_pool",
+            "pointings": [],
+        }
+        current_source = self.root / "current.fits"
+        current_copy = current / "lights" / "current.fits"
+        current_copy.parent.mkdir()
+        current_copy.write_bytes(b"current")
+        archive_integrity = {
+            "status": "verified",
+            "selected_source_count": 1,
+            "copied_source_count": 1,
+            "unverified_source_count": 0,
+        }
+        (current / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "plan_id": "plan-current123",
+                    "complete": False,
+                    "eligibility": eligibility,
+                    "archive_integrity": archive_integrity,
+                    "file_count": 1,
+                    "files": [
+                        {
+                            "type": "LIGHT",
+                            "path": "lights/current.fits",
+                            "source": str(current_source),
+                            "bytes": len(b"current"),
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        by_plan, preserved, warnings = purge_mod._read_manifests(self.dest)
+
+        self.assertEqual(set(by_plan), {"plan-legacy123", "plan-current123"})
+        self.assertNotIn("eligibility", by_plan["plan-legacy123"])
+        self.assertEqual(by_plan["plan-current123"]["eligibility"], eligibility)
+        self.assertEqual(
+            by_plan["plan-current123"]["archive_integrity"], archive_integrity
+        )
+        self.assertEqual(
+            preserved, {str(self.root / "legacy.fits"), str(current_source)}
+        )
+        self.assertEqual(warnings, [])
+
+    def test_read_manifests_ignores_invalid_archive_integrity(self):
+        """A new-format receipt with missing staged files preserves nothing."""
+        invalid = self.dest / "invalid-integrity"
+        invalid.mkdir(parents=True)
+        (invalid / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "plan_id": "plan-invalid123",
+                    "complete": True,
+                    "file_count": 1,
+                    "archive_integrity": {
+                        "status": "verified",
+                        "selected_source_count": 1,
+                        "copied_source_count": 1,
+                        "unverified_source_count": 0,
+                    },
+                    "files": [
+                        {
+                            "type": "DARK",
+                            "path": "darks/missing.fits",
+                            "source": str(self.root / "dark.fits"),
+                            "bytes": 5,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        by_plan, preserved, warnings = purge_mod._read_manifests(self.dest)
+
+        self.assertEqual(by_plan, {})
+        self.assertEqual(preserved, set())
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("invalid archive integrity", warnings[0])
+        self.assertIn("archived file is missing", warnings[0])
 
     def test_classify_tolerates_pathless_rows_and_outside_rejects(self):
         """Pathless rows never reach the outside report; vanished frames hold."""

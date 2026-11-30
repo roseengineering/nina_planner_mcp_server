@@ -8,7 +8,10 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from unittest.mock import patch
 
 from nina_planner.imaging import (
+    _read_imaging_csv_detailed,
     _resolve_image_path,
+    canonical_file_identity,
+    deduplicate_imaging_rows,
     read_imaging_csv,
     windows_to_local,
 )
@@ -95,6 +98,112 @@ class ReadImagingCsvTest(unittest.TestCase):
         rows = read_imaging_csv(root=self.root, image_type="light")
 
         self.assertEqual(len(rows), 2)
+
+    def test_canonical_identity_resolves_equivalent_paths_and_symlinks(self):
+        """Path aliases resolve to one host identity; distinct dirs do not."""
+        first_dir = self.root / "capture"
+        first_dir.mkdir()
+        image = first_dir / "frame.fits"
+        image.write_text("fits")
+        alias_dir = self.root / "alias"
+        alias_dir.symlink_to(first_dir, target_is_directory=True)
+
+        self.assertEqual(
+            canonical_file_identity(str(image)),
+            canonical_file_identity(str(alias_dir / "frame.fits")),
+        )
+        self.assertEqual(
+            canonical_file_identity(str(first_dir / "." / "frame.fits")),
+            canonical_file_identity(str(image)),
+        )
+        other_dir = self.root / "other"
+        other_dir.mkdir()
+        other = other_dir / "frame.fits"
+        other.write_text("fits")
+        self.assertNotEqual(
+            canonical_file_identity(str(image)), canonical_file_identity(str(other))
+        )
+
+    def test_duplicate_rows_collapse_across_csvs_and_types_before_filtering(self):
+        """The type-filtered reader sees cross-CSV duplicate conflicts."""
+        frame = self.root / "shared.fits"
+        frame.write_text("fits")
+        first_dir = self.root / "2026-09-20" / "LIGHT"
+        second_dir = self.root / "2026-09-21" / "DARK"
+        _write_csv(
+            first_dir / "ImageMetaData.csv",
+            ["ImageType", "Duration", "FilterName", "FilePath"],
+            [["LIGHT", "60.0", "LP", str(frame)]],
+        )
+        _write_csv(
+            second_dir / "ImageMetaData.csv",
+            ["ImageType", "Duration", "FilterName", "FilePath"],
+            [["DARK", "60.0", "", str(frame)]],
+        )
+
+        rows = read_imaging_csv(self.root, "light")
+        detailed_rows, dropped, diagnostics = _read_imaging_csv_detailed(
+            self.root, "light", report_dropped=True
+        )
+
+        self.assertEqual(rows, [])
+        self.assertEqual(detailed_rows, [])
+        self.assertEqual(dropped, [])
+        self.assertEqual(len(diagnostics), 1)
+        self.assertIn("image_type", diagnostics[0]["conflicting_fields"])
+        self.assertIn(str(frame), diagnostics[0]["message"])
+
+    def test_identical_duplicate_metadata_collapses_and_conflicts_are_reported(self):
+        """Identical canonical-path rows keep first; matching conflicts exclude."""
+        first = {
+            "image_type": "DARK",
+            "duration": "60.0",
+            "filter_name": "",
+            "exposure_start_utc": "2026-09-20T21:00:00Z",
+            "file_path": str(self.root / "darks" / "frame.fits"),
+        }
+        equivalent = {
+            **first,
+            "duration": "60",
+            "exposure_start_utc": "2026-09-20T21:00:00+00:00",
+            "file_path": str(self.root / "darks" / "." / "frame.fits"),
+        }
+        unique, diagnostics = deduplicate_imaging_rows([first, equivalent])
+        self.assertEqual(unique, [first])
+        self.assertEqual(diagnostics, [])
+
+        conflicting = {**equivalent, "duration": "300.0"}
+        unique, diagnostics = deduplicate_imaging_rows([first, conflicting])
+        self.assertEqual(unique, [])
+        self.assertEqual(diagnostics[0]["conflicting_fields"], ["duration"])
+        self.assertEqual(diagnostics[0]["source_path"], first["file_path"])
+
+    def test_quality_and_plan_token_disagreements_are_conflicts(self):
+        """Quality and parsed ownership metadata are conflict-sensitive."""
+        plan_dir = self.root / "_plan-abc123_"
+        plan_dir.mkdir()
+        image = plan_dir / "frame.fits"
+        image.write_text("fits")
+        other_dir = self.root / "_plan-other123_"
+        other_dir.symlink_to(plan_dir, target_is_directory=True)
+        first = {
+            "image_type": "LIGHT",
+            "duration": "60.0",
+            "hfr": "1.0",
+            "file_path": str(image),
+        }
+        quality_conflict = {**first, "hfr": "2.0"}
+        rows, diagnostics = deduplicate_imaging_rows([first, quality_conflict])
+        self.assertEqual(rows, [])
+        self.assertEqual(diagnostics[0]["conflicting_fields"], ["hfr"])
+
+        token_conflict = {
+            **first,
+            "file_path": str(other_dir / image.name),
+        }
+        rows, diagnostics = deduplicate_imaging_rows([first, token_conflict])
+        self.assertEqual(rows, [])
+        self.assertEqual(diagnostics[0]["conflicting_fields"], ["plan_tokens"])
 
     def test_missing_file_row_dropped(self):
         """A row whose FITS file is gone is dropped; live rows survive."""

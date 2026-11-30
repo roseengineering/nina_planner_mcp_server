@@ -2,7 +2,6 @@
 
 import json
 import os
-import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -15,16 +14,19 @@ from ..app import mcp
 from ..imaging import (
     _prunable_dir,
     _walk_visible,
+    deduplicate_imaging_rows,
 )
 from ..models.frame import FrameStats
 from ..models.plan import ObservationPlan
 from ..models.profile import ObservatoryProfile
 from ..mosaic import grid_size, pane_fov_arcmins, plan_mosaic
 from ..progress import (
+    _calibration_source_counts,
     _light_target_matches,
+    _path_plan_ids,
+    classify_plan_token,
     group_verdict,
     is_junk_row,
-    path_has_id,
     plan_progress,
     progress_verdict,
 )
@@ -210,6 +212,7 @@ async def get_plan_progress(file_path: str) -> dict[str, Any]:
     Returns `plan_id`, `target`, `quality`, `pointing_count`, `complete`, `expired_with_deficit`, `overshot`, `warning`, and `pointings[]` — per pane `pointing_index`, `label`, `plan_id`, `complete`, `status` (`complete` / `incomplete` / `expired_with_deficit`) and `frame_types` — so panes can be acquired sequentially. `complete` is decided from acquired counts and window state, NEVER from `remaining_count == 0` alone: a closed window zeroes remaining under a real deficit, and that case is `expired_with_deficit`, whose fix is a raised window or a new plan, never more shooting. `overshot` (with the light rows' `surplus_count`) marks frames beyond `total_count` — acquired counts are cumulative across runs while the plan total is fixed, so a truncated `mode="full"` re-shoot still reads `complete: true`; treat that as "these frames exist", not "the last run succeeded", and verify the latest run with audit_plans. Read-only.
     """
     plan = await plan_utils.load_plan(file_path)
+    inventory = await plan_utils.load_plan_token_inventory(extra_plans=(plan,))
     rows = await metadata.read_metadata()
     now = datetime.now(UTC).replace(microsecond=0)
 
@@ -220,6 +223,7 @@ async def get_plan_progress(file_path: str) -> dict[str, Any]:
             pointing_index=index,
             **plan_utils.quality_kwargs(plan),
             now=now,
+            inventory=inventory,
         )
 
     entries: list[dict[str, Any]] = []
@@ -351,12 +355,6 @@ _FITS_SUFFIXES = (".fits", ".fits.fz")
 # NEVER_SHOT belongs here: a pointing no light row references is as
 # un-acquired as a partial MISSING_FILES deficit, just wholly so.
 _AUDIT_BROKEN = ("MISSING_FILES", "EXPIRED", "SUSPECT_JUNK", "NEVER_SHOT")
-# A delimited plan-id-looking token inside a recorded path. CONSERVATIVE on
-# purpose — letter-initial, ≥5 chars, contains "-" — so filename fragments
-# like "60.00s", "2026-10-22" or "L" never read as an id. Used only to name
-# ids that no plan claims (audit's unmatched list); plan↔row matching itself
-# goes through progress._light_target_matches, which needs no such filter.
-_PLAN_ID_CANDIDATE_RE = re.compile(r"[_\[(]([A-Za-z][A-Za-z0-9.\-]{2,})[_\])]")
 
 
 def _probe_plan_id(path: Path) -> str | None:
@@ -376,18 +374,23 @@ def _probe_plan_id(path: Path) -> str | None:
     return plan_id if isinstance(plan_id, str) and plan_id else None
 
 
+def _probe_plan_pointing_count(path: Path) -> int:
+    """Best-effort pointing count for exact pane-token checks on broken plans."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 1
+    pointings = data.get("pointings") if isinstance(data, dict) else None
+    return len(pointings) if isinstance(pointings, list) and pointings else 1
+
+
 def _plan_ids_in_path(path: str) -> list[str]:
     """Conservative plan-id candidates in a recorded path, in path order.
 
-    See the regex: the directory's token comes first, filename junk never
-    survives the letter/dash/length filter.
+    The shared progress parser applies the letter/dash/length filter used by
+    calibration source attribution too.
     """
-    out: list[str] = []
-    for match in _PLAN_ID_CANDIDATE_RE.finditer(path):
-        token = match.group(1)
-        if "-" in token and len(token) >= 5 and token not in out:
-            out.append(token)
-    return out
+    return _path_plan_ids(path)
 
 
 async def _load_project_plans(
@@ -478,6 +481,7 @@ def _own_token_rows(
     image_type: str,
     *,
     pointing_index: int,
+    inventory: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """Rows of ``image_type`` whose recorded path carries this plan's token.
 
@@ -485,20 +489,12 @@ def _own_token_rows(
     calibration matchers (type+filter / type+exposure / window), which
     exclude exactly the rows junk detection cares about — a 0.00003s dark
     never matches a 60s plan group, so scanning only matched rows would make
-    junk invisible. Token containment (the same delimited ``_plan-..._``
-    shape attribution uses) plus the row's own image_type is the right
-    scope for "this plan's frame files".
+    junk invisible. Exact delimited-token ownership plus the row's own
+    image_type is the right scope for "this plan's frame files". Duplicate
+    canonical paths collapse, and ambiguous base/pane collisions are unknown.
     """
     type_upper = image_type.upper()
-    if image_type == "light":
-        ids = {
-            plan.effective_plan_id(pointing_index),
-            plan.per_pointing_plan_id(pointing_index),
-        }
-    else:
-        ids = {plan._base_plan_id()}
-        ids.update(plan.effective_plan_id(i) for i in range(1, len(plan.pointings) + 1))
-    tokens = [f"_{pid}_" for pid in ids]
+    rows, _diagnostics = deduplicate_imaging_rows(rows)
     matched: list[dict[str, Any]] = []
     for row in rows:
         if (row.get("image_type") or "").upper() != type_upper:
@@ -506,8 +502,16 @@ def _own_token_rows(
         path = (row.get("file_path") or "").strip()
         if not path:
             continue
-        components = [part for part in path.replace("\\", "/").split("/") if part]
-        if any(tok in comp for tok in tokens for comp in components):
+        if (
+            classify_plan_token(
+                path,
+                plan._base_plan_id(),
+                len(plan.pointings),
+                inventory=inventory,
+                pointing_index=pointing_index if image_type == "light" else None,
+            )
+            == "own_token"
+        ):
             matched.append(row)
     return matched
 
@@ -518,6 +522,7 @@ def _junk_count(
     image_type: str,
     *,
     pointing_index: int,
+    inventory: dict[str, int] | None = None,
 ) -> int:
     """Count degenerate frames among this plan's own token rows.
 
@@ -536,7 +541,11 @@ def _junk_count(
     return sum(
         1
         for row in _own_token_rows(
-            plan, rows, image_type, pointing_index=pointing_index
+            plan,
+            rows,
+            image_type,
+            pointing_index=pointing_index,
+            inventory=inventory,
         )
         if is_junk_row(plan, row, image_type)
     )
@@ -807,12 +816,16 @@ async def audit_plans(
     errors: list[dict[str, Any]] = []
     root: Path | None = None
     rows: list[dict[str, Any]] = []
+    inventory: dict[str, int] = {}
 
     if explicit:
         # Caller named exact files: audit exactly those (even never-shot —
         # that is the point of naming one) and every load failure is an
         # error — no discovery pass gets to soften an explicit request.
         all_loaded, errors = await _load_project_plans(plan_dir, plans)
+        inventory = await plan_utils.load_plan_token_inventory(
+            plan_dir, extra_plans=(plan for _path, plan in all_loaded)
+        )
         audited = all_loaded
         if audited:
             # read_metadata validates the imaging root (_require_root)
@@ -820,6 +833,11 @@ async def audit_plans(
             # surface as zero frames.
             root = await metadata.resolve_imaging_root()
             rows = await metadata.read_metadata()
+            rows, metadata_conflicts = deduplicate_imaging_rows(rows)
+            if metadata_conflicts:
+                client.log_payload(
+                    "MetadataConflicts:", json.dumps(metadata_conflicts, indent=2)
+                )
     elif not plan_utils.plan_files(plan_dir):
         # Nothing to join against: report before touching the imaging root,
         # so an empty project dir stays NINA-free (root: null below).
@@ -835,8 +853,14 @@ async def audit_plans(
         #     reports unparseable files).
         root = await metadata.resolve_imaging_root()
         rows = await metadata.read_metadata()
+        rows, metadata_conflicts = deduplicate_imaging_rows(rows)
+        if metadata_conflicts:
+            client.log_payload(
+                "MetadataConflicts:", json.dumps(metadata_conflicts, indent=2)
+            )
         path_rows = [r for r in rows if (r.get("file_path") or "").strip()]
         all_loaded, load_errors = await _load_project_plans(plan_dir)
+        inventory = await plan_utils.load_plan_token_inventory(plan_dir)
 
         # One pass: which plan (if any) claims each recorded row. Matching
         # reuses progress._light_target_matches, so every token form the
@@ -856,7 +880,9 @@ async def audit_plans(
             ).upper() == "LIGHT":
                 for idx, (_path, plan) in enumerate(all_loaded):
                     if any(
-                        _light_target_matches(plan, row, pointing_index=i)
+                        _light_target_matches(
+                            plan, row, pointing_index=i, inventory=inventory
+                        )
                         for i in range(1, len(plan.pointings) + 1)
                     ):
                         hit = idx
@@ -880,17 +906,28 @@ async def audit_plans(
         # rarely carries an id at all), and a corrupt duplicate whose id a
         # valid twin still serves needs no verdict either.
         failed_ids: set[str] = set()
+        failed_inventory = dict(inventory)
         loadable_ids = {plan._base_plan_id() for _f, plan in all_loaded}
         for err in load_errors:
-            plan_id = _probe_plan_id(plan_dir / err["file"])
+            failed_path = plan_dir / err["file"]
+            plan_id = _probe_plan_id(failed_path)
+            pointing_count = _probe_plan_pointing_count(failed_path)
             if (
                 plan_id
                 and plan_id not in loadable_ids
                 and any(
-                    path_has_id((r.get("file_path") or ""), plan_id) for r in path_rows
+                    classify_plan_token(
+                        (r.get("file_path") or ""),
+                        plan_id,
+                        pointing_count,
+                        inventory={**inventory, plan_id: pointing_count},
+                    )
+                    == "own_token"
+                    for r in path_rows
                 )
             ):
                 failed_ids.add(plan_id)
+                failed_inventory.setdefault(plan_id, pointing_count)
                 errors.append(
                     {
                         "file": err["file"],
@@ -910,10 +947,29 @@ async def audit_plans(
             if (row.get("image_type") or "").upper() != "LIGHT":
                 continue
             path = row.get("file_path") or ""
-            if any(path_has_id(path, fid) for fid in failed_ids):
+            if any(
+                classify_plan_token(
+                    path,
+                    fid,
+                    failed_inventory.get(fid, 1),
+                    inventory=failed_inventory,
+                )
+                == "own_token"
+                for fid in failed_ids
+            ):
                 continue  # already reported as that file's load failure
             candidates = _plan_ids_in_path(path)
-            key = candidates[0] if candidates else None
+            ambiguous = any(
+                classify_plan_token(
+                    path,
+                    plan_id,
+                    count,
+                    inventory=failed_inventory,
+                )
+                == "unknown_source"
+                for plan_id, count in failed_inventory.items()
+            )
+            key = candidates[0] if len(candidates) == 1 and not ambiguous else None
             gaps[key] = gaps.get(key, 0) + 1
         for key, count in gaps.items():
             if key:
@@ -1025,12 +1081,16 @@ async def audit_plans(
         base = plan._base_plan_id()
         multi = len(plan.pointings) > 1
         for i in range(1, len(plan.pointings) + 1):
-            progress = plan_progress(plan, rows, pointing_index=i, now=now)
+            progress = plan_progress(
+                plan, rows, pointing_index=i, now=now, inventory=inventory
+            )
             pointing = i if multi else None
 
             totals = _plan_type_totals(progress, "light")
             light_bad = bad_files.get((base, pointing), 0)
-            junk = _junk_count(plan, rows, "light", pointing_index=i)
+            junk = _junk_count(
+                plan, rows, "light", pointing_index=i, inventory=inventory
+            )
             row = _audit_row(
                 plan=plan,
                 image_type="light",
@@ -1053,15 +1113,39 @@ async def audit_plans(
         # of that type, which is what separates a pool credit from a plan
         # that shot its own calibration.
         if len(plan.pointings) >= 1:
-            progress = plan_progress(plan, rows, pointing_index=1, now=now)
+            progress = plan_progress(
+                plan, rows, pointing_index=1, now=now, inventory=inventory
+            )
             for image_type in ("flat", "dark", "bias"):
                 if image_type not in wanted:
                     continue
                 totals = _plan_type_totals(progress, image_type)
-                own_rows = len(
-                    _own_token_rows(plan, rows, image_type, pointing_index=1)
+                source_counts = _calibration_source_counts(
+                    plan,
+                    rows,
+                    image_type,
+                    pointing_index=1,
+                    now=now,
+                    inventory=inventory,
                 )
-                junk = _junk_count(plan, rows, image_type, pointing_index=1)
+                source_attributed = sum(sum(group.values()) for group in source_counts)
+                if source_attributed != totals["attributed"]:
+                    raise RuntimeError(
+                        f"{image_type} source counts ({source_attributed}) do not "
+                        f"match progress attribution ({totals['attributed']})"
+                    )
+                own_rows = len(
+                    _own_token_rows(
+                        plan,
+                        rows,
+                        image_type,
+                        pointing_index=1,
+                        inventory=inventory,
+                    )
+                )
+                junk = _junk_count(
+                    plan, rows, image_type, pointing_index=1, inventory=inventory
+                )
                 row = _audit_row(
                     plan=plan,
                     image_type=image_type,

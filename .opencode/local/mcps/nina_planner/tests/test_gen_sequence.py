@@ -25,7 +25,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from nina_planner.models.camera import CameraDevice
 from nina_planner.models.mount import MountDevice
@@ -315,6 +315,91 @@ class GenSequenceScriptTest(unittest.TestCase):
         self.assertIn("already complete", err)
         # The warning never blocks the build itself.
         self.assertIn("Wait For Object", out)
+
+    def test_project_collision_protects_external_plan_in_both_modes(self):
+        """Project and explicit external plans share one collision inventory."""
+        mosaic_id = "plan-generator123"
+        collision_id = f"{mosaic_id}-1"
+        mosaic = {
+            **PLAN_DATA,
+            "plan_id": mosaic_id,
+            "target": "Mosaic",
+            "pointings": [
+                {"ra_hours": 5.0, "dec_deg": 10.0},
+                {"ra_hours": 5.5, "dec_deg": 10.5},
+            ],
+            "light_frames": [
+                {"filter_name": "L", "exposure_time_seconds": 60.0, "total_count": 1}
+            ],
+        }
+        collision = {
+            **PLAN_DATA,
+            "plan_id": collision_id,
+            "target": "Collision",
+            "pointings": [{"ra_hours": 6.0, "dec_deg": 11.0}],
+        }
+        row = {
+            "image_type": "LIGHT",
+            "file_path": (
+                rf"C:\landing\Mosaic _{collision_id}_\2026-10-22"
+                r"\LIGHT\frame.fits.fz"
+            ),
+            "duration": "60.0",
+            "filter_name": "L",
+            "exposure_start_utc": "2026-10-22T00:00:00Z",
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            project = base / "project"
+            project.mkdir()
+            external_plan = base / "mosaic.json"
+            external_plan.write_text(json.dumps(mosaic), encoding="utf-8")
+            (project / "unselected-collision.json").write_text(
+                json.dumps(collision), encoding="utf-8"
+            )
+
+            async def attributed_rows(image_type: str | None = None):
+                return [row]
+
+            with (
+                patch("nina_planner.config.PROJECT_DIR", project),
+                patch.object(self.script.metadata, "read_metadata", attributed_rows),
+            ):
+                remaining = self._run(str(external_plan), "--mode", "remaining")
+                full = self._run(str(external_plan), "--mode", "full")
+
+        remaining_code, remaining_out, remaining_err = remaining
+        self.assertEqual(remaining_code, 0)
+        self.assertIn("Wait For Object", remaining_out)
+        self.assertIn("1 frame(s) to acquire", remaining_err)
+
+        full_code, full_out, full_err = full
+        self.assertEqual(full_code, 0)
+        self.assertTrue(json.loads(full_out))
+        self.assertNotIn("already complete", full_err)
+
+    def test_inventory_failure_blocks_remaining_but_full_still_generates(self):
+        """An unreadable project inventory is fatal only to remaining counts."""
+        with patch.object(
+            self.script.plan_utils,
+            "load_plan_token_inventory",
+            AsyncMock(side_effect=OSError("project scan failed")),
+        ):
+            remaining = self._run(str(self.plan), "--mode", "remaining")
+        self.assertEqual(remaining[0], 1)
+        self.assertEqual(remaining[1], "")
+        self.assertIn("cannot compute remaining frames", remaining[2])
+
+        with patch.object(
+            self.script.plan_utils,
+            "load_plan_token_inventory",
+            AsyncMock(side_effect=OSError("project scan failed")),
+        ):
+            full = self._run(str(self.plan), "--mode", "full")
+        self.assertEqual(full[0], 0)
+        self.assertTrue(json.loads(full[1]))
+        self.assertNotIn("already complete", full[2])
 
     def test_pointing_index_out_of_range_exits_1(self):
         """A --pointing-index beyond the plan's pointings exits 1."""

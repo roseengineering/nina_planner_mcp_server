@@ -190,6 +190,40 @@ class AuditBase(unittest.IsolatedAsyncioTestCase):
 class AuditTest(AuditBase):
     """Verdicts from audit_plans: status rows, left_to_do, and totals."""
 
+    async def test_explicit_audit_uses_unselected_project_collision(self):
+        """The selected mosaic is audited alone, but project plans resolve IDs."""
+        mosaic_id = "plan-audit123"
+        collision_id = f"{mosaic_id}-1"
+        mosaic = _plan(
+            plan_id=mosaic_id,
+            target="Mosaic",
+            pointings=[
+                {"ra_hours": 0.71, "dec_deg": 41.27},
+                {"ra_hours": 0.72, "dec_deg": 41.28},
+            ],
+            light_frames=[
+                {"filter_name": "LP", "exposure_time_seconds": 60.0, "total_count": 1}
+            ],
+        )
+        selected_path = self.proj.parent / "selected-external.json"
+        selected_path.write_text(mosaic.model_dump_json(indent=2), encoding="utf-8")
+        self.write_plan(
+            _plan(plan_id=collision_id, target="Collision"), "unselected.json"
+        )
+        self.rows = [_row(target=f"_{collision_id}_")]
+
+        result = await self.audit(
+            plans=[str(selected_path)],
+            project_dir=str(self.proj),
+            types=["light"],
+            include_orphans=False,
+        )
+
+        self.assertEqual({row["plan_id"] for row in result["rows"]}, {mosaic_id})
+        self.assertEqual(len(result["rows"]), 2)
+        self.assertTrue(all(row["attributed"] == 0 for row in result["rows"]))
+        self.assertTrue(all(row["status"] == "NEVER_SHOT" for row in result["rows"]))
+
     async def test_all_synced_is_all_saved(self):
         """A fully synced capture set audits as all_saved with OK rows."""
         self.seed_full()
@@ -211,6 +245,106 @@ class AuditTest(AuditBase):
         self.assertNotIn("label", dark)  # calib rows are plan-level: no label
         self.assertEqual(dark["own_rows"], 10)  # this plan shot its own darks
         self.assertEqual(res["totals"]["attributed"], 50)
+
+    async def test_duplicate_metadata_rows_do_not_inflate_progress_or_ownership(self):
+        """An identical repeated path contributes once to counts and own_rows."""
+        self.seed_full()
+        dark = next(row for row in self.rows if row["image_type"] == "DARK")
+        self.rows.append(dict(dark))
+
+        res = await self.audit(project_dir=str(self.proj))
+
+        self.assertEqual(self.row_by(res, "dark")["attributed"], 10)
+        self.assertEqual(self.row_by(res, "dark")["own_rows"], 10)
+        self.assertEqual(res["totals"]["attributed"], 50)
+
+    async def test_conflicting_duplicate_metadata_is_excluded_from_audit(self):
+        """Conflicting rows for one source path are not counted as owned or matched."""
+        self.seed_full(skip={"dark"})
+        dark = _row(
+            image_type="DARK",
+            target="_plan-abc123_",
+            duration="60.0",
+        )
+        self.rows += [dark, {**dark, "duration": "300.0"}]
+
+        res = await self.audit(project_dir=str(self.proj))
+        audited = self.row_by(res, "dark")
+
+        self.assertEqual(audited["attributed"], 0)
+        self.assertEqual(audited["own_rows"], 0)
+        self.assertEqual(audited["remaining"], 10)
+
+    async def test_hyphenated_extension_is_not_a_plan_reference(self):
+        """A longer delimited ID does not get claimed by its base plan."""
+        self.seed_full()
+        self.rows += [_row(target="M31 _plan-abc123-extra_")]
+
+        res = await self.audit(project_dir=str(self.proj))
+
+        self.assertEqual(self.row_by(res, "light")["attributed"], 20)
+        self.assertIn("plan-abc123-extra", {item["plan_id"] for item in res["errors"]})
+
+    async def test_malformed_pane_reference_is_reported_as_unknown(self):
+        """Invalid pane suffixes are not promoted to a plan owner in audit."""
+        self.seed_full()
+        self.rows += [_row(target="M31 _plan-abc123-0_")]
+
+        res = await self.audit(project_dir=str(self.proj))
+
+        unknown_gaps = [item for item in res["errors"] if item["plan_id"] is None]
+        self.assertEqual(len(unknown_gaps), 1)
+        self.assertIn("1 light frames", unknown_gaps[0]["reason"])
+
+    async def test_loaded_pane_base_collision_is_unknown_ownership(self):
+        """Ambiguous pane/base calibration tokens pool-credit but are not own."""
+        mosaic = _plan(
+            plan_id="plan-mosaic123",
+            pointings=[
+                {"ra_hours": 0.71, "dec_deg": 41.27},
+                {"ra_hours": 0.72, "dec_deg": 41.28},
+            ],
+        )
+        collision = _plan(plan_id="plan-mosaic123-1", target="M30")
+        self.write_plan(mosaic, name="mosaic.json")
+        self.write_plan(collision, name="collision.json")
+        self.rows = [_row(target="M31 _plan-mosaic123-2_")]
+        self.rows += [
+            _row(
+                image_type="FLAT",
+                target="_plan-mosaic123-1_",
+                filter_name="LP",
+            )
+            for _ in range(10)
+        ]
+        self.rows += [
+            _row(
+                image_type="DARK",
+                target="_plan-mosaic123-1_",
+                filter_name=None,
+                duration="60.0",
+            )
+            for _ in range(10)
+        ]
+        self.rows += [
+            _row(
+                image_type="BIAS",
+                target="_plan-mosaic123-1_",
+                filter_name=None,
+            )
+            for _ in range(10)
+        ]
+
+        res = await self.audit(project_dir=str(self.proj))
+
+        flats = next(
+            row
+            for row in res["rows"]
+            if row["plan_id"] == "plan-mosaic123" and row["type"] == "flat"
+        )
+        self.assertEqual(flats["attributed"], 10)
+        self.assertEqual(flats["own_rows"], 0)
+        self.assertEqual(flats["status"], "POOL_CREDITED")
 
     async def test_missing_files_reported_as_left_to_do(self):
         # CSV and disk agree on 15 of 20 — frames are genuinely absent.
@@ -349,6 +483,22 @@ class AuditTest(AuditBase):
         self.assertIn("load_sequence dark", res["left_to_do"][0]["action"])
         self.assertFalse(res["all_saved"])
 
+    async def test_pathless_calibration_rows_do_not_count_as_acquired(self):
+        """Audit progress rejects dark rows that cannot be selected for copying."""
+        self.seed_full(skip={"dark"})
+        self.rows += [
+            _row(image_type="DARK", target=None, duration="60.0") for _ in range(10)
+        ]
+
+        res = await self.audit(project_dir=str(self.proj))
+
+        dark = self.row_by(res, "dark")
+        self.assertEqual(dark["attributed"], 0)
+        self.assertEqual(dark["remaining"], 10)
+        self.assertEqual(dark["own_rows"], 0)
+        self.assertEqual(dark["status"], "MISSING_FILES")
+        self.assertFalse(res["all_saved"])
+
     async def test_own_dark_rows_counted_separately_from_pooled(self):
         # The middle case the two tests above leave open: 4 of our own darks
         # recorded under our own token, 6 pooled from another plan. own_rows
@@ -387,7 +537,12 @@ class AuditTest(AuditBase):
         now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         self.seed_full(exposure_start=old, skip={"dark"})
         self.rows += [
-            _row(image_type="DARK", target=None, exposure_start=now) for _ in range(10)
+            _row(
+                image_type="DARK",
+                target="Calibration pool",
+                exposure_start=now,
+            )
+            for _ in range(10)
         ]
 
         res = await self.audit(project_dir=str(self.proj))

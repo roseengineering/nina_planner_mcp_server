@@ -2,26 +2,33 @@
 
 The counting rules live here so ``load_sequence`` (remaining mode),
 ``get_plan_progress`` and ``audit_plans`` all agree on what "acquired"
-means: rows are attributed to a plan by the ``_<plan_id>_`` token in their
-path, and a group's verdict distinguishes genuinely complete from a
-calibration window that expired with frames still missing.
+means: rows are allocated by unique canonical source path, lights use exact
+delimited plan/pointing tokens, and calibration remains eligible from a shared
+pool. A group's verdict distinguishes complete from a window that expired
+with frames still missing.
 """
 
 from __future__ import annotations
 
+import logging
 import math
+import re
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
+from .imaging import canonical_file_identity, deduplicate_imaging_rows
 from .models.plan import ObservationPlan
 from .nina_utils import to_local_display
 
 __all__ = [
+    "classify_plan_token",
     "filter_metadata_rows",
     "group_verdict",
     "is_junk_row",
     "path_has_id",
     "plan_progress",
+    "plan_token_inventory",
     "plan_with_remaining",
     "progress_verdict",
 ]
@@ -29,6 +36,23 @@ __all__ = [
 # The three answers to "is this exposure group / pointing satisfied?", see
 # group_verdict.
 Verdict = Literal["complete", "incomplete", "expired_with_deficit"]
+CalibrationSource = Literal["own_token", "shared_pool", "unknown_source"]
+_PLAN_TOKEN_RE = re.compile(
+    r"_([A-Za-z0-9][A-Za-z0-9.\-]*)_"
+    r"|\[([A-Za-z0-9][A-Za-z0-9.\-]*)\]"
+    r"|\(([A-Za-z0-9][A-Za-z0-9.\-]*)\)"
+)
+PlanTokenInventory = Mapping[str, int]
+_LOG = logging.getLogger(__name__)
+
+
+def _unique_metadata_rows(
+    rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    unique, diagnostics = deduplicate_imaging_rows(rows)
+    for diagnostic in diagnostics:
+        _LOG.warning("%s", diagnostic["message"])
+    return unique
 
 
 def _path_components(path: str) -> list[str]:
@@ -55,6 +79,139 @@ def path_has_id(path: str, plan_id: str) -> bool:
             if form in component:
                 return True
     return False
+
+
+def _path_plan_ids(path: str) -> list[str]:
+    """Conservatively extract complete, delimited plan-like path tokens."""
+    out: list[str] = []
+    for match in _PLAN_TOKEN_RE.finditer(path):
+        token = next(value for value in match.groups() if value is not None)
+        if token[0].isalpha() and "-" in token and len(token) >= 5 and token not in out:
+            out.append(token)
+    return out
+
+
+def _delimited_plan_tokens(path: str) -> list[str]:
+    """Extract complete wrapper-delimited token values in path order."""
+    return [
+        next(value for value in match.groups() if value is not None)
+        for match in _PLAN_TOKEN_RE.finditer(path)
+    ]
+
+
+def plan_token_inventory(
+    plans: Iterable[ObservationPlan],
+) -> dict[str, int]:
+    """Build a stable base-plan-ID to pointing-count inventory.
+
+    The first occurrence wins, so callers should provide plans in their
+    deterministic discovery order (the project loader is shallowest-first).
+    """
+    inventory: dict[str, int] = {}
+    for plan in plans:
+        inventory.setdefault(plan._base_plan_id(), len(plan.pointings))
+    return inventory
+
+
+def _owners_for_token(
+    token: str, inventory: PlanTokenInventory
+) -> tuple[set[str], bool]:
+    """Return loaded owners and whether token resembles an invalid pane."""
+    owners: set[str] = set()
+    malformed_pane = False
+    for base_id, pointing_count in inventory.items():
+        if token == base_id:
+            owners.add(base_id)
+            continue
+        prefix = f"{base_id}-"
+        if not token.startswith(prefix):
+            continue
+        suffix = token[len(prefix) :]
+        if not suffix.isascii() or not suffix.isdigit():
+            continue
+        # Canonical mosaic panes use positive, no-leading-zero indices.
+        if not re.fullmatch(r"[1-9][0-9]*", suffix):
+            malformed_pane = True
+            continue
+        index = int(suffix)
+        if index <= pointing_count or (pointing_count == 1 and index == 1):
+            owners.add(base_id)
+        else:
+            malformed_pane = True
+    return owners, malformed_pane
+
+
+def classify_plan_token(
+    path: str,
+    plan_id: str,
+    pointing_count: int = 1,
+    *,
+    inventory: PlanTokenInventory | None = None,
+    pointing_index: int | None = None,
+) -> CalibrationSource:
+    """Classify a delimited path token as own, shared-pool, or unknown.
+
+    ``inventory`` maps loaded base plan IDs to pointing counts. Exact base IDs
+    and in-range canonical pane IDs are recognized against that inventory;
+    a pane/base collision or multiple owners in one path is deliberately
+    ``unknown_source``. ``pointing_index`` narrows an ownership match to one
+    light pointing; omitted for plan-level calibration attribution.
+    """
+    known = dict(inventory or {})
+    known.setdefault(plan_id, pointing_count)
+    tokens = _delimited_plan_tokens(path)
+    if not tokens:
+        return "unknown_source"
+
+    possible_owners: set[str] = set()
+    unresolved_malformed = False
+    recognized = False
+    for token in tokens:
+        owners, malformed_pane = _owners_for_token(token, known)
+        if owners:
+            recognized = True
+            possible_owners.update(owners)
+            continue
+        unresolved_malformed = unresolved_malformed or malformed_pane
+        # A conventional delimited ID that is not in the loaded inventory is
+        # still a valid shared-pool source. Do not reinterpret an invalid
+        # numeric suffix of a known base as a separate plan ID.
+        if (
+            token[0].isalpha()
+            and "-" in token
+            and len(token) >= 5
+            and not malformed_pane
+        ):
+            recognized = True
+            possible_owners.add(token)
+
+    if unresolved_malformed:
+        return "unknown_source"
+    if len(possible_owners) > 1:
+        return "unknown_source"
+    if not possible_owners:
+        return "unknown_source"
+    owner = next(iter(possible_owners))
+    if owner != plan_id:
+        return "shared_pool"
+    if pointing_index is None:
+        return "own_token" if recognized else "unknown_source"
+
+    if pointing_index < 1 or pointing_index > pointing_count:
+        return "unknown_source"
+    if pointing_count == 1:
+        expected_tokens = {plan_id, f"{plan_id}-1"}
+    else:
+        expected_tokens = {f"{plan_id}-{pointing_index}"}
+    if any(token in expected_tokens for token in tokens):
+        return "own_token"
+    return "unknown_source"
+
+
+def _usable_file_path(row: dict[str, Any]) -> str | None:
+    """Return a nonempty recorded path, or ``None`` when it cannot be copied."""
+    raw = row.get("file_path")
+    return raw.strip() if isinstance(raw, str) and raw.strip() else None
 
 
 def _exposure_matches(row: dict[str, Any], exposure: float | None) -> bool:
@@ -123,6 +280,7 @@ def _light_target_matches(
     row: dict[str, Any],
     *,
     pointing_index: int = 1,
+    inventory: PlanTokenInventory | None = None,
 ) -> bool:
     """True when the row's recorded path carries this pointing's plan-id token.
 
@@ -135,37 +293,15 @@ def _light_target_matches(
     if not path:
         return False
 
-    components = _path_components(path)
-    # The underscore token is primary: it is what N.I.N.A. writes, since it
-    # rewrites "[" and "]" to "_" when substituting $$TARGETNAME$$ into the
-    # path. The bracketed and parenthesised forms count as legacy (frames
-    # shot under the earlier conventions, or paths recorded before the
-    # rewrite), in both the plan-level and the historically-stamped
-    # per-pointing shape.
-    base = plan.effective_plan_id(pointing_index)
-    expected_tokens = [f"_{base}_", f"[{base}]", f"({base})"]
-    if len(plan.pointings) == 1 and pointing_index == 1:
-        # Legacy: single-pointing plans historically stamped the per-pointing
-        # token ("{base}-1"); frames acquired under it still count.
-        per_pointing = plan.per_pointing_plan_id(1)
-        expected_tokens += [
-            f"_{per_pointing}_",
-            f"[{per_pointing}]",
-            f"({per_pointing})",
-        ]
-
-    # Substring match on purpose — any single path segment may carry the
-    # token. The token set is safe across pointings only because every form
-    # is delimited: the closing "_" keeps "_plan-x_" out of "_plan-x-1_",
-    # and "_plan-x-1_" out of "_plan-x-10_" (same for the "[" "]" and
-    # "(" ")" forms). Do not drop the delimiters or match a bare
-    # un-delimited id here — mosaics with >=10 pointings would silently
-    # absorb each other's frames (see the test_light_target_matches_*
-    # regression tests). The guarantee leans on ids containing no "_"
-    # (derived ids are "plan-<hex>"), since an id that carries the
-    # delimiter could contain its own token.
-    return any(
-        token in component for token in expected_tokens for component in components
+    return (
+        classify_plan_token(
+            path,
+            plan._base_plan_id(),
+            len(plan.pointings),
+            inventory=inventory,
+            pointing_index=pointing_index,
+        )
+        == "own_token"
     )
 
 
@@ -243,6 +379,7 @@ def _session_start(
     plan: ObservationPlan,
     rows: list[dict[str, Any]],
     pointing_index: int,
+    inventory: PlanTokenInventory | None = None,
 ) -> datetime | None:
     """Earliest light exposure attributed to the pointing, or ``None``.
 
@@ -253,11 +390,14 @@ def _session_start(
     valid, instead of expiring and being re-acquired on every later run.
     The instant is naive UTC, matching :func:`_within_age`.
     """
+    rows = _unique_metadata_rows(rows)
     stamps: list[datetime] = []
     for row in rows:
         if (row.get("image_type") or row.get("frame_type") or "").upper() != "LIGHT":
             continue
-        if not _light_target_matches(plan, row, pointing_index=pointing_index):
+        if not _light_target_matches(
+            plan, row, pointing_index=pointing_index, inventory=inventory
+        ):
             continue
         stamp = _exposure_instant(row)
         if stamp is not None:
@@ -311,8 +451,14 @@ def _row_matches(
     max_hfr_st_dev: float | None = None,
     max_age_days: int | None = None,
     session_start: datetime | None = None,
+    inventory: PlanTokenInventory | None = None,
 ) -> bool:
     if (row.get("image_type") or row.get("frame_type") or "").upper() != image_type:
+        return False
+    # Calibration progress is an acquisition count for files that can be
+    # selected later. A pathless CSV row cannot be copied, so it must not
+    # satisfy any flat/dark/bias group.
+    if image_type != "LIGHT" and _usable_file_path(row) is None:
         return False
     if filter_name is not None and row.get("filter_name") != filter_name:
         return False
@@ -320,7 +466,7 @@ def _row_matches(
         return False
     if image_type == "LIGHT":
         if plan is not None and not _light_target_matches(
-            plan, row, pointing_index=pointing_index
+            plan, row, pointing_index=pointing_index, inventory=inventory
         ):
             return False
         return _quality_accepted(
@@ -378,6 +524,7 @@ def _select_matching(
     max_hfr_st_dev: float | None = None,
     max_age_days: int | None = None,
     session_start: datetime | None = None,
+    inventory: PlanTokenInventory | None = None,
 ) -> list[dict[str, Any]]:
     """The rows ``_row_matches`` accepts, in input order — ONE row pass.
 
@@ -386,9 +533,10 @@ def _select_matching(
     counting (which credits ``len()`` of this, first-fit across a type's
     groups), so a predicate change can never land on one side only.
     """
+    unique_rows, _diagnostics = deduplicate_imaging_rows(rows)
     return [
         row
-        for row in rows
+        for row in unique_rows
         if _row_matches(
             row,
             image_type,
@@ -402,8 +550,134 @@ def _select_matching(
             max_hfr_st_dev=max_hfr_st_dev,
             max_age_days=max_age_days,
             session_start=session_start,
+            inventory=inventory,
         )
     ]
+
+
+def _matched_group_rows(
+    plan: ObservationPlan,
+    rows: list[dict[str, Any]],
+    image_type: str,
+    *,
+    pointing_index: int,
+    session_start: datetime,
+    max_hfr: float | None = None,
+    min_detected_stars: int | None = None,
+    max_guiding_rms_arcsec: float | None = None,
+    max_hfr_st_dev: float | None = None,
+    inventory: PlanTokenInventory | None = None,
+) -> list[list[dict[str, Any]]]:
+    """Return each group's exact matches using plan_progress' first-fit claims."""
+    groups = getattr(plan, f"{image_type.lower()}_frames")
+    unclaimed, _diagnostics = deduplicate_imaging_rows(rows)
+    matched_groups: list[list[dict[str, Any]]] = []
+    for group in groups:
+        filter_name, exposure = frame_group_constraints(image_type, group)
+        matched = _select_matching(
+            unclaimed,
+            image_type,
+            filter_name=filter_name,
+            exposure=exposure,
+            plan=plan if image_type == "LIGHT" else None,
+            pointing_index=pointing_index,
+            max_hfr=max_hfr,
+            min_detected_stars=min_detected_stars,
+            max_guiding_rms_arcsec=max_guiding_rms_arcsec,
+            max_hfr_st_dev=max_hfr_st_dev,
+            max_age_days=plan.calibration_window_days,
+            session_start=session_start,
+            inventory=inventory,
+        )
+        matched_groups.append(matched)
+        total = group.total_count
+        if matched:
+            # Claims are by canonical source path, never metadata-row
+            # occurrence or Python object identity.
+            claim: set[str] = set()
+            for row in matched[:total]:
+                key = canonical_file_identity(row.get("file_path"))
+                if key is not None:
+                    claim.add(key)
+            keep: list[dict[str, Any]] = []
+            for row in unclaimed:
+                key = canonical_file_identity(row.get("file_path"))
+                if key not in claim:
+                    keep.append(row)
+            unclaimed = keep
+    return matched_groups
+
+
+def _calibration_row_source(
+    plan: ObservationPlan,
+    row: dict[str, Any],
+    *,
+    inventory: PlanTokenInventory | None = None,
+) -> CalibrationSource:
+    """Classify a calibration row's recorded token without matching its group."""
+    path = _usable_file_path(row)
+    if path is None:
+        return "unknown_source"
+
+    return classify_plan_token(
+        path,
+        plan._base_plan_id(),
+        len(plan.pointings),
+        inventory=inventory,
+    )
+
+
+def _calibration_source_counts(
+    plan: ObservationPlan,
+    rows: list[dict[str, Any]],
+    image_type: str,
+    *,
+    pointing_index: int = 1,
+    now: datetime | None = None,
+    inventory: PlanTokenInventory | None = None,
+) -> list[dict[str, int]]:
+    """Count matched calibration rows by source for each first-fit group.
+
+    The result aligns with ``plan_progress(...)[image_type.lower()]``. Counts
+    include only rows accepted by the same type/filter/exposure/window rules
+    and group allocation used for acquired_count.
+    """
+    image_type_upper = image_type.upper()
+    if image_type_upper not in ("FLAT", "DARK", "BIAS"):
+        raise ValueError(f"not a calibration image type: {image_type}")
+
+    reference_now = now or datetime.now(UTC)
+    if reference_now.tzinfo is not None:
+        reference_now = reference_now.astimezone(UTC).replace(tzinfo=None)
+    rows = _unique_metadata_rows(rows)
+    session_start = (
+        _session_start(plan, rows, pointing_index, inventory) or reference_now
+    )
+    matched_groups = _matched_group_rows(
+        plan,
+        rows,
+        image_type_upper,
+        pointing_index=pointing_index,
+        session_start=session_start,
+        inventory=inventory,
+    )
+    source_counts: list[dict[str, int]] = []
+    for matched in matched_groups:
+        counts = {
+            "own_token_acquired": 0,
+            "shared_pool_acquired": 0,
+            "unknown_source_acquired": 0,
+        }
+        for row in matched:
+            source = _calibration_row_source(plan, row, inventory=inventory)
+            key = {
+                "own_token": "own_token_acquired",
+                "shared_pool": "shared_pool_acquired",
+                "unknown_source": "unknown_source_acquired",
+            }[source]
+            counts[key] += 1
+        source_counts.append(counts)
+    return source_counts
 
 
 def filter_metadata_rows(
@@ -414,6 +688,7 @@ def filter_metadata_rows(
     pointing_index: int = 1,
     max_age_days: int | None = None,
     now: datetime | None = None,
+    inventory: PlanTokenInventory | None = None,
 ) -> list[dict[str, Any]]:
     """Rows attributed to `plan` for `image_type`.
 
@@ -430,6 +705,7 @@ def filter_metadata_rows(
     separate question answered by :func:`plan_progress` (a window that has
     closed around ``now`` reports zero remaining).
     """
+    rows = _unique_metadata_rows(rows)
     image_type_upper = image_type.upper()
     if image_type_upper == "LIGHT":
         # Deliberately NO filter/exposure constraints, unlike plan_progress
@@ -440,7 +716,13 @@ def filter_metadata_rows(
         # caller came to see. frame_group_constraints is therefore not
         # consulted for lights; that asymmetry is intentional, not drift.
         # The row pass itself is still the shared selector.
-        return _select_matching(rows, "LIGHT", plan=plan, pointing_index=pointing_index)
+        return _select_matching(
+            rows,
+            "LIGHT",
+            plan=plan,
+            pointing_index=pointing_index,
+            inventory=inventory,
+        )
     groups: list[Any]
     if image_type_upper == "FLAT":
         groups = plan.flat_frames
@@ -453,7 +735,9 @@ def filter_metadata_rows(
     # Which constraints apply is NOT decided here: see frame_group_constraints.
     specs = [frame_group_constraints(image_type_upper, g) for g in groups]
     session_start = (
-        _session_start(plan, rows, pointing_index) or now or datetime.now(UTC)
+        _session_start(plan, rows, pointing_index, inventory)
+        or now
+        or datetime.now(UTC)
     )
     out: list[dict[str, Any]] = []
     for row in rows:
@@ -469,6 +753,7 @@ def filter_metadata_rows(
                 exposure=exposure,
                 max_age_days=max_age_days,
                 session_start=session_start,
+                inventory=inventory,
             ):
                 out.append(row)
                 break
@@ -485,6 +770,7 @@ def plan_progress(
     max_guiding_rms_arcsec: float | None = None,
     max_hfr_st_dev: float | None = None,
     now: datetime | None = None,
+    inventory: PlanTokenInventory | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Acquired/remaining counts per exposure group for one pointing.
 
@@ -545,57 +831,32 @@ def plan_progress(
     reference_now = now or datetime.now(UTC)
     if reference_now.tzinfo is not None:
         reference_now = reference_now.astimezone(UTC).replace(tzinfo=None)
-    session_start = _session_start(plan, rows, pointing_index) or reference_now
+    rows = _unique_metadata_rows(rows)
+    session_start = (
+        _session_start(plan, rows, pointing_index, inventory) or reference_now
+    )
     window = timedelta(days=plan.calibration_window_days)
     window_open = session_start - window <= reference_now <= session_start + window
     window_end = session_start + window
 
     def group(image_type: str, groups: list[Any]) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
-        # First-fit credit across THIS type's groups (see the docstring):
-        # each group claims up to `total_count` of its matches from the pool
-        # and removes them, so a frame is never credited twice — the claim
-        # cap keeps an abundant pool from starving later groups. The pool is
-        # rebuilt as new lists; `rows` itself is never mutated.
-        unclaimed = rows
-        for g in groups:
+        matched_groups = _matched_group_rows(
+            plan,
+            rows,
+            image_type,
+            pointing_index=pointing_index,
+            session_start=session_start,
+            max_hfr=max_hfr,
+            min_detected_stars=min_detected_stars,
+            max_guiding_rms_arcsec=max_guiding_rms_arcsec,
+            max_hfr_st_dev=max_hfr_st_dev,
+            inventory=inventory,
+        )
+        for g, matched in zip(groups, matched_groups, strict=True):
             data = g.model_dump()
-            # Which constraints apply is decided in ONE place — see
-            # frame_group_constraints.
-            filter_name, exposure = frame_group_constraints(image_type, g)
             total = data["total_count"]
-            matched = _select_matching(
-                unclaimed,
-                image_type,
-                filter_name=filter_name,
-                exposure=exposure,
-                plan=plan if image_type == "LIGHT" else None,
-                pointing_index=pointing_index,
-                max_hfr=max_hfr,
-                min_detected_stars=min_detected_stars,
-                max_guiding_rms_arcsec=max_guiding_rms_arcsec,
-                max_hfr_st_dev=max_hfr_st_dev,
-                max_age_days=plan.calibration_window_days,
-                session_start=session_start,
-            )
             acquired = len(matched)
-            if matched:
-                # Remove the claim OCCURRENCE-wise (a counter, not a set):
-                # tests pass [row] * n, and with repeated references a set
-                # keyed on id() would drop every copy while the claim covers
-                # only the first `total` of them.
-                claim: dict[int, int] = {}
-                for row in matched[:total]:
-                    key = id(row)
-                    claim[key] = claim.get(key, 0) + 1
-                keep: list[dict[str, Any]] = []
-                for row in unclaimed:
-                    key = id(row)
-                    if claim.get(key, 0):
-                        claim[key] -= 1
-                    else:
-                        keep.append(row)
-                unclaimed = keep
             item: dict[str, Any] = {
                 **data,
                 "acquired_count": acquired,

@@ -10,7 +10,7 @@ Run these in order. Stop at any failure. Do not skip a step.
 The `nina-archive` / `nina-purge` CLIs are **not on PATH** — run every one of them through `uv`, from the project root:
 
 ```bash
-uv run --project .opencode/local/mcps/nina_planner nina-archive --dest "$DEST" --dry-run
+uv run --project .opencode/local/mcps/nina_planner nina-archive --dest "$DEST" --dry-run --explain-progress
 uv run --project .opencode/local/mcps/nina_planner nina-purge --dest "$DEST"
 ```
 
@@ -35,10 +35,31 @@ Never add `--delete`-style flags (`--delete-unmatched-destination-objects`, `aws
 
 ## 1. Archive
 
-1. `nina-archive --dest "$DEST" --dry-run` and show the result.
+1. `nina-archive --dest "$DEST" --dry-run --explain-progress` and show the
+   natural completion verdict, local gate decision, and each pointing/group.
 2. `nina-archive --dest "$DEST" --checksum`.
 
-Only completed plans are archived; incomplete ones are listed as skipped. Originals are copied, never moved. Pass `--imaging-root` if N.I.N.A. is down.
+`nina-archive` stages files in the local `DEST`; it does not upload or verify
+them. Those are separate steps below. A cloud sync may include archives from an
+earlier local run, so cloud presence alone does not prove this invocation
+staged a plan.
+
+Only naturally complete plans are archived by default; incomplete ones are
+listed as skipped. Calibration completion uses the shared pool: a plan can be
+complete with zero own-token flats, darks, or biases when matching frames from
+other plans satisfy its groups. The explanation reports this source attribution
+and each mosaic pointing's calibration window. Do not add `--all` to the normal
+workflow: it is an acquisition-completeness override only, and it never waives
+copy integrity. `--force` rebuilds an existing local folder but does not
+bypass completion. Originals are copied, never moved. Pass `--imaging-root`
+if N.I.N.A. is down.
+
+Before upload, confirm the newly committed manifest has
+`archive_integrity.status: "verified"` and matching distinct selected/copied
+source counts. `manifest.complete` is the natural acquisition verdict, not the
+copy receipt: a shared-pool dark may have no own-plan token, but it must still
+appear in this plan's archived `darks/` folder. Stop if a new archive lacks or
+fails its integrity receipt; do not upload or purge it.
 
 Degenerate or otherwise-uncredited own-token frames (e.g. a `0.00003s` Smart-Exposure dark) are copied to the folder's `junk/` and listed in `manifest.files[]` — a `🗑 … → junk/` line means they shipped, which is what lets `nina-purge` read them as preserved.
 

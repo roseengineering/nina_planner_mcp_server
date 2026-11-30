@@ -11,13 +11,14 @@ import json
 import os
 import re
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 import anyio
 
 from . import config
-from .imaging import _walk_visible
+from .imaging import _prunable_dir, _walk_visible
 from .models.observatory import ObservatoryEquipment
 from .models.plan import ObservationPlan
 from .models.profile import ObservatoryProfile
@@ -232,7 +233,12 @@ def resolve_plan_dir(project_dir: str | None) -> Path:
     return plan_dir
 
 
-def plan_files(plan_dir: Path) -> list[Path]:
+def plan_files(
+    plan_dir: Path,
+    *,
+    fail_on_error: bool = False,
+    exclude_paths: Iterable[str | Path] = (),
+) -> list[Path]:
     """All ``*.json`` files under ``plan_dir``, recursively, shallowest first.
 
     Plans may live in subfolders (``plans/``, ``archive/``, per-month dirs),
@@ -247,10 +253,47 @@ def plan_files(plan_dir: Path) -> list[Path]:
     wins the claiming pass deterministically instead of whatever plain
     ``sorted()`` would pick alphabetically (where ``archive/`` sorts before
     ``m47.json``).
+
+    By default, traversal keeps ``_walk_visible``'s existing best-effort
+    ``os.walk`` error behavior. Callers that require a complete inventory can
+    set ``fail_on_error=True`` to surface traversal errors from ``os.walk``.
+    ``exclude_paths`` and their descendants are pruned before traversal.
     """
     found: list[Path] = []
-    for directory, filenames in _walk_visible(plan_dir):
-        found.extend(directory / name for name in filenames if name.endswith(".json"))
+    excluded = tuple(Path(path).resolve() for path in exclude_paths)
+
+    def is_excluded(path: Path) -> bool:
+        resolved = path.resolve()
+        return any(resolved == root or root in resolved.parents for root in excluded)
+
+    if fail_on_error or excluded:
+        if is_excluded(plan_dir):
+            return []
+
+        def onerror(error: OSError) -> None:
+            if fail_on_error:
+                raise error
+
+        for dirpath, dirnames, filenames in os.walk(plan_dir, onerror=onerror):
+            directory = Path(dirpath)
+            if is_excluded(directory):
+                dirnames.clear()
+                continue
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if not _prunable_dir(d) and not is_excluded(directory / d)
+            )
+            found.extend(
+                directory / name
+                for name in filenames
+                if name.endswith(".json") and not is_excluded(directory / name)
+            )
+    else:
+        for directory, filenames in _walk_visible(plan_dir):
+            found.extend(
+                directory / name for name in filenames if name.endswith(".json")
+            )
     found.sort(key=lambda p: (len(p.relative_to(plan_dir).parts), p.name))
     return found
 
@@ -285,6 +328,73 @@ async def load_plan(file_path: str) -> ObservationPlan:
             "regenerate the file"
         )
     return plan
+
+
+async def load_plan_token_inventory(
+    project_dir: str | Path | None = None,
+    *,
+    extra_plans: Iterable[ObservationPlan] = (),
+    extra_plan_files: Iterable[str | Path] = (),
+    exclude_paths: Iterable[str | Path] = (),
+) -> dict[str, int]:
+    """Build a collision-aware inventory from explicit and project plans.
+
+    Explicitly supplied plans/files are processed first, followed by plans
+    discovered in deterministic :func:`plan_files` order. The first plan for a
+    base ID supplies its pointing count. Invalid discovered project files are
+    skipped, while errors loading explicitly supplied files propagate to the
+    caller. Errors enumerating the project tree also propagate so callers that
+    make acquisition decisions cannot silently fall back to a partial
+    inventory.
+
+    Paths are deduplicated after resolution. ``exclude_paths`` prunes matching
+    destination trees from project discovery only; explicit files are still
+    honored. Relative plan and exclusion paths resolve against
+    ``config.PROJECT_DIR``, matching :func:`load_plan`.
+    """
+    project_path = resolve_plan_dir(
+        str(project_dir) if project_dir is not None else None
+    ).resolve()
+
+    def resolved_file_path(file_path: str | Path) -> Path:
+        path = Path(file_path)
+        if not path.is_absolute():
+            path = config.PROJECT_DIR / path
+        return path.resolve()
+
+    excluded = tuple(resolved_file_path(path) for path in exclude_paths)
+
+    plans: list[ObservationPlan] = list(extra_plans)
+    seen_paths: set[Path] = set()
+
+    for file_path in extra_plan_files:
+        resolved_path = resolved_file_path(file_path)
+        if resolved_path in seen_paths:
+            continue
+        seen_paths.add(resolved_path)
+        plans.append(await load_plan(str(file_path)))
+
+    # A partial inventory could make a progress-based acquisition decision
+    # unsafe, so fail closed on os.walk traversal errors here. Other callers
+    # retain plan_files' existing best-effort behavior.
+    for file_path in plan_files(
+        project_path, fail_on_error=True, exclude_paths=excluded
+    ):
+        resolved_path = file_path.resolve()
+        if resolved_path in seen_paths:
+            continue
+        seen_paths.add(resolved_path)
+        try:
+            plans.append(await load_plan(str(file_path)))
+        except (OSError, ValueError):
+            # A malformed or unreadable unrelated project plan should not
+            # prevent inventory construction; explicitly requested files above
+            # deliberately use the caller's normal error path instead.
+            continue
+
+    from .progress import plan_token_inventory
+
+    return plan_token_inventory(plans)
 
 
 def quality_kwargs(plan: ObservationPlan) -> dict[str, Any]:

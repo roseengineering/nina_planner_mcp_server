@@ -7,22 +7,24 @@
 ## 1. Module Overview
 
 - **File Path:** `.opencode/local/mcps/nina_planner/nina_planner/purge.py`
-- **Line Count:** 1,091 lines (`1-1091`)
+- **Line Count:** 1,192 lines (`1-1192`)
 - **Console Script Entrypoint:** `nina-purge = "nina_planner.purge:main"` (`pyproject.toml:62`)
 - **Architectural Layer:** CLI Retirement & Quarantine Engine (`nina_planner` CLI layer)
 - **Purpose & Module Docstring (`purge.py:1-82`):**
-  Completes the observation-plan storage lifecycle by retiring archived frames and finished plan JSON files from the N.I.N.A. imaging root and project directory. Deletion is strictly human-gated into two explicit phases:
+Completes the observation-plan storage lifecycle by retiring archived frames and finished plan JSON files from the N.I.N.A. imaging root and project directory. Deletion is strictly human-gated into two explicit phases:
   1. **Quarantine (`--apply`):** Moves prunable top-level directories under the imaging root into `<imaging-root>/.quarantine/<dir>` (a dot-directory automatically skipped by `imaging._prunable_dir`, hiding its frames and `ImageMetaData.csv` from `get_plan_progress` and `audit_plans` while keeping recovery a single `mv` away).
-  2. **Permanent Deletion (`--purge`):** Re-evaluates the three plan-file archive gates against `<imaging-root>/purge-index.jsonl`, unlinks released directories inside `.quarantine/`, removes the empty `.quarantine/` container, and—as the final step once all frames of a plan are confirmed gone—unlinks the project's original `plan.json` file (whose verbatim copy is preserved in `<dest>/<stem>__<plan-id>/plan.json`).
+   2. **Permanent Deletion (`--purge`):** Re-evaluates the three plan-file archive gates against `<imaging-root>/purge-index.jsonl`, unlinks released directories inside `.quarantine/`, removes the empty `.quarantine/` container, and—as the final step once all frames of a plan are confirmed gone—unlinks the project's original `plan.json` file (whose verbatim copy is preserved in `<dest>/<stem>__<plan-id>/plan.json`).
+
+   For collision resolution, purge builds the same full project token inventory as archive and excludes `--dest` plus descendants. The inventory is scoped around archive `_select_frames` and `_progress_facts` calls and reset on success or exception; these helper signatures and purge's deletion semantics remain unchanged.
 
   A recorded frame $F$ is prunable if and only if:
   $$\text{prunable}(F) \iff \text{preserved}(F) \land \forall P \in \text{claims}(F),\ \text{released}(P)$$
-  where $\text{preserved}(F)$ means $F$'s source path appears in at least one committed `<dest>/*/manifest.json` (`files[].source`, including `junk/` frames), and $\text{released}(P)$ requires that plan $P$'s archive folder passes all 3 plan-file gates **and** either $P$ still reads complete on live rows now (`_progress_facts`) or its `manifest.json` carries the explicit `--all` waiver (`"complete": false`). Top-level directories are the unit of quarantine: a directory is `PRUNE` only if **every** recorded frame inside it is prunable (an `AND` verdict; `BAD_` reject twins ride along and never block, while directories with zero recorded frames are held).
+   where $\text{preserved}(F)$ means $F$'s source path appears in at least one committed `<dest>/*/manifest.json` (`files[].source`, including `junk/` frames), and $\text{released}(P)$ requires that plan $P$'s archive folder passes all 3 plan-file gates **and** either $P$ still reads complete on live rows now (`_progress_facts`) or its `manifest.json` carries the explicit `--all` waiver (`"complete": false`). For new manifests that include `archive_integrity`, purge also verifies the receipt counts, unique source identities, archived relative paths, and recorded byte sizes before using any source path as preserved. Legacy v2 manifests without that additive field remain readable. Top-level directories are the unit of quarantine: a directory is `PRUNE` only if **every** recorded frame inside it is prunable (an `AND` verdict; `BAD_` reject twins ride along and never block, while directories with zero recorded frames are held).
 
 ### 1.1 Inbound Callers
 - **CLI Entrypoint:** Invoked as `nina-purge` (`pyproject.toml:62`) or `python -m nina_planner.purge` (`purge.py:1090-1091`).
 - **Agent Skills:** Invoked by `.agents/skills/archive-lifecycle/` (run via `uv run --project .opencode/local/mcps/nina_planner`).
-- **Automated Test Suite:** `.opencode/local/mcps/nina_planner/tests/test_purge.py` (1,220 lines, 8 test classes).
+- **Automated Test Suite:** `.opencode/local/mcps/nina_planner/tests/test_purge.py` (1,456 lines, 10 test classes).
 
 ### 1.2 Outbound Imports
 - **Python Standard Library (`purge.py:84-93`):**
@@ -32,7 +34,7 @@
   - `from . import config, metadata, plan_utils` (`95`)
   - `from .archive import _MANIFEST_NAME, ArchiveError, _folder_name, _human_bytes, _inside, _looks_like_plan_file, _progress_facts, _select_frames` (`96-105`)
   - `from .client import _sequence_is_running` (`106`)
-  - `from .imaging import _prunable_dir, read_imaging_csv` (`107`)
+  - `from .imaging import _prunable_dir, canonical_file_identity, read_imaging_csv` (`107`)
   - `from .models.plan import ObservationPlan` (`108`)
 
 ### 1.3 Module Constants & Globals (`purge.py:110-118`)
@@ -374,10 +376,10 @@
 
 ---
 
-### 3.10 `_read_manifests` (`purge.py:250-296`)
+### 3.10 `_read_manifests` (`purge.py:250-312`)
 
 1. **Purpose & Architectural Role**
-   Scans all committed archive folders in `<dest>/*/manifest.json` (ignoring hidden dot-folders like `.<name>.partial` and `.<name>.replaced`), building the per-`plan_id` manifest map and the global `preserved` set of normalized source frame paths.
+   Scans all committed archive folders in `<dest>/*/manifest.json` (ignoring hidden dot-folders like `.<name>.partial` and `.<name>.replaced`), building the per-`plan_id` manifest map and the global `preserved` set of normalized source frame paths. Legacy v2 receipts without `archive_integrity` retain the previous read path. If the field is present, the receipt and each listed copy must validate before any of its sources count as preserved.
 
 2. **Signature, Decorators & Inputs**
    ```python
@@ -392,15 +394,14 @@
    - **Returns:** `tuple[dict[str, dict[str, Any]], set[str], list[str]]` — `(by_plan, preserved, warnings)` where:
      - `by_plan: dict[str, dict[str, Any]]` maps `plan_id` to its parsed `manifest.json` dict (if multiple archive folders share a `plan_id`, a manifest with `"complete": false`—the `--all` waiver—wins the merge).
      - `preserved: set[str]` is the union of `_norm(entry["source"])` across every valid manifest's `files[]` list (including `"type": "JUNK"` entries).
-     - `warnings: list[str]` contains human-readable warnings for missing `dest`, unreadable manifests, or manifests lacking `plan_id`.
+      - `warnings: list[str]` contains human-readable warnings for missing `dest`, unreadable manifests, manifests lacking `plan_id`, or invalid new-format integrity receipts.
 
 4. **Step-by-Step Internal Logic**
    1. **Lines 263-271:** Initializes `by_plan = {}`, `preserved = set()`, `warnings = []`. If `not dest.is_dir():`, returns `by_plan, preserved, [f"no archive at {dest} — nothing reads as preserved"]`.
    2. **Lines 272-277:** Iterates `for folder in sorted(dest.iterdir()):`. Skips if `not folder.is_dir() or folder.name.startswith(".")`. Checks `manifest_path = folder / _MANIFEST_NAME`; skips if `not manifest_path.is_file()`.
-   3. **Lines 278-286:** Parses `data = json.loads(manifest_path.read_text(encoding="utf-8"))` (appending to `warnings` and continuing on `(OSError, ValueError)`). Extracts `plan_id = str(data.get("plan_id") or "")` (appending to `warnings` and continuing if empty).
-   4. **Lines 287-291:** Merges into `by_plan[plan_id]`: sets `by_plan[plan_id] = data` if `existing is None` or `existing.get("complete") is not False and data.get("complete") is False` (ensuring an explicit `--all` waiver wins across duplicate plan IDs).
-   5. **Lines 292-295:** Iterates `for entry in data.get("files") or []:`; if `source := entry.get("source")` is truthy, adds `_norm(source)` to `preserved`.
-   6. **Line 296:** Returns `by_plan, preserved, warnings`.
+    3. **Parse and validate (`279-308`):** Parses a manifest object and extracts `plan_id`. If `archive_integrity` is present, calls `_archive_integrity_issue(folder, data)`; an invalid receipt is warned about and the whole manifest is ignored, so it contributes neither a plan release nor preserved source paths. Validation checks verified status, non-negative matching counts, unique canonical source identities, contained relative archive paths, and current file sizes.
+    4. **Merge and preserve (`309-311`):** Merges valid manifests by `plan_id`, allowing an explicit `--all` waiver (`complete: false`) to win. Adds their normalized `files[].source` paths to `preserved`.
+    5. **Return (`312`):** Returns `by_plan, preserved, warnings`.
 
 5. **Side Effects & I/O**
    - **Disk Read:** Lists `dest` and reads `<dest>/*/manifest.json`.

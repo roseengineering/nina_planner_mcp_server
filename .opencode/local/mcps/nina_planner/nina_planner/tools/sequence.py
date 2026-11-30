@@ -69,6 +69,7 @@ async def _full_mode_note(
     pointing_index: int,
     total: int,
     now: datetime,
+    inventory: dict[str, int] | None = None,
 ) -> str:
     """Warning appended to a ``mode="full"`` load whose frames already exist.
 
@@ -84,6 +85,11 @@ async def _full_mode_note(
     an advisory line and must never block the load.
     """
     if group != "light":
+        return ""
+    if inventory is None:
+        # Inventory discovery is advisory in full mode. Callers pass the
+        # operation's already-built inventory; if it could not be read, omit
+        # the courtesy note rather than risk a current-plan-only conclusion.
         return ""
     try:
         # Light rows only — one scan of the imaging root, not four.
@@ -102,6 +108,7 @@ async def _full_mode_note(
         pointing_index=pointing_index,
         **plan_utils.quality_kwargs(plan),
         now=now,
+        inventory=inventory,
     )
     if any(item["remaining_count"] > 0 for item in progress[group]):
         return ""
@@ -217,7 +224,40 @@ async def _load_many(requests: list[SequenceRequest]) -> str:
             state["now"] = datetime.now(UTC).replace(microsecond=0)
         return cast(datetime, state["now"])
 
-    async def step(request: SequenceRequest) -> tuple[list[dict[str, Any]], str]:
+    loaded_plans: list[ObservationPlan | None] = []
+    for i, request in enumerate(requests):
+        if request.plan is None:
+            raise ValueError(
+                f"request[{i}]: action={request.action!r} requires a plan: pass "
+                "`request.plan`, the path to the observation-plan JSON file to load."
+            )
+        try:
+            loaded_plans.append(await plan_utils.load_plan(request.plan))
+        except (ValueError, OSError) as e:
+            raise ValueError(f"request[{i}]: {e}") from e
+
+    inventory: dict[str, int] | None = None
+    requested_plans = tuple(plan for plan in loaded_plans if plan is not None)
+    if requested_plans:
+        try:
+            inventory = await plan_utils.load_plan_token_inventory(
+                extra_plans=requested_plans
+            )
+        except Exception as e:
+            if any(
+                request.mode == "remaining" and plan is not None
+                for request, plan in zip(requests, loaded_plans, strict=True)
+            ):
+                raise ValueError(
+                    f"Cannot compute remaining frames: {e}. Pass mode='full' "
+                    "to load the whole plan regardless."
+                ) from e
+            # A full-mode note is advisory. Leave inventory unset so it is
+            # omitted rather than falling back to one plan's IDs.
+
+    async def step(
+        request: SequenceRequest, plan: ObservationPlan | None
+    ) -> tuple[list[dict[str, Any]], str]:
         action = request.action
         # Every action reads the plan's same-named exposure group.
         group = action
@@ -232,7 +272,7 @@ async def _load_many(requests: list[SequenceRequest]) -> str:
                 f"action={action!r} requires a plan: pass `request.plan`, "
                 "the path to the observation-plan JSON file to load."
             )
-        plan = await plan_utils.load_plan(request.plan)
+        assert plan is not None
         # pointing_index selects a pane of the plan; only lights are per-
         # pane. Calibration (dark/bias/flat) is plan-level: an index there
         # is rejected, not silently ignored, so a "remaining is per pointing"
@@ -280,6 +320,7 @@ async def _load_many(requests: list[SequenceRequest]) -> str:
                 pointing_index=pointing_index,
                 **plan_utils.quality_kwargs(plan),
                 now=await now(),
+                inventory=inventory,
             )
             items = progress[group]
             if all(item["remaining_count"] == 0 for item in items):
@@ -322,7 +363,7 @@ async def _load_many(requests: list[SequenceRequest]) -> str:
             frames = frame_groups[group]
             total = sum(f.total_count for f in frames)
             note = f"{total} frame(s), mode=full" + await _full_mode_note(
-                plan, group, pointing_index, total, await now()
+                plan, group, pointing_index, total, await now(), inventory
             )
         else:
             raise ValueError(
@@ -361,9 +402,9 @@ async def _load_many(requests: list[SequenceRequest]) -> str:
 
     lines: list[str] = []
     payloads: list[list[dict[str, Any]]] = []
-    for i, request in enumerate(requests):
+    for i, (request, plan) in enumerate(zip(requests, loaded_plans, strict=True)):
         try:
-            payload, note = await step(request)
+            payload, note = await step(request, plan)
         except (ValueError, OSError) as e:
             # ValueError is the validation family (pydantic ValidationError
             # and every explicit check in step); OSError is a plan file that

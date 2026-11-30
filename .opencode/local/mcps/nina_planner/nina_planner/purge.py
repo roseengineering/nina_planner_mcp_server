@@ -92,7 +92,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import config, metadata, plan_utils
+from . import archive, config, metadata, plan_utils
 from .archive import (
     _MANIFEST_NAME,
     ArchiveError,
@@ -104,7 +104,7 @@ from .archive import (
     _select_frames,
 )
 from .client import _sequence_is_running
-from .imaging import _prunable_dir, read_imaging_csv
+from .imaging import _prunable_dir, canonical_file_identity, read_imaging_csv
 from .models.plan import ObservationPlan
 
 _QUARANTINE_DIR = ".quarantine"
@@ -258,7 +258,10 @@ def _read_manifests(
     never release a plan. Duplicate plan ids merge with the ``--all``
     waiver (``complete: false``) winning, and ``preserved`` is the union
     of every manifest's ``files[].source`` — the strings the archive
-    recorded, normalized the same way this tool normalizes row paths.
+    recorded, normalized the same way this tool normalizes row paths. New
+    manifests carrying ``archive_integrity`` are trusted only when the receipt
+    and every listed archive file validate; older manifests without the field
+    keep the legacy read path.
     """
     by_plan: dict[str, dict[str, Any]] = {}
     preserved: set[str] = set()
@@ -280,6 +283,17 @@ def _read_manifests(
         except (OSError, ValueError) as exc:
             warnings.append(f"unreadable manifest {manifest_path}: {exc}")
             continue
+        if not isinstance(data, dict):
+            warnings.append(f"manifest {manifest_path} is not an object — ignored")
+            continue
+        if "archive_integrity" in data:
+            integrity_issue = _archive_integrity_issue(folder, data)
+            if integrity_issue:
+                warnings.append(
+                    f"invalid archive integrity in {manifest_path}: "
+                    f"{integrity_issue} — ignored"
+                )
+                continue
         plan_id = str(data.get("plan_id") or "")
         if not plan_id:
             warnings.append(f"manifest {manifest_path} has no plan_id — ignored")
@@ -294,6 +308,83 @@ def _read_manifests(
             if source:
                 preserved.add(_norm(source))
     return by_plan, preserved, warnings
+
+
+def _archive_integrity_issue(folder: Path, manifest: dict[str, Any]) -> str | None:
+    """Validate the additive integrity receipt before purge trusts a new archive."""
+    integrity = manifest.get("archive_integrity")
+    if not isinstance(integrity, dict):
+        return "archive_integrity is not an object"
+    if integrity.get("status") != "verified":
+        return "archive_integrity status is not 'verified'"
+
+    counts: dict[str, int] = {}
+    for key in (
+        "selected_source_count",
+        "copied_source_count",
+        "unverified_source_count",
+    ):
+        value = integrity.get(key)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            return f"archive_integrity.{key} is not a non-negative integer"
+        counts[key] = value
+    if counts["selected_source_count"] != counts["copied_source_count"]:
+        return "selected and copied source counts differ"
+    if counts["unverified_source_count"] != 0:
+        return "archive reports unverified selected sources"
+
+    files = manifest.get("files")
+    if not isinstance(files, list):
+        return "files is not a list"
+    identities: set[str] = set()
+    for index, entry in enumerate(files):
+        if not isinstance(entry, dict):
+            return f"files[{index}] is not an object"
+        source = entry.get("source")
+        relative_path = entry.get("path")
+        if not isinstance(source, str) or not source.strip():
+            return f"files[{index}].source is missing"
+        try:
+            identity = canonical_file_identity(source)
+        except (OSError, RuntimeError, ValueError) as exc:
+            return f"files[{index}].source cannot be normalized: {exc}"
+        if identity is None:
+            return f"files[{index}].source has no usable identity"
+        if identity in identities:
+            return f"files[] contains duplicate source identity {source!r}"
+        identities.add(identity)
+
+        if not isinstance(relative_path, str) or not relative_path:
+            return f"files[{index}].path is missing"
+        archived_path = folder / relative_path
+        try:
+            inside_folder = _inside(archived_path, folder)
+        except (OSError, RuntimeError, ValueError) as exc:
+            return f"files[{index}].path cannot be resolved: {exc}"
+        if not inside_folder:
+            return f"files[{index}].path escapes the archive folder"
+        try:
+            if not archived_path.is_file():
+                return f"archived file is missing: {relative_path}"
+            size = entry.get("bytes")
+            if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+                return f"files[{index}].bytes is not a non-negative integer"
+            if archived_path.stat().st_size != size:
+                return f"archived file size mismatch: {relative_path}"
+        except OSError as exc:
+            return f"cannot verify archived file {relative_path}: {exc}"
+
+    copied_count = counts["copied_source_count"]
+    if len(identities) != copied_count:
+        return "files[] source count does not match archive_integrity"
+    file_count = manifest.get("file_count")
+    if (
+        not isinstance(file_count, int)
+        or isinstance(file_count, bool)
+        or file_count != copied_count
+    ):
+        return "file_count does not match archive_integrity"
+    return None
 
 
 # --------------------------------------------------------- classification
@@ -801,6 +892,14 @@ async def run(args: argparse.Namespace) -> int:
         print(f"✗ {exc}", file=sys.stderr)
         return 1
 
+    try:
+        inventory = await plan_utils.load_plan_token_inventory(
+            project_dir, exclude_paths=(dest,)
+        )
+    except Exception as exc:
+        print(f"✗ cannot build plan-token inventory: {exc}", file=sys.stderr)
+        return 1
+
     now = _now()
     by_plan, preserved, manifest_warnings = _read_manifests(dest)
     for warning in manifest_warnings:
@@ -845,7 +944,8 @@ async def run(args: argparse.Namespace) -> int:
             continue
         if stale:
             refusals.append((plan_file, gate_reason))
-        selected = _select_frames(plan, rows, now)
+        with archive._using_token_inventory(inventory):
+            selected = _select_frames(plan, rows, now)
         plan_records.append(
             {
                 "file": plan_file,
@@ -913,7 +1013,8 @@ async def run(args: argparse.Namespace) -> int:
             notes[plan_id] = records[0]["gate_reason"]
             continue
         waived = manifest.get("complete") is False  # only an explicit --all
-        complete_now, counts = _progress_facts(passing[0]["plan"], rows, now)
+        with archive._using_token_inventory(inventory):
+            complete_now, counts = _progress_facts(passing[0]["plan"], rows, now)
         if waived or complete_now:
             released.add(plan_id)
         else:
