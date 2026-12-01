@@ -38,9 +38,17 @@ from test_archive import ArchiveBase, _plan
 
 from nina_planner import archive as archive_mod
 from nina_planner import metadata as metadata_mod
+from nina_planner import progress as progress_mod
 from nina_planner import purge as purge_mod
 from nina_planner.models.plan import ObservationPlan
 from nina_planner.tools import plans as plans_mod
+
+_RECLAIM_CALIBRATION = (
+    "--purge-calibration",
+    "--calibration-retention-days",
+    "1",
+)
+_FIXED_NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 
 
 class PurgeBase(ArchiveBase):
@@ -85,7 +93,11 @@ class PurgeBase(ArchiveBase):
             *extra,
         ]
         out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        with (
+            mock.patch.object(purge_mod, "_now", return_value=_FIXED_NOW),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
             code = purge_mod.main(argv)
         return code, out.getvalue(), err.getvalue()
 
@@ -301,12 +313,18 @@ class PurgeArchiveDoneTest(PurgeBase):
 
         code, out, _err = self.run_purge()
 
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOLD", out)
+        self.assertIn("calibration library", out)
+        self.assertNotIn("archived, incomplete now", out)
+
+        code, out, _err = self.run_purge(*_RECLAIM_CALIBRATION)
+
         self.assertEqual(code, 0, out)
         self.assertIn("PRUNE", out)
         self.assertIn("preserved; all claims released", out)
-        self.assertNotIn("archived, incomplete now", out)
 
-        code, out, _err = self.run_purge("--apply")
+        code, out, _err = self.run_purge("--apply", *_RECLAIM_CALIBRATION)
 
         self.assertEqual(code, 0, out)
         self.assertIn("nothing was deleted", out)
@@ -342,12 +360,20 @@ class PurgeArchiveDoneTest(PurgeBase):
         self.assertEqual(code, 0, out)
         self.assertIn("PRUNE", out)
         self.assertIn("POOL_plan-shared999_", out)
-        self.assertIn("preserved; all claims released", out)
+        self.assertIn("HOLD", out)
         self.assertNotIn("archived, incomplete now", out)
+        pool_line = next(
+            line for line in out.splitlines() if "POOL_plan-shared999_" in line
+        )
+        self.assertNotIn("ngc7000", pool_line)
+        code, out, _err = self.run_purge(*_RECLAIM_CALIBRATION)
+        self.assertEqual(code, 0, out)
+        self.assertIn("POOL_plan-shared999_", out)
+        self.assertIn("preserved; all claims released", out)
 
     def test_in_window_pool_surplus_archives_and_releases(self):
         """In-window surplus beyond the group total is preserved, not stranded."""
-        now = datetime.now(UTC).replace(microsecond=0)
+        now = _FIXED_NOW.replace(microsecond=0)
         captured_at = now - timedelta(hours=1)
         stamp = captured_at.strftime("%Y-%m-%dT%H:%M:%SZ")
         date = captured_at.date().isoformat()
@@ -425,12 +451,15 @@ class PurgeArchiveDoneTest(PurgeBase):
         self.assertEqual(manifest["counts"]["dark"]["expected"], 2)
         self.assertEqual(manifest["counts"]["dark"]["archived"], 5)
 
-        code, out, _err = self.run_purge()
+        code, out, _err = self.run_purge(
+            "--purge-calibration", "--calibration-retention-days", "1"
+        )
 
         self.assertEqual(code, 0, out)
         self.assertIn("POOL_plan-shared999_", out)
         self.assertIn("preserved; all claims released", out)
-        self.assertNotIn("HOLD", out)
+        self.assertIn("HOLD", out)
+        self.assertIn("within 1-day retention", out)
 
 
 # ------------------------------------------------------------ dry run
@@ -444,7 +473,7 @@ class PurgeDryRunTest(PurgeBase):
         self.seed_full()
         self.assertEqual(self.run_archive(), 0)
 
-        code, out, _err = self.run_purge()
+        code, out, _err = self.run_purge(*_RECLAIM_CALIBRATION)
 
         self.assertEqual(code, 0, out)
         self.assertIn("PRUNE", out)
@@ -483,7 +512,7 @@ class PurgeDryRunTest(PurgeBase):
         self.assertEqual(self.run_archive(), 0)
         (self.proj / "notes.json").write_text('{"foo": 1}', encoding="utf-8")
 
-        code, out, _err = self.run_purge()
+        code, out, _err = self.run_purge(*_RECLAIM_CALIBRATION)
 
         self.assertEqual(code, 0, out)
         self.assertIn("unrelated JSON file(s) ignored", out)
@@ -523,7 +552,7 @@ class PurgeApplyTest(PurgeBase):
         self.seed_full()
         self.assertEqual(self.run_archive(), 0)
 
-        code, out, _err = self.run_purge("--apply")
+        code, out, _err = self.run_purge("--apply", *_RECLAIM_CALIBRATION)
 
         self.assertEqual(code, 0, out)
         self.assertIn("📦", out)
@@ -549,7 +578,7 @@ class PurgeApplyTest(PurgeBase):
         """A quarantined directory is invisible to later runs (dot-dir pruned)."""
         self.seed_full()
         self.assertEqual(self.run_archive(), 0)
-        self.assertEqual(self.run_purge("--apply")[0], 0)
+        self.assertEqual(self.run_purge("--apply", *_RECLAIM_CALIBRATION)[0], 0)
 
         code, out, _err = self.run_purge()
 
@@ -564,7 +593,7 @@ class PurgeApplyTest(PurgeBase):
         self.assertEqual(self.run_archive(), 0)
         (self.quarantine / "M31_plan-abc123_").mkdir(parents=True)
 
-        code, _out, _err = self.run_purge("--apply")
+        code, _out, _err = self.run_purge("--apply", *_RECLAIM_CALIBRATION)
 
         self.assertEqual(code, 0)
         self.assertFalse((self.root / "M31_plan-abc123_").exists())
@@ -578,11 +607,51 @@ class PurgeApplyTest(PurgeBase):
         self.assertEqual(self.run_archive(), 0)
         self.seq_mock.return_value = True
 
-        code, _out, err = self.run_purge("--apply")
+        code, _out, err = self.run_purge("--apply", *_RECLAIM_CALIBRATION)
 
         self.assertEqual(code, 1)
         self.assertIn("RUNNING", err)
         self.assertIn("stop it before purging", err)
+        self.assertFalse(self.quarantine.exists())
+        self.assertEqual(self.root_dirs(), ["M31_plan-abc123_"])
+
+    def test_sequence_running_blocks_purge(self):
+        """A RUNNING sequence blocks deletion from an existing quarantine."""
+        self.seed_full()
+        child = self.quarantine / "legacy-light"
+        child.mkdir(parents=True)
+        self.purge_index.write_text(
+            json.dumps(
+                {
+                    "action": "quarantine",
+                    "dir": "legacy-light",
+                    "quarantine": ".quarantine/legacy-light",
+                    "claimants": [],
+                    "pooled_calibration_counts": {},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.seq_mock.return_value = True
+
+        code, _out, err = self.run_purge("--purge")
+
+        self.assertEqual(code, 1)
+        self.assertIn("RUNNING", err)
+        self.assertIn("stop it before purging", err)
+        self.assertTrue(child.is_dir())
+
+    def test_sequence_running_blocks_combined_apply_purge(self):
+        """A RUNNING sequence blocks both phases of combined flags."""
+        self.seed_full()
+        self.assertEqual(self.run_archive(), 0)
+        self.seq_mock.return_value = True
+
+        code, _out, err = self.run_purge("--apply", "--purge", *_RECLAIM_CALIBRATION)
+
+        self.assertEqual(code, 1)
+        self.assertIn("RUNNING", err)
         self.assertFalse(self.quarantine.exists())
         self.assertEqual(self.root_dirs(), ["M31_plan-abc123_"])
 
@@ -592,7 +661,7 @@ class PurgeApplyTest(PurgeBase):
         self.assertEqual(self.run_archive(), 0)
         self.seq_mock.side_effect = RuntimeError("connection refused")
 
-        code, out, _err = self.run_purge("--apply")
+        code, out, _err = self.run_purge("--apply", *_RECLAIM_CALIBRATION)
 
         self.assertEqual(code, 0, out)
         self.assertIn("unreachable", out)
@@ -603,9 +672,9 @@ class PurgeApplyTest(PurgeBase):
         """The purge leg deletes the quarantine and plan file; a re-run is a no-op."""
         self.seed_full()
         self.assertEqual(self.run_archive(), 0)
-        self.assertEqual(self.run_purge("--apply")[0], 0)
+        self.assertEqual(self.run_purge("--apply", *_RECLAIM_CALIBRATION)[0], 0)
 
-        code, out, _err = self.run_purge("--purge")
+        code, out, _err = self.run_purge("--purge", *_RECLAIM_CALIBRATION)
 
         self.assertEqual(code, 0, out)
         self.assertIn("purged", out)
@@ -670,6 +739,11 @@ class PurgeReleaseTest(PurgeBase):
 
         (self.proj / "m31.json").unlink()
         code, out, _err = self.run_purge()
+        self.assertEqual(code, 1, out)
+        self.assertIn("calibration library", out)
+        self.assertIn("HOLD", out)
+
+        code, out, _err = self.run_purge(*_RECLAIM_CALIBRATION)
         self.assertEqual(code, 0, out)
         self.assertIn("PRUNE", out)  # orphan + preserved → prunable
         self.assertIn("all claims released", out)
@@ -686,12 +760,18 @@ class PurgeReleaseTest(PurgeBase):
         # A's dir: darks preserved, but claimed by unreleased B
         self.assertIn("m33.json", out)
         self.assertIn("plan-bbb456: not archived", out)
+        self.assertIn("claimed by m33.json [plan-bbb456: not archived]", out)
         # B's own dir: nothing archived yet
         self.assertIn("M33_plan-bbb456_", out)
 
         self.assertEqual(self.run_archive("--all"), 0)  # waive B
 
         code, out, _err = self.run_purge()
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 prunable, 1 held", out)
+        self.assertIn("calibration library", out)
+
+        code, out, _err = self.run_purge(*_RECLAIM_CALIBRATION)
         self.assertEqual(code, 0, out)
         self.assertIn("2 prunable, 0 held", out)
         self.assertIn("PRUNE", out)
@@ -716,12 +796,13 @@ class PurgeReleaseTest(PurgeBase):
         victim.rename(victim.with_name(f"BAD_{victim.name}"))
         self.assertEqual(self.run_archive(), 0)  # 20/20 after the row drops
 
-        code, out, _err = self.run_purge()
+        code, out, _err = self.run_purge(*_RECLAIM_CALIBRATION)
         self.assertEqual(code, 0, out)
         self.assertIn("1 BAD_ reject twin(s)", out)
+        self.assertIn("BAD_ reject twin(s) ride with their directories", out)
         self.assertIn("PRUNE", out)
 
-        code, out, _err = self.run_purge("--apply")
+        code, out, _err = self.run_purge("--apply", *_RECLAIM_CALIBRATION)
         self.assertEqual(code, 0, out)
         rec = self.index_records()[0]
         self.assertEqual(rec["rejects"], 1)
@@ -770,7 +851,7 @@ class PurgeReleaseTest(PurgeBase):
             writer.writeheader()
             writer.writerows(rows)
 
-        code, out, _err = self.run_purge()
+        code, out, _err = self.run_purge(*_RECLAIM_CALIBRATION)
 
         self.assertIn("outside the imaging root", out)
         self.assertIn("never pruned", out)
@@ -796,6 +877,9 @@ class PurgeJunkTest(PurgeBase):
         """Seed the capture set plus a degenerate dark no group can credit."""
         self.seed_full()
         name = "2026-09-21_05-00-00_dark_60.00s_junk.fits"
+        # Keep the JUNK source in its own top-level directory so ordinary
+        # pooled calibration in seed_full cannot mask the exception.
+        self.token_dir = "Junk_plan-abc123_"
         path = self.frame("DARK", name, date="2026-09-21")
         self.write_metadata(
             "DARK",
@@ -834,9 +918,14 @@ class PurgeJunkTest(PurgeBase):
         code, out, _err = self.run_purge()
 
         self.assertEqual(code, 0, out)
-        self.assertIn("PRUNE", out)
-        self.assertIn("preserved; all claims released", out)
+        junk_line = next(
+            line for line in out.splitlines() if "Junk_plan-abc123_" in line
+        )
+        self.assertIn("PRUNE", junk_line)
+        self.assertIn("preserved; all claims released", junk_line)
+        self.assertNotIn("not preserved", junk_line)
         self.assertNotIn("not preserved", out)
+        self.assertIn("HOLD", out)  # unrelated pooled library stays by default
 
     def test_full_chain_quarantines_then_purges_the_junk_frame(self):
         """The junk frame rides into quarantine and out again with its dir."""
@@ -844,7 +933,7 @@ class PurgeJunkTest(PurgeBase):
         self.assertEqual(self.run_archive(), 0)
 
         self.assertEqual(self.run_purge("--apply")[0], 0)
-        self.assertEqual(self.root_dirs(), [])
+        self.assertEqual(self.root_dirs(), ["M31_plan-abc123_"])
         # The junk frame rode along with the directory into quarantine —
         # it was never a reason to keep the directory.
         self.assertTrue(
@@ -854,10 +943,939 @@ class PurgeJunkTest(PurgeBase):
         code, out, _err = self.run_purge("--purge")
 
         self.assertEqual(code, 0, out)
-        self.assertEqual(self.root_dirs(), [])
+        self.assertEqual(self.root_dirs(), ["M31_plan-abc123_"])
         self.assertFalse(self.quarantine.exists())
         self.assertFalse(any(self.root.rglob(junk.name)))
-        self.assertFalse((self.proj / "m31.json").exists())  # file swept too
+        self.assertTrue((self.proj / "m31.json").exists())
+
+
+class PurgeCalibrationPolicyTest(PurgeBase):
+    """Default retention, opt-in age gates, receipts, and D1 plan cleanup."""
+
+    def _archive_full(self) -> None:
+        self.seed_full()
+        self.assertEqual(self.run_archive(), 0)
+
+    def _set_calibration_timestamp(self, image_type: str, timestamp: str) -> None:
+        rows = self.csv_rows()[image_type]
+        for row in rows:
+            row["ExposureStartUTC"] = timestamp
+        self.write_metadata(image_type, rows)
+
+    def _move_calibration_to_pool(self) -> None:
+        for image_type in ("FLAT", "DARK", "BIAS"):
+            rows = self.csv_rows()[image_type]
+            for row in rows:
+                old = Path(row["FilePath"])
+                pool_path = (
+                    self.root
+                    / "POOL_plan-shared999_"
+                    / old.parent.parent.name
+                    / image_type
+                    / old.name
+                )
+                pool_path.parent.mkdir(parents=True, exist_ok=True)
+                old.rename(pool_path)
+                row["FilePath"] = str(pool_path)
+            self.write_metadata(image_type, rows)
+
+    def _seed_and_archive_junk(self) -> Path:
+        self.seed_full()
+        self.token_dir = "Junk_plan-abc123_"
+        junk = self.frame(
+            "DARK", "2026-09-21_05-00-00_dark_60.00s_junk.fits", date="2026-09-21"
+        )
+        self.write_metadata(
+            "DARK",
+            [
+                {
+                    "ImageType": "DARK",
+                    "FilePath": str(junk),
+                    "Duration": "0.00003",
+                    "ExposureStartUTC": "2027-01-01T00:00:00Z",
+                }
+            ],
+            date="2026-09-21",
+        )
+        self.assertEqual(self.run_archive(), 0)
+        return junk
+
+    def test_opt_in_with_unreleased_claimant_still_holds(self):
+        """Retention opt-in does not bypass an unreleased pooled claimant."""
+        self.seed_full()
+        self.seed_plan_b()
+        self.assertEqual(self.run_archive(), 0)
+
+        code, out, _err = self.run_purge(*_RECLAIM_CALIBRATION)
+
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOLD", out)
+        self.assertIn("claimed by m33.json [plan-bbb456: not archived]", out)
+        self.assertNotIn("within 1-day retention", out)
+
+    def test_old_unpreserved_surplus_is_held_with_opt_in(self):
+        """An old calibration source absent from manifests remains held."""
+        path = self.frame("DARK", "old-unpreserved-dark.fits")
+        self.write_metadata(
+            "DARK",
+            [
+                {
+                    "ImageType": "DARK",
+                    "FilePath": str(path),
+                    "Duration": "60.0",
+                    "ExposureStartUTC": "2020-01-01T00:00:00Z",
+                }
+            ],
+        )
+
+        code, out, _err = self.run_purge(*_RECLAIM_CALIBRATION)
+
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOLD", out)
+        self.assertIn("not preserved — run nina-archive first", out)
+
+    def test_retention_days_alone_does_not_enable_reclamation(self):
+        """A short age setting has no effect unless the opt-in flag is present."""
+        self._archive_full()
+
+        code, out, _err = self.run_purge("--calibration-retention-days", "1")
+
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOLD", out)
+        self.assertIn("pooled darks, biases, flats retained", out)
+        self.assertNotIn("PRUNE", out)
+
+    def test_default_holds_dark_bias_flat_after_all_claimants_release(self):
+        """Released archived claims do not release the future calibration pool."""
+        self._archive_full()
+
+        code, out, _err = self.run_purge()
+
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOLD", out)
+        self.assertIn("pooled darks, biases, flats retained", out)
+        self.assertIn("dark=10 bias=10 flat=10", out)
+        self.assertNotIn("preserved; all claims released", out)
+        self.assertFalse(self.quarantine.exists())
+        self.assertFalse(self.purge_index.exists())
+
+    def test_opt_in_allows_only_expired_preserved_released_pool_frames(self):
+        """Opt-in makes old, preserved, released pool frames prune-eligible."""
+        self._archive_full()
+
+        code, out, _err = self.run_purge(*_RECLAIM_CALIBRATION)
+
+        self.assertEqual(code, 0, out)
+        self.assertIn("PRUNE", out)
+        self.assertIn("preserved; all claims released", out)
+        self.assertNotIn("HOLD", out)
+
+    def test_unpreserved_pool_frames_stay_held_with_opt_in(self):
+        """The retention opt-in never substitutes for an archive copy."""
+        self.seed_full()
+
+        code, out, _err = self.run_purge(*_RECLAIM_CALIBRATION)
+
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOLD", out)
+        self.assertIn("not preserved — run nina-archive first", out)
+
+    def test_released_claimant_broken_by_archive_still_holds(self):
+        """A stale archived plan keeps its selected frames held despite age."""
+        self._archive_full()
+        archived_plan = self.dest / "m31__plan-abc123" / "plan.json"
+        archived_plan.write_text('{"stale": true}', encoding="utf-8")
+
+        code, out, err = self.run_purge(*_RECLAIM_CALIBRATION)
+
+        self.assertEqual(code, 1, out)
+        self.assertIn("archive is stale, re-run nina-archive --force first", err)
+        self.assertIn("HOLD", out)
+
+    def test_missing_timestamp_never_expires(self):
+        """A blank ExposureStartUTC stays held after the age opt-in."""
+        self._archive_full()
+        self._set_calibration_timestamp("DARK", "")
+        (self.proj / "m31.json").unlink()
+
+        code, out, _err = self.run_purge(*_RECLAIM_CALIBRATION)
+
+        self.assertEqual(code, 1, out)
+        self.assertIn("no usable ExposureStartUTC", out)
+        self.assertIn("HOLD", out)
+
+    def test_malformed_and_future_timestamps_never_expire(self):
+        """Malformed and future UTC starts cannot pass the retention cutoff."""
+        self._archive_full()
+        self._set_calibration_timestamp("FLAT", "not-a-date")
+        (self.proj / "m31.json").unlink()
+
+        code, out, _err = self.run_purge(*_RECLAIM_CALIBRATION)
+
+        self.assertEqual(code, 1, out)
+        self.assertIn("no usable ExposureStartUTC", out)
+        self.assertIn("HOLD", out)
+
+        self._set_calibration_timestamp("FLAT", "2027-01-01T00:00:00Z")
+        code, out, _err = self.run_purge(*_RECLAIM_CALIBRATION)
+
+        self.assertEqual(code, 1, out)
+        self.assertIn("within 1-day retention", out)
+        self.assertIn("HOLD", out)
+
+    def test_retention_boundary_is_inclusive(self):
+        """A timestamp exactly on the cutoff is expired."""
+        row = {
+            "image_type": "DARK",
+            "exposure_start_utc": (_FIXED_NOW - timedelta(days=1)).isoformat(),
+        }
+
+        status, instant = purge_mod._calibration_retention(
+            row,
+            now=_FIXED_NOW,
+            opt_in=True,
+            days=1,
+            junk_sources=set(),
+        )
+
+        self.assertEqual(status, "expired")
+        self.assertEqual(instant, (_FIXED_NOW - timedelta(days=1)).replace(tzinfo=None))
+
+    def test_negative_or_zero_retention_days_exits_two(self):
+        """The CLI rejects zero and negative retention days with usage status."""
+        for days in ("0", "-1"):
+            with self.subTest(days=days):
+                code, _out, _err = self.run_purge("--calibration-retention-days", days)
+                self.assertEqual(code, 2)
+
+    def test_junk_manifest_entry_exempts_age_gate(self):
+        """A trusted JUNK manifest source has no calibration age gate."""
+        junk = self._seed_and_archive_junk()
+
+        code, out, _err = self.run_purge()
+
+        self.assertEqual(code, 0, out)
+        self.assertIn("Junk_plan-abc123_", out)
+        self.assertIn("PRUNE", out)
+        self.assertNotIn(str(junk), out)
+
+    def test_junk_and_calibration_conflict_is_conservative(self):
+        """Ordinary calibration wins when manifests disagree about one source."""
+        junk = self._seed_and_archive_junk()
+        ordinary = self.dest / "ordinary"
+        ordinary.mkdir()
+        (ordinary / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "plan_id": "plan-ordinary999",
+                    "complete": True,
+                    "files": [{"source": str(junk), "type": "DARK"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        code, out, _err = self.run_purge(*_RECLAIM_CALIBRATION)
+
+        self.assertEqual(code, 0, out)  # other light directory remains actionable
+        self.assertIn("Junk_plan-abc123_", out)
+        self.assertIn("HOLD", out)
+        self.assertIn("pooled darks within 1-day retention", out)
+
+    def test_mixed_light_and_calibration_holds_whole_directory(self):
+        """One held pooled source holds its mixed top-level directory."""
+        self._archive_full()
+
+        code, out, _err = self.run_purge()
+
+        self.assertEqual(code, 1, out)
+        self.assertIn("M31_plan-abc123_", out)
+        self.assertIn("HOLD", out)
+        self.assertIn("pooled darks, biases, flats retained", out)
+
+    def test_lights_only_directory_still_prunes(self):
+        """A separate light-only top-level directory remains prune-eligible."""
+        self.seed_full()
+        self._move_calibration_to_pool()
+        self.assertEqual(self.run_archive(), 0)
+
+        code, out, _err = self.run_purge()
+
+        self.assertEqual(code, 0, out)
+        self.assertIn("PRUNE", out)
+        light_line = next(
+            line for line in out.splitlines() if "M31_plan-abc123_" in line
+        )
+        self.assertIn("PRUNE", light_line)
+        self.assertIn("HOLD", out)  # the separate pool directory is retained
+
+    def test_report_only_writes_nothing(self):
+        """The report-only policy check creates neither index nor quarantine."""
+        self._archive_full()
+
+        code, out, _err = self.run_purge()
+
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOLD", out)
+        self.assertFalse(self.quarantine.exists())
+        self.assertFalse(self.purge_index.exists())
+
+    def test_apply_writes_retention_receipt(self):
+        """Apply records the opt-in age decision needed by the purge gate."""
+        self._archive_full()
+
+        code, out, _err = self.run_purge("--apply", *_RECLAIM_CALIBRATION)
+
+        self.assertEqual(code, 0, out)
+        [record] = self.index_records()
+        self.assertEqual(
+            record["image_type_counts"],
+            {"LIGHT": 20, "DARK": 10, "BIAS": 10, "FLAT": 10},
+        )
+        self.assertEqual(
+            record["pooled_calibration_counts"],
+            {"DARK": 10, "BIAS": 10, "FLAT": 10},
+        )
+        self.assertTrue(record["calibration_retention"]["opt_in"])
+        receipt = record["retention_receipt"]
+        self.assertTrue(receipt["opt_in"])
+        self.assertEqual(receipt["days"], 1)
+        self.assertEqual(receipt["expired"], 30)
+        self.assertEqual(receipt["within_retention"], 0)
+        self.assertEqual(receipt["timestamp_unknown"], 0)
+        self.assertEqual(receipt["junk_exempt"], 0)
+
+    def test_legacy_quarantine_without_receipt_is_kept(self):
+        """A calibration-bearing legacy quarantine fails closed without proof."""
+        self.seed_full()
+        child = self.quarantine / "legacy"
+        child.mkdir(parents=True)
+        dark = child / "legacy-dark.fits"
+        dark.write_bytes(b"legacy calibration")
+        (child / "ImageMetaData.csv").write_text(
+            "ImageType,FilePath,Duration,ExposureStartUTC\n"
+            f"DARK,{dark},60.0,2020-01-01T00:00:00Z\n",
+            encoding="utf-8",
+        )
+        self.purge_index.write_text(
+            json.dumps(
+                {
+                    "action": "quarantine",
+                    "dir": "legacy",
+                    "quarantine": ".quarantine/legacy",
+                    "claimants": [],
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        index_record = self.index_records()[0]
+        self.assertNotIn("pooled_calibration_counts", index_record)
+        self.assertNotIn("retention_receipt", index_record)
+
+        code, out, _err = self.run_purge("--purge")
+
+        self.assertEqual(code, 1, out)
+        self.assertIn("kept in quarantine", out)
+        self.assertTrue(child.is_dir())
+        self.assertTrue(dark.is_file())
+
+    def test_combined_apply_purge_with_opt_in(self):
+        """Combined flags quarantine then purge under the same retention receipt."""
+        self._archive_full()
+
+        code, out, _err = self.run_purge("--apply", "--purge", *_RECLAIM_CALIBRATION)
+
+        self.assertEqual(code, 0, out)
+        self.assertIn("purged 1 quarantined item(s)", out)
+        self.assertIn("removed plan file", out)
+        self.assertFalse(self.quarantine.exists())
+        self.assertFalse((self.proj / "m31.json").exists())
+        actions = [record["action"] for record in self.index_records()]
+        self.assertEqual(actions, ["quarantine", "purge", "plan-file"])
+
+    def test_plan_file_removed_while_calibration_retained(self):
+        """Retained shared calibration does not pin the plan file (D1)."""
+        self.seed_full()
+        self._move_calibration_to_pool()
+        self.assertEqual(self.run_archive(), 0)
+
+        code, out, _err = self.run_purge("--apply")
+
+        self.assertEqual(code, 0, out)
+        self.assertTrue((self.root / "POOL_plan-shared999_").is_dir())
+        self.assertTrue((self.proj / "m31.json").is_file())
+
+        code, out, _err = self.run_purge("--purge")
+
+        self.assertEqual(code, 0, out)
+        self.assertIn("removed plan file", out)
+        self.assertFalse((self.proj / "m31.json").exists())
+        self.assertTrue((self.root / "POOL_plan-shared999_").is_dir())
+
+
+class PurgeManifestTrustTest(PurgeBase):
+    """Only verified JUNK classifications grant calibration exemptions."""
+
+    def _seed_dark_source(self) -> Path:
+        path = self.frame("DARK", "trust-boundary-dark.fits")
+        self.write_metadata(
+            "DARK",
+            [
+                {
+                    "ImageType": "DARK",
+                    "FilePath": str(path),
+                    "Duration": "60.0",
+                    "ExposureStartUTC": "2020-01-01T00:00:00Z",
+                }
+            ],
+        )
+        return path
+
+    def _write_manifest(
+        self,
+        folder_name: str,
+        *,
+        plan_id: str,
+        source: Path,
+        image_type: str,
+        verified: bool = False,
+        complete: bool = True,
+    ) -> None:
+        folder = self.dest / folder_name
+        folder.mkdir(parents=True)
+        entry = {"type": image_type, "source": str(source)}
+        manifest = {
+            "version": 2,
+            "plan_id": plan_id,
+            "complete": complete,
+            "files": [entry],
+        }
+        if verified:
+            relative = f"{image_type.lower()}/{source.name}"
+            archived = folder / relative
+            archived.parent.mkdir(parents=True)
+            archived.write_bytes(source.read_bytes())
+            entry.update({"path": relative, "bytes": archived.stat().st_size})
+            manifest.update(
+                {
+                    "file_count": 1,
+                    "archive_integrity": {
+                        "status": "verified",
+                        "selected_source_count": 1,
+                        "copied_source_count": 1,
+                        "unverified_source_count": 0,
+                    },
+                }
+            )
+        (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    def _mutate_manifest_entry(self, folder_name: str, **changes) -> dict:
+        path = self.dest / folder_name / "manifest.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest["files"][0].update(changes)
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        return manifest
+
+    def test_integrity_rejects_missing_type(self):
+        """A verified manifest cannot omit a file's frame type."""
+        dark = self._seed_dark_source()
+        self._write_manifest(
+            "missing-type",
+            plan_id="plan-missingtype",
+            source=dark,
+            image_type="DARK",
+            verified=True,
+        )
+        manifest = json.loads(
+            (self.dest / "missing-type" / "manifest.json").read_text(encoding="utf-8")
+        )
+        manifest["files"][0].pop("type")
+        (self.dest / "missing-type" / "manifest.json").write_text(
+            json.dumps(manifest), encoding="utf-8"
+        )
+
+        issue = purge_mod._archive_integrity_issue(self.dest / "missing-type", manifest)
+
+        self.assertIn("type is missing or unsupported", issue)
+
+    def test_integrity_rejects_unsupported_type(self):
+        """A verified file type outside the archive folders is rejected."""
+        dark = self._seed_dark_source()
+        self._write_manifest(
+            "unsupported-type",
+            plan_id="plan-unsupported",
+            source=dark,
+            image_type="DARK",
+            verified=True,
+        )
+        manifest = self._mutate_manifest_entry("unsupported-type", type="DARKFLAT")
+
+        issue = purge_mod._archive_integrity_issue(
+            self.dest / "unsupported-type", manifest
+        )
+
+        self.assertIn("type is missing or unsupported", issue)
+
+    def test_integrity_rejects_type_folder_mismatch(self):
+        """A real DARK copied under darks cannot be relabelled as JUNK."""
+        dark = self._seed_dark_source()
+        self._write_manifest(
+            "mismatched-type",
+            plan_id="plan-mismatch",
+            source=dark,
+            image_type="DARK",
+            verified=True,
+        )
+        manifest = self._mutate_manifest_entry("mismatched-type", type="JUNK")
+
+        issue = purge_mod._archive_integrity_issue(
+            self.dest / "mismatched-type", manifest
+        )
+        self.assertIn("path is not under junk/", issue)
+
+        code, out, err = self.run_purge()
+
+        self.assertEqual(code, 1, out)
+        self.assertIn("invalid archive integrity", err)
+        self.assertIn("HOLD", out)
+        self.assertIn("not preserved — run nina-archive first", out)
+        self.assertNotIn("PRUNE", out)
+
+    def test_integrity_accepts_junk_under_junk_folder(self):
+        """A verified JUNK source under junk/ passes and receives exemption."""
+        dark = self._seed_dark_source()
+        self._write_manifest(
+            "proper-junk",
+            plan_id="plan-properjunk",
+            source=dark,
+            image_type="JUNK",
+            verified=True,
+        )
+        manifest = json.loads(
+            (self.dest / "proper-junk" / "manifest.json").read_text(encoding="utf-8")
+        )
+
+        self.assertIsNone(
+            purge_mod._archive_integrity_issue(self.dest / "proper-junk", manifest)
+        )
+        code, out, _err = self.run_purge()
+
+        self.assertEqual(code, 0, out)
+        self.assertIn("PRUNE", out)
+        self.assertNotIn("HOLD", out)
+
+    def test_rejected_integrity_receipt_does_not_preserve_sources(self):
+        """An invalid receipt contributes neither preservation nor JUNK trust."""
+        dark = self._seed_dark_source()
+        self._write_manifest(
+            "invalid-receipt",
+            plan_id="plan-invalidreceipt",
+            source=dark,
+            image_type="DARK",
+            verified=True,
+        )
+        self._mutate_manifest_entry("invalid-receipt", type="UNKNOWN")
+
+        by_plan, preserved, _junk, _ordinary, _warnings = purge_mod._read_manifests(
+            self.dest
+        )
+        self.assertEqual(by_plan, {})
+        self.assertNotIn(str(dark), preserved)
+
+        code, out, err = self.run_purge()
+
+        self.assertEqual(code, 1, out)
+        self.assertIn("invalid archive integrity", err)
+        self.assertIn("not preserved — run nina-archive first", out)
+        self.assertIn("HOLD", out)
+
+    def test_manifest_path_traversal_rejected(self):
+        """A JUNK entry cannot escape junk/ with parent path components."""
+        dark = self._seed_dark_source()
+        self._write_manifest(
+            "traversal",
+            plan_id="plan-traversal",
+            source=dark,
+            image_type="JUNK",
+            verified=True,
+        )
+        manifest = self._mutate_manifest_entry(
+            "traversal", path=f"junk/../darks/{dark.name}"
+        )
+
+        issue = purge_mod._archive_integrity_issue(self.dest / "traversal", manifest)
+        self.assertIn("not a safe relative path", issue)
+        by_plan, preserved, _junk, _ordinary, _warnings = purge_mod._read_manifests(
+            self.dest
+        )
+        self.assertEqual(by_plan, {})
+        self.assertNotIn(str(dark), preserved)
+
+        code, out, err = self.run_purge()
+
+        self.assertEqual(code, 1, out)
+        self.assertIn("invalid archive integrity", err)
+        self.assertIn("HOLD", out)
+        self.assertIn("not preserved — run nina-archive first", out)
+
+    def test_manifest_absolute_path_rejected(self):
+        """An absolute archive path cannot satisfy the verified receipt."""
+        dark = self._seed_dark_source()
+        self._write_manifest(
+            "absolute-path",
+            plan_id="plan-absolutepath",
+            source=dark,
+            image_type="JUNK",
+            verified=True,
+        )
+        manifest = self._mutate_manifest_entry(
+            "absolute-path",
+            path=str((self.dest / "absolute-path" / "junk" / dark.name).resolve()),
+        )
+
+        issue = purge_mod._archive_integrity_issue(
+            self.dest / "absolute-path", manifest
+        )
+
+        self.assertIn("not a safe relative path", issue)
+
+    def test_manifest_lowercase_type_rejected(self):
+        """Integrity receipts require exact archive type keys."""
+        dark = self._seed_dark_source()
+        self._write_manifest(
+            "lowercase-type",
+            plan_id="plan-lowercase",
+            source=dark,
+            image_type="DARK",
+            verified=True,
+        )
+        manifest = self._mutate_manifest_entry("lowercase-type", type="dark")
+
+        issue = purge_mod._archive_integrity_issue(
+            self.dest / "lowercase-type", manifest
+        )
+
+        self.assertIn("type is missing or unsupported", issue)
+
+    def test_legacy_manifest_junk_does_not_grant_age_exemption(self):
+        """A legacy JUNK label preserves but cannot release a dark source."""
+        dark = self._seed_dark_source()
+        self._write_manifest(
+            "legacy-junk",
+            plan_id="plan-legacyjunk",
+            source=dark,
+            image_type="JUNK",
+        )
+
+        code, out, _err = self.run_purge()
+
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOLD", out)
+        self.assertIn("pooled darks retained", out)
+        self.assertNotIn("PRUNE", out)
+
+    def test_verified_manifest_junk_grants_age_exemption(self):
+        """A verified JUNK receipt makes a dark source prune without opt-in."""
+        dark = self._seed_dark_source()
+        self._write_manifest(
+            "verified-junk",
+            plan_id="plan-verifiedjunk",
+            source=dark,
+            image_type="JUNK",
+            verified=True,
+        )
+
+        code, out, _err = self.run_purge()
+
+        self.assertEqual(code, 0, out)
+        self.assertIn("PRUNE", out)
+        self.assertIn("preserved; all claims released", out)
+        self.assertNotIn("HOLD", out)
+
+    def test_duplicate_plan_id_manifests_conflict_is_conservative(self):
+        """Duplicate manifests accumulate JUNK and ordinary types before merge."""
+        dark = self._seed_dark_source()
+        self._write_manifest(
+            "a-junk",
+            plan_id="plan-duplicate",
+            source=dark,
+            image_type="JUNK",
+            verified=True,
+            complete=False,
+        )
+        self._write_manifest(
+            "b-ordinary",
+            plan_id="plan-duplicate",
+            source=dark,
+            image_type="DARK",
+        )
+
+        by_plan, preserved, junk_sources, ordinary_calibration, warnings = (
+            purge_mod._read_manifests(self.dest)
+        )
+        self.assertIn(str(dark), preserved)
+        self.assertIn(str(dark), junk_sources)
+        self.assertIn(str(dark), ordinary_calibration)
+        self.assertEqual(by_plan["plan-duplicate"]["files"][0]["type"], "JUNK")
+        self.assertEqual(warnings, [])
+
+        code, out, _err = self.run_purge()
+
+        self.assertEqual(code, 1, out)
+        self.assertIn("HOLD", out)
+        self.assertIn("pooled darks retained", out)
+        self.assertNotIn("PRUNE", out)
+
+
+class PurgeReceiptTest(PurgeBase):
+    """Retention receipts fail closed unless complete and count-consistent."""
+
+    @staticmethod
+    def _record() -> dict:
+        return {
+            "pooled_calibration_counts": {"DARK": 2},
+            "retention_receipt": {
+                "opt_in": True,
+                "days": 30,
+                "cutoff_utc": "2026-01-01T00:00:00",
+                "expired": 2,
+                "within_retention": 0,
+                "timestamp_unknown": 0,
+                "junk_exempt": 0,
+            },
+        }
+
+    def test_receipt_rejects_missing_receipt(self):
+        """A missing receipt cannot authorize deleting a calibration child."""
+        record = self._record()
+        record.pop("retention_receipt")
+
+        self.assertIn("no retention receipt", purge_mod._receipt_issue(record))
+
+    def test_receipt_rejects_missing_days_or_cutoff(self):
+        """Both retention window components are mandatory receipt fields."""
+        for key in ("days", "cutoff_utc"):
+            with self.subTest(key=key):
+                record = self._record()
+                record["retention_receipt"].pop(key)
+
+                issue = purge_mod._receipt_issue(record)
+
+                self.assertIsNotNone(issue)
+                self.assertIn("incomplete", issue)
+
+    def test_receipt_rejects_zero_expired(self):
+        """A receipt without any age-qualified pool frame is not releasable."""
+        record = self._record()
+        record["retention_receipt"]["expired"] = 0
+
+        issue = purge_mod._receipt_issue(record)
+
+        self.assertIsNotNone(issue)
+
+    def test_receipt_rejects_count_sum_mismatch(self):
+        """Receipt age counts must agree with the recorded pool size."""
+        record = self._record()
+        record["retention_receipt"]["expired"] = 1
+
+        issue = purge_mod._receipt_issue(record)
+
+        self.assertIsNotNone(issue)
+        self.assertIn("does not match", issue)
+
+    def test_receipt_rejects_non_calibration_type_key(self):
+        """Only DARK, BIAS, and FLAT keys are valid pooled counts."""
+        record = self._record()
+        record["pooled_calibration_counts"] = {"LIGHT": 2}
+
+        issue = purge_mod._receipt_issue(record)
+
+        self.assertIsNotNone(issue)
+        self.assertIn("incomplete", issue)
+
+    def test_receipt_rejects_whitespace_only_cutoff(self):
+        """A whitespace-only cutoff is incomplete, not a usable receipt."""
+        record = self._record()
+        record["retention_receipt"]["cutoff_utc"] = " \t "
+
+        issue = purge_mod._receipt_issue(record)
+
+        self.assertIsNotNone(issue)
+        self.assertIn("incomplete", issue)
+
+    def test_receipt_rejects_non_bool_counters(self):
+        """Boolean values are not accepted as integer receipt counters."""
+        record = self._record()
+        record["retention_receipt"]["expired"] = True
+
+        issue = purge_mod._receipt_issue(record)
+
+        self.assertIsNotNone(issue)
+        self.assertIn("incomplete", issue)
+
+    def test_receipt_rejects_nonzero_within_retention(self):
+        """Any within-window frame keeps a calibration-bearing child."""
+        record = self._record()
+        record["retention_receipt"]["expired"] = 1
+        record["retention_receipt"]["within_retention"] = 1
+
+        issue = purge_mod._receipt_issue(record)
+
+        self.assertEqual(issue, "calibration retained by policy")
+
+    def test_receipt_rejects_nonzero_timestamp_unknown(self):
+        """An unknown timestamp prevents the receipt from authorizing purge."""
+        record = self._record()
+        record["retention_receipt"]["expired"] = 1
+        record["retention_receipt"]["timestamp_unknown"] = 1
+
+        issue = purge_mod._receipt_issue(record)
+
+        self.assertEqual(issue, "calibration retained by policy")
+
+    def test_receipt_rejects_non_dict_pooled_counts(self):
+        """Pooled frame counts must be an image-type mapping."""
+        record = self._record()
+        record["pooled_calibration_counts"] = []
+
+        issue = purge_mod._receipt_issue(record)
+
+        self.assertIsNotNone(issue)
+        self.assertIn("incomplete", issue)
+
+    def test_receipt_accepts_complete_consistent_receipt(self):
+        """A complete opt-in receipt with matching expired counts is valid."""
+        self.assertIsNone(purge_mod._receipt_issue(self._record()))
+
+    def test_zero_count_record_still_purges(self):
+        """A canonical empty calibration histogram identifies a light-only child."""
+        self.seed_full()
+        child = self.quarantine / "light-only"
+        child.mkdir(parents=True)
+        (child / "light.fits").write_bytes(b"light")
+        self.purge_index.write_text(
+            json.dumps(
+                {
+                    "action": "quarantine",
+                    "dir": child.name,
+                    "quarantine": ".quarantine/light-only",
+                    "claimants": [],
+                    "pooled_calibration_counts": {},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        code, out, _err = self.run_purge("--purge")
+
+        self.assertEqual(code, 0, out)
+        self.assertIn("purged 1 quarantined item(s)", out)
+        self.assertFalse(child.exists())
+
+    def test_invalid_receipts_keep_quarantine_children_end_to_end(self):
+        """Every rejected receipt keeps its calibration-bearing child on disk."""
+        self.seed_full()
+        child = self.quarantine / "receipt-child"
+        child.mkdir(parents=True)
+        (child / "dark.fits").write_bytes(b"dark calibration")
+        base = self._record()
+        invalid: list[tuple[str, dict]] = []
+
+        no_receipt = dict(base)
+        no_receipt.pop("retention_receipt")
+        invalid.append(("missing receipt", no_receipt))
+        for key in ("days", "cutoff_utc"):
+            incomplete = self._record()
+            incomplete["retention_receipt"].pop(key)
+            invalid.append((f"missing {key}", incomplete))
+        zero_expired = self._record()
+        zero_expired["retention_receipt"]["expired"] = 0
+        invalid.append(("zero expired", zero_expired))
+        mismatch = self._record()
+        mismatch["retention_receipt"]["expired"] = 1
+        invalid.append(("count sum mismatch", mismatch))
+        non_calibration = self._record()
+        non_calibration["pooled_calibration_counts"] = {"LIGHT": 2}
+        invalid.append(("non-calibration key", non_calibration))
+
+        for label, receipt_data in invalid:
+            with self.subTest(label=label):
+                record = {
+                    "action": "quarantine",
+                    "dir": child.name,
+                    "quarantine": ".quarantine/receipt-child",
+                    "claimants": [],
+                    **receipt_data,
+                }
+                self.purge_index.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+                code, out, _err = self.run_purge("--purge")
+
+                self.assertEqual(code, 1, out)
+                self.assertIn("kept in quarantine", out)
+                self.assertTrue(child.is_dir(), label)
+                self.assertTrue((child / "dark.fits").is_file(), label)
+
+        valid_record = {
+            "action": "quarantine",
+            "dir": child.name,
+            "quarantine": ".quarantine/receipt-child",
+            "claimants": [],
+            **self._record(),
+        }
+        self.purge_index.write_text(json.dumps(valid_record) + "\n", encoding="utf-8")
+
+        code, out, _err = self.run_purge("--purge")
+
+        self.assertEqual(code, 0, out)
+        self.assertIn("purged 1 quarantined item(s)", out)
+        self.assertFalse(child.exists())
+
+    def test_malformed_quarantine_records_are_kept(self):
+        """Malformed claimant, path, or positive-count fields fail closed."""
+        self.seed_full()
+        cases = (
+            ("bad-claimants", {"claimants": "plan-abc123"}),
+            ("bad-quarantine", {"quarantine": 42}),
+            (
+                "bad-zero-count",
+                {
+                    "pooled_calibration_counts": {"DARK": 0},
+                    "retention_receipt": self._record()["retention_receipt"],
+                },
+            ),
+            (
+                "bad-negative-count",
+                {
+                    "pooled_calibration_counts": {"DARK": -1},
+                    "retention_receipt": self._record()["retention_receipt"],
+                },
+            ),
+        )
+        for name, changes in cases:
+            child = self.quarantine / name
+            child.mkdir(parents=True)
+            (child / "dark.fits").write_bytes(b"dark calibration")
+            record = {
+                "action": "quarantine",
+                "dir": name,
+                "quarantine": f".quarantine/{name}",
+                "claimants": [],
+                "pooled_calibration_counts": {},
+                **changes,
+            }
+
+            self.purge_index.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+            code, out, _err = self.run_purge("--purge")
+
+            self.assertEqual(code, 1, out)
+            self.assertIn("malformed quarantine record — restore and re-classify", out)
+            self.assertTrue(child.is_dir(), child.name)
+            self.assertTrue((child / "dark.fits").is_file(), child.name)
+            shutil.rmtree(child)
 
 
 class PurgePlanFileTest(PurgeBase):
@@ -887,6 +1905,127 @@ class PurgePlanFileTest(PurgeBase):
         with mock.patch.object(metadata_mod, "resolve_imaging_root", _resolve):
             return asyncio.run(plans_mod.audit_plans(project_dir=str(self.proj)))
 
+    def _copy_quarantine_metadata_visible(self, child: Path) -> None:
+        """Expose metadata rows again while their recorded sources stay quarantined."""
+        for metadata_path in child.rglob("ImageMetaData.csv"):
+            target = self.root / "visible-metadata" / metadata_path.relative_to(child)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(metadata_path, target)
+
+    def _seed_quarantined_plan_with_visible_metadata(
+        self,
+    ) -> tuple[Path, Path, dict]:
+        """Quarantine a plan tree and expose its rows for the next purge pass."""
+        self.seed_full()
+        self.assertEqual(self.run_archive(), 0)
+        self.assertEqual(self.run_purge("--apply", *_RECLAIM_CALIBRATION)[0], 0)
+        child = self.quarantine / "M31_plan-abc123_"
+        self._copy_quarantine_metadata_visible(child)
+        records = self.index_records()
+        [record] = records
+        self.assertEqual(record["action"], "quarantine")
+        return self.proj / "m31.json", child, record
+
+    def _seed_malformed_claimant_quarantine(self) -> tuple[Path, Path]:
+        """Archive and quarantine a plan's lights, then corrupt its claim list."""
+        plan_file, child, record = self._seed_quarantined_plan_with_visible_metadata()
+        record["claimants"] = [1, 2]
+        self.purge_index.write_text(json.dumps(record) + "\n", encoding="utf-8")
+        return plan_file, child
+
+    def test_malformed_claimants_keeps_plan_file(self):
+        """Untrustworthy quarantine claims suppress the destructive plan sweep."""
+        plan_file, child = self._seed_malformed_claimant_quarantine()
+
+        code, out, err = self.run_purge("--purge")
+
+        self.assertEqual(code, 1)
+        self.assertIn("malformed quarantine record", out)
+        self.assertIn("plan files kept:", out + err)
+        self.assertTrue(child.is_dir())
+        self.assertTrue(plan_file.is_file())
+
+    def test_indeterminate_quarantine_keeps_plan_file_in_report_mode(self):
+        """Report mode also refuses to preview retiring files under uncertainty."""
+        plan_file, child = self._seed_malformed_claimant_quarantine()
+
+        code, out, err = self.run_purge()
+
+        self.assertEqual(code, 1)
+        self.assertIn("plan files kept:", out + err)
+        self.assertNotIn("would remove plan file", out)
+        self.assertTrue(child.is_dir())
+        self.assertTrue(plan_file.is_file())
+
+    def test_receipt_failure_marks_quarantine_indeterminate(self):
+        """A bad receipt blocks plan retirement even with valid claimant ids."""
+        plan_file, child, record = self._seed_quarantined_plan_with_visible_metadata()
+        self.assertEqual(record["claimants"], ["plan-abc123"])
+        receipt = record["retention_receipt"]
+        receipt["expired"] -= 1
+        receipt["within_retention"] += 1
+        self.purge_index.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+        code, out, err = self.run_purge("--purge")
+
+        self.assertEqual(code, 1)
+        self.assertIn("calibration retained by policy", out)
+        self.assertIn("plan files kept:", out + err)
+        self.assertTrue(child.is_dir())
+        self.assertTrue(plan_file.is_file())
+
+    def test_malformed_quarantine_path_marks_indeterminate(self):
+        """Unresolvable quarantine paths keep children and suppress plan sweeps."""
+        plan_file, child, record = self._seed_quarantined_plan_with_visible_metadata()
+
+        for quarantine_value in (42, "not-a-child"):
+            with self.subTest(quarantine=quarantine_value):
+                record["quarantine"] = quarantine_value
+                self.purge_index.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+                code, out, err = self.run_purge("--purge")
+
+                self.assertEqual(code, 1)
+                self.assertIn("malformed quarantine record", out)
+                self.assertIn("plan files kept:", out + err)
+                self.assertTrue(child.is_dir())
+                self.assertTrue(plan_file.is_file())
+
+    def test_known_unreleased_claimants_are_not_indeterminate(self):
+        """A known but unreleased claimant does not block unrelated plan cleanup."""
+        self.seed_full()
+        self.assertEqual(self.run_archive(), 0)
+        shutil.rmtree(self.root / "M31_plan-abc123_")
+        self.seed_plan_b()
+        child = self.quarantine / "M33_plan-bbb456_"
+        shutil.move(
+            str(self.root / "M33_plan-bbb456_"),
+            str(child),
+        )
+        self._copy_quarantine_metadata_visible(child)
+        self.purge_index.write_text(
+            json.dumps(
+                {
+                    "action": "quarantine",
+                    "dir": child.name,
+                    "quarantine": ".quarantine/M33_plan-bbb456_",
+                    "claimants": ["plan-bbb456"],
+                    "pooled_calibration_counts": {},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        code, out, err = self.run_purge("--purge")
+
+        self.assertEqual(code, 1, out)
+        self.assertIn("no archive folder", out)
+        self.assertNotIn("plan files kept:", out + err)
+        self.assertFalse((self.proj / "m31.json").exists())
+        self.assertTrue((self.proj / "m33.json").is_file())
+        self.assertTrue(child.is_dir())
+
     # ----------------------------------------------------------- happy path
 
     def test_purge_removes_plan_file_after_frames(self):
@@ -894,9 +2033,9 @@ class PurgePlanFileTest(PurgeBase):
         self.seed_full()
         self.assertEqual(self.run_archive(), 0)
         archived_bytes = self.archive_plan_path().read_bytes()
-        self.assertEqual(self.run_purge("--apply")[0], 0)
+        self.assertEqual(self.run_purge("--apply", *_RECLAIM_CALIBRATION)[0], 0)
 
-        code, out, _err = self.run_purge("--purge")
+        code, out, _err = self.run_purge("--purge", *_RECLAIM_CALIBRATION)
 
         self.assertEqual(code, 0, out)
         self.assertIn("removed plan file", out)
@@ -916,7 +2055,7 @@ class PurgePlanFileTest(PurgeBase):
         self.seed_full()
         self.assertEqual(self.run_archive(), 0)
 
-        code, out, _err = self.run_purge()
+        code, out, _err = self.run_purge(*_RECLAIM_CALIBRATION)
 
         self.assertEqual(code, 0, out)
         self.assertIn("would remove plan file", out)
@@ -940,10 +2079,10 @@ class PurgePlanFileTest(PurgeBase):
         """Re-running a finished purge is a clean, warning-free success."""
         self.seed_full()
         self.assertEqual(self.run_archive(), 0)
-        self.assertEqual(self.run_purge("--apply")[0], 0)
-        self.assertEqual(self.run_purge("--purge")[0], 0)
+        self.assertEqual(self.run_purge("--apply", *_RECLAIM_CALIBRATION)[0], 0)
+        self.assertEqual(self.run_purge("--purge", *_RECLAIM_CALIBRATION)[0], 0)
 
-        code, out, err = self.run_purge("--purge")
+        code, out, err = self.run_purge("--purge", *_RECLAIM_CALIBRATION)
 
         self.assertEqual(code, 0)
         self.assertIn("nothing to purge", out)
@@ -956,31 +2095,31 @@ class PurgePlanFileTest(PurgeBase):
         """A plan edited after archiving refuses the sweep, keeping everything."""
         self.seed_full()
         self.assertEqual(self.run_archive(), 0)
-        self.assertEqual(self.run_purge("--apply")[0], 0)
+        self.assertEqual(self.run_purge("--apply", *_RECLAIM_CALIBRATION)[0], 0)
         plan_path = self.proj / "m31.json"
         data = json.loads(plan_path.read_text(encoding="utf-8"))
         data["light_frames"][0]["total_count"] = 21
         plan_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
-        code, out, err = self.run_purge("--purge")
+        code, out, err = self.run_purge("--purge", *_RECLAIM_CALIBRATION)
 
         self.assertEqual(code, 1)
         self.assertIn("archive is stale, re-run nina-archive --force first", out + err)
         self.assertIn("kept in quarantine", out)  # frames intact
-        self.assertIn("kept plan file", out)  # plan file intact
+        self.assertIn("plan files kept:", out + err)
         self.assertTrue((self.proj / "m31.json").is_file())
         self.assertTrue((self.quarantine / "M31_plan-abc123_").is_dir())
         self.assertFalse((self.root / "M31_plan-abc123_").exists())
-        self.assertFalse(self.plan_file_records()[-1]["plan_file_deleted"])
+        self.assertEqual(self.plan_file_records(), [])
 
     def test_archive_folder_missing_refused(self):
         """A missing archive folder refuses the sweep and keeps frames and file."""
         self.seed_full()
         self.assertEqual(self.run_archive(), 0)
-        self.assertEqual(self.run_purge("--apply")[0], 0)
+        self.assertEqual(self.run_purge("--apply", *_RECLAIM_CALIBRATION)[0], 0)
         shutil.rmtree(self.dest / "m31__plan-abc123")
 
-        code, out, _err = self.run_purge("--purge")
+        code, out, _err = self.run_purge("--purge", *_RECLAIM_CALIBRATION)
 
         self.assertEqual(code, 1)
         self.assertIn("kept in quarantine", out)
@@ -993,10 +2132,10 @@ class PurgePlanFileTest(PurgeBase):
         """A missing archived plan.json refuses the sweep with a clear reason."""
         self.seed_full()
         self.assertEqual(self.run_archive(), 0)
-        self.assertEqual(self.run_purge("--apply")[0], 0)
+        self.assertEqual(self.run_purge("--apply", *_RECLAIM_CALIBRATION)[0], 0)
         self.archive_plan_path().unlink()
 
-        code, out, _err = self.run_purge("--purge")
+        code, out, _err = self.run_purge("--purge", *_RECLAIM_CALIBRATION)
 
         self.assertEqual(code, 1)
         self.assertIn("kept in quarantine", out)
@@ -1009,13 +2148,13 @@ class PurgePlanFileTest(PurgeBase):
         """A failed frame deletion keeps the plan file so a re-run can finish."""
         self.seed_full()
         self.assertEqual(self.run_archive(), 0)
-        self.assertEqual(self.run_purge("--apply")[0], 0)
+        self.assertEqual(self.run_purge("--apply", *_RECLAIM_CALIBRATION)[0], 0)
 
         def _boom(path, *args, **kwargs):
             raise OSError("disk said no")
 
         with mock.patch.object(purge_mod.shutil, "rmtree", side_effect=_boom):
-            code, out, err = self.run_purge("--purge")
+            code, out, err = self.run_purge("--purge", *_RECLAIM_CALIBRATION)
 
         self.assertEqual(code, 1)
         self.assertIn("kept plan file", out)  # kept so a re-run can finish
@@ -1023,7 +2162,9 @@ class PurgePlanFileTest(PurgeBase):
         self.assertTrue((self.proj / "m31.json").is_file())
         self.assertTrue((self.quarantine / "M31_plan-abc123_").is_dir())
 
-        code, out, _err = self.run_purge("--purge")  # re-run finishes the job
+        code, out, _err = self.run_purge(
+            "--purge", *_RECLAIM_CALIBRATION
+        )  # re-run finishes the job
         self.assertEqual(code, 0, out)
         self.assertIn("removed plan file", out)
         self.assertFalse((self.proj / "m31.json").exists())
@@ -1036,7 +2177,7 @@ class PurgePlanFileTest(PurgeBase):
         """A failed plan-file unlink is recorded and exits 1 for a retry."""
         self.seed_full()
         self.assertEqual(self.run_archive(), 0)
-        self.assertEqual(self.run_purge("--apply")[0], 0)
+        self.assertEqual(self.run_purge("--apply", *_RECLAIM_CALIBRATION)[0], 0)
 
         real_unlink = Path.unlink
 
@@ -1046,7 +2187,7 @@ class PurgePlanFileTest(PurgeBase):
             return real_unlink(path, *args, **kwargs)
 
         with mock.patch.object(Path, "unlink", _boom):
-            code, out, err = self.run_purge("--purge")
+            code, out, err = self.run_purge("--purge", *_RECLAIM_CALIBRATION)
 
         self.assertEqual(code, 1)
         self.assertIn("cannot remove plan file", err)
@@ -1063,8 +2204,10 @@ class PurgePlanFileTest(PurgeBase):
         """Two plan files map to one archive folder: only matching ones go."""
         self.seed_full()
         self.assertEqual(self.run_archive(), 0)
-        self.assertEqual(self.run_purge("--apply")[0], 0)
-        self.assertEqual(self.run_purge("--purge")[0], 0)  # m31.json removed
+        self.assertEqual(self.run_purge("--apply", *_RECLAIM_CALIBRATION)[0], 0)
+        self.assertEqual(
+            self.run_purge("--purge", *_RECLAIM_CALIBRATION)[0], 0
+        )  # m31.json removed
         archived = self.archive_plan_path().read_bytes()
         # Back to two files in the project: one byte-identical to the
         # archive, one edited after it — both map to m31__plan-abc123/.
@@ -1075,7 +2218,7 @@ class PurgePlanFileTest(PurgeBase):
             json.dumps(stale, indent=2), encoding="utf-8"
         )
 
-        code, out, err = self.run_purge("--purge")
+        code, out, err = self.run_purge("--purge", *_RECLAIM_CALIBRATION)
 
         self.assertEqual(code, 1)
         self.assertFalse((self.proj / "m31.json").exists())  # identical → removed
@@ -1095,7 +2238,7 @@ class PurgePlanFileTest(PurgeBase):
         """After a purge the plan stops reading as never-shot in the audit."""
         self.seed_full()
         self.assertEqual(self.run_archive(), 0)
-        self.assertEqual(self.run_purge("--apply")[0], 0)
+        self.assertEqual(self.run_purge("--apply", *_RECLAIM_CALIBRATION)[0], 0)
 
         # The bug this feature fixes: after --apply the leftover plan file
         # reads as never-shot / left-to-do — its rows went with the frames.
@@ -1104,7 +2247,7 @@ class PurgePlanFileTest(PurgeBase):
         self.assertTrue(any(e["reason"] == "NEVER_SHOT" for e in mid["left_to_do"]))
         self.assertFalse(mid["all_saved"])
 
-        self.assertEqual(self.run_purge("--purge")[0], 0)
+        self.assertEqual(self.run_purge("--purge", *_RECLAIM_CALIBRATION)[0], 0)
 
         after = self.audit()
         self.assertEqual(after["never_shot"], [])
@@ -1132,7 +2275,7 @@ class PurgeNoStagingLegTest(PurgeBase):
         self.assertEqual(self.run_archive(), 0)
         before = sorted(str(p) for p in self.dest.rglob("*"))
 
-        code, out, _err = self.run_purge("--apply")
+        code, out, _err = self.run_purge("--apply", *_RECLAIM_CALIBRATION)
 
         self.assertEqual(code, 0, out)
         self.assertEqual(sorted(str(p) for p in self.dest.rglob("*")), before)
@@ -1150,6 +2293,159 @@ class PurgeDetailTest(PurgeBase):
     """
 
     # ------------------------------------------------------------ helpers
+
+    def test_calibration_retention_exempts_light_and_junk(self):
+        """Non-calibration frames and manifest-listed junk bypass retention."""
+        light = {
+            "image_type": "LIGHT",
+            "file_path": "/root/light.fits",
+            "exposure_start_utc": "2020-01-01T00:00:00Z",
+        }
+        junk = {
+            "image_type": "DARK",
+            "file_path": "/root/junk.fits",
+            "exposure_start_utc": "2020-01-01T00:00:00Z",
+        }
+        junk_type = {
+            "image_type": "JUNK",
+            "file_path": "/root/junk-type.fits",
+            "exposure_start_utc": "2020-01-01T00:00:00Z",
+        }
+
+        self.assertEqual(
+            purge_mod._calibration_retention(
+                light,
+                now=_FIXED_NOW,
+                opt_in=True,
+                days=1,
+                junk_sources=set(),
+            ),
+            ("exempt", None),
+        )
+        self.assertEqual(
+            purge_mod._calibration_retention(
+                junk,
+                now=_FIXED_NOW,
+                opt_in=True,
+                days=1,
+                junk_sources={"/root/junk.fits"},
+            ),
+            ("exempt", None),
+        )
+        self.assertEqual(
+            purge_mod._calibration_retention(
+                junk_type,
+                now=_FIXED_NOW,
+                opt_in=True,
+                days=1,
+                junk_sources=set(),
+            ),
+            ("exempt", None),
+        )
+
+    def test_calibration_retention_unknown_for_blank_or_malformed_timestamp(self):
+        """Missing or unparsable UTC exposure starts remain unknown."""
+        for timestamp in ("", "not-a-date"):
+            with self.subTest(timestamp=timestamp):
+                status, instant = purge_mod._calibration_retention(
+                    {
+                        "image_type": "FLAT",
+                        "exposure_start_utc": timestamp,
+                    },
+                    now=_FIXED_NOW,
+                    opt_in=True,
+                    days=1,
+                    junk_sources=set(),
+                )
+                self.assertEqual((status, instant), ("unknown", None))
+
+    def test_calibration_retention_within_without_opt_in_regardless_of_age(self):
+        """Without opt-in even a very old calibration timestamp is retained."""
+        status, instant = purge_mod._calibration_retention(
+            {
+                "image_type": "BIAS",
+                "exposure_start_utc": "2000-01-01T00:00:00Z",
+            },
+            now=_FIXED_NOW,
+            opt_in=False,
+            days=1,
+            junk_sources=set(),
+        )
+
+        self.assertEqual(status, "within")
+        self.assertEqual(instant, datetime(2000, 1, 1))
+
+    def test_calibration_retention_expires_at_inclusive_cutoff(self):
+        """The helper treats a timestamp exactly at the cutoff as expired."""
+        boundary = _FIXED_NOW - timedelta(days=30)
+        status, instant = purge_mod._calibration_retention(
+            {
+                "image_type": "DARK",
+                "exposure_start_utc": boundary.isoformat(),
+            },
+            now=_FIXED_NOW,
+            opt_in=True,
+            days=30,
+            junk_sources=set(),
+        )
+
+        self.assertEqual(status, "expired")
+        self.assertEqual(instant, boundary.replace(tzinfo=None))
+
+    def test_calibration_retention_timestamp_parsing_matches_progress(self):
+        """Naive UTC and offset timestamps follow progress parser semantics."""
+        for timestamp in (
+            "2026-09-20T21:00:00",
+            "2026-09-20T21:00:00-04:00",
+        ):
+            row = {
+                "image_type": "DARK",
+                "exposure_start_utc": timestamp,
+            }
+            status, instant = purge_mod._calibration_retention(
+                row,
+                now=_FIXED_NOW,
+                opt_in=True,
+                days=1,
+                junk_sources=set(),
+            )
+            self.assertEqual(instant, progress_mod._exposure_instant(row))
+            self.assertEqual(status, "expired")
+
+    def test_retained_calibration_sources_returns_only_unknown_or_within(self):
+        """The retained-source helper keeps only unexpired calibration paths."""
+        rows = [
+            {
+                "image_type": "DARK",
+                "file_path": "/root/within.fits",
+                "exposure_start_utc": "2026-11-30T12:00:00Z",
+            },
+            {
+                "image_type": "FLAT",
+                "file_path": "/root/unknown.fits",
+                "exposure_start_utc": "",
+            },
+            {
+                "image_type": "BIAS",
+                "file_path": "/root/expired.fits",
+                "exposure_start_utc": "2020-01-01T00:00:00Z",
+            },
+            {
+                "image_type": "DARK",
+                "file_path": "/root/junk.fits",
+                "exposure_start_utc": "2020-01-01T00:00:00Z",
+            },
+        ]
+
+        retained = purge_mod._retained_calibration_sources(
+            rows,
+            {"/root/junk.fits"},
+            now=_FIXED_NOW,
+            opt_in=True,
+            days=30,
+        )
+
+        self.assertEqual(retained, {"/root/within.fits", "/root/unknown.fits"})
 
     def test_unique_join_truncates_past_the_limit(self):
         """Reasons join with '; ', deduped, then truncated past the limit."""
@@ -1224,10 +2520,14 @@ class PurgeDetailTest(PurgeBase):
             json.dumps({"complete": True}), encoding="utf-8"
         )
 
-        by_plan, preserved, warnings = purge_mod._read_manifests(self.dest)
+        by_plan, preserved, junk_sources, ordinary_calibration, warnings = (
+            purge_mod._read_manifests(self.dest)
+        )
 
         self.assertEqual(by_plan, {})
         self.assertEqual(preserved, set())
+        self.assertEqual(junk_sources, set())
+        self.assertEqual(ordinary_calibration, set())
         self.assertEqual(len(warnings), 2)
         self.assertTrue(any("unreadable manifest" in w for w in warnings), warnings)
         self.assertTrue(any("no plan_id" in w for w in warnings), warnings)
@@ -1242,7 +2542,9 @@ class PurgeDetailTest(PurgeBase):
                     "version": 2,
                     "plan_id": "plan-legacy123",
                     "complete": True,
-                    "files": [{"source": str(self.root / "legacy.fits")}],
+                    "files": [
+                        {"source": str(self.root / "legacy.fits"), "type": "JUNK"}
+                    ],
                 }
             ),
             encoding="utf-8",
@@ -1288,7 +2590,13 @@ class PurgeDetailTest(PurgeBase):
             encoding="utf-8",
         )
 
-        by_plan, preserved, warnings = purge_mod._read_manifests(self.dest)
+        (
+            by_plan,
+            preserved,
+            junk_sources,
+            ordinary_calibration,
+            warnings,
+        ) = purge_mod._read_manifests(self.dest)
 
         self.assertEqual(set(by_plan), {"plan-legacy123", "plan-current123"})
         self.assertNotIn("eligibility", by_plan["plan-legacy123"])
@@ -1299,6 +2607,8 @@ class PurgeDetailTest(PurgeBase):
         self.assertEqual(
             preserved, {str(self.root / "legacy.fits"), str(current_source)}
         )
+        self.assertEqual(junk_sources, set())
+        self.assertEqual(ordinary_calibration, set())
         self.assertEqual(warnings, [])
 
     def test_read_manifests_ignores_invalid_archive_integrity(self):
@@ -1331,10 +2641,14 @@ class PurgeDetailTest(PurgeBase):
             encoding="utf-8",
         )
 
-        by_plan, preserved, warnings = purge_mod._read_manifests(self.dest)
+        by_plan, preserved, junk_sources, ordinary_calibration, warnings = (
+            purge_mod._read_manifests(self.dest)
+        )
 
         self.assertEqual(by_plan, {})
         self.assertEqual(preserved, set())
+        self.assertEqual(junk_sources, set())
+        self.assertEqual(ordinary_calibration, set())
         self.assertEqual(len(warnings), 1)
         self.assertIn("invalid archive integrity", warnings[0])
         self.assertIn("archived file is missing", warnings[0])
@@ -1358,6 +2672,11 @@ class PurgeDetailTest(PurgeBase):
             set(),
             {},
             {},
+            now=_FIXED_NOW,
+            purge_calibration=False,
+            retention_days=365,
+            junk_sources=set(),
+            retained=set(),
         )
 
         # The pathless row never reaches the outside-root report...
@@ -1365,20 +2684,31 @@ class PurgeDetailTest(PurgeBase):
         by_name = {d["dir"]: d for d in dirs}
         # ...and the vanished frame still holds its directory.
         self.assertEqual(by_name["tok"]["verdict"], "hold")
+        self.assertEqual(by_name["tok"]["image_type_counts"], {"LIGHT": 1})
+        self.assertEqual(by_name["tok"]["pooled_calibration_counts"], {})
+        self.assertEqual(by_name["tok"]["held_reason"], by_name["tok"]["reason"])
 
     def test_quarantine_skips_a_directory_that_vanished(self):
         """A directory that vanished before the move is skipped with a note."""
         entry = {"dir": "ghost", "frames": 0, "rejects": 0, "plan_ids": set()}
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            moved = purge_mod._quarantine(self.root, [entry])
+            moved = purge_mod._quarantine(self.root, [entry], retained=set())
         self.assertEqual(moved, [])
         self.assertIn("vanished before the move", err.getvalue())
 
     def test_quarantine_reports_a_failed_move(self):
         """A failed move is reported to stderr and nothing is moved."""
         (self.root / "tok").mkdir()
-        entry = {"dir": "tok", "frames": 1, "rejects": 0, "plan_ids": set()}
+        entry = {
+            "dir": "tok",
+            "frames": 1,
+            "rejects": 0,
+            "plan_ids": set(),
+            "image_type_counts": {},
+            "pooled_calibration_counts": {},
+            "calibration_retention": {},
+        }
         err = io.StringIO()
         with (
             mock.patch(
@@ -1387,7 +2717,7 @@ class PurgeDetailTest(PurgeBase):
             ),
             contextlib.redirect_stderr(err),
         ):
-            moved = purge_mod._quarantine(self.root, [entry])
+            moved = purge_mod._quarantine(self.root, [entry], retained=set())
         self.assertEqual(moved, [])
         self.assertIn("permission denied", err.getvalue())
         self.assertTrue((self.root / "tok").is_dir())  # nothing moved
@@ -1397,29 +2727,56 @@ class PurgeDetailTest(PurgeBase):
         token = self.root / "tok"
         token.mkdir()
         (token / "loose.fits").write_bytes(b"x")
-        entry = {"dir": "tok", "frames": 0, "rejects": 0, "plan_ids": ["plan-abc123"]}
+        entry = {
+            "dir": "tok",
+            "frames": 0,
+            "rejects": 0,
+            "plan_ids": ["plan-abc123"],
+            "image_type_counts": {},
+            "pooled_calibration_counts": {},
+            "calibration_retention": {},
+        }
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            moved = purge_mod._quarantine(self.root, [entry])
+            moved = purge_mod._quarantine(self.root, [entry], retained=set())
         self.assertEqual(len(moved), 1)
         self.assertIn("unrecorded file(s) rode along", out.getvalue())
         self.assertTrue(self.quarantine.is_dir())
 
-    def test_purge_quarantine_unlinks_loose_files(self):
-        # Loose files are never claimed by any plan, so they always ride
-        # along with a purge rather than being kept for manual inspection.
-        """Unclaimed loose files are unlinked by --purge, not kept for inspection."""
+    def test_purge_quarantine_keeps_loose_files(self):
+        """Loose quarantine files are kept for manual inspection."""
         self.quarantine.mkdir(parents=True)
-        (self.quarantine / "stray.fits").write_bytes(b"1234")
+        stray = self.quarantine / "stray.fits"
+        stray.write_bytes(b"1234")
+        _qdir, _claimants, purgeable, skips, _indeterminate = (
+            purge_mod._quarantine_gates(self.root, [], {}, {})
+        )
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            removed, skipped, failed = purge_mod._purge_quarantine(self.root, set(), {})
-        self.assertEqual((removed, skipped, failed), (1, 0, 0))
-        self.assertFalse((self.quarantine / "stray.fits").exists())
-        self.assertIn("purged 1 quarantined item(s)", out.getvalue())
+            removed, skipped, failed = purge_mod._purge_quarantine(
+                self.root, purgeable, skips
+            )
+        self.assertEqual((removed, skipped, failed), (0, 1, 0))
+        self.assertTrue(stray.is_file())
+        self.assertIn("kept in quarantine", out.getvalue())
+        self.assertIn("loose file in quarantine — inspect manually", out.getvalue())
 
-    def test_quarantine_gates_reads_claimants_and_skips_unknown_children(self):
-        """The gates read claimants from the index and skip unknown children."""
+    def test_loose_file_in_quarantine_is_kept(self):
+        """A loose quarantine file survives the public --purge CLI path."""
+        self.seed_full()
+        self.quarantine.mkdir(parents=True)
+        stray = self.quarantine / "stray.fits"
+        stray.write_bytes(b"loose quarantine file")
+
+        code, out, _err = self.run_purge("--purge")
+
+        self.assertEqual(code, 1, out)
+        self.assertIn("kept in quarantine", out)
+        self.assertIn("loose file in quarantine — inspect manually", out)
+        self.assertTrue(stray.is_file())
+
+    def test_quarantine_gates_skip_loose_and_unknown_children(self):
+        """The gates keep loose files and children without trustworthy records."""
         self.quarantine.mkdir(parents=True)
         (self.quarantine / "loose.fits").write_bytes(b"x")  # never claimed
         (self.quarantine / "hand-made").mkdir()  # moved in by hand
@@ -1437,17 +2794,51 @@ class PurgeDetailTest(PurgeBase):
             encoding="utf-8",
         )
 
-        qdir, claimants, purgeable, skips = purge_mod._quarantine_gates(
+        qdir, claimants, purgeable, skips, indeterminate = purge_mod._quarantine_gates(
             self.root, [], {}, {}
         )
 
         self.assertEqual(qdir, self.quarantine)
         self.assertEqual(claimants["claimed"], {"plan-deadbeef"})
-        self.assertIn("loose.fits", purgeable)
+        self.assertNotIn("loose.fits", purgeable)
+        self.assertIn(
+            "loose file in quarantine — inspect manually", skips["loose.fits"]
+        )
+        self.assertTrue((self.quarantine / "loose.fits").is_file())
         self.assertIn("hand-made", skips)
         self.assertIn("no quarantine record", skips["hand-made"])
         self.assertIn("claimed", skips)
         self.assertIn("no plan file and no manifest", skips["claimed"])
+        self.assertEqual(indeterminate, {"loose.fits", "hand-made", "claimed"})
+
+    def test_malformed_claimant_list_is_indeterminate(self):
+        """A claimant list with non-string ids cannot authorize retirement."""
+        self.quarantine.mkdir(parents=True)
+        child = self.quarantine / "malformed-claimants"
+        child.mkdir()
+        self.purge_index.write_text(
+            json.dumps(
+                {
+                    "action": "quarantine",
+                    "dir": child.name,
+                    "quarantine": ".quarantine/malformed-claimants",
+                    "claimants": [1, 2],
+                    "pooled_calibration_counts": {},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        qdir, claimants, purgeable, skips, indeterminate = purge_mod._quarantine_gates(
+            self.root, [], {}, {}
+        )
+
+        self.assertEqual(qdir, self.quarantine)
+        self.assertEqual(claimants[child.name], set())
+        self.assertNotIn(child.name, purgeable)
+        self.assertIn("malformed quarantine record", skips[child.name])
+        self.assertEqual(indeterminate, {child.name})
 
     # ------------------------------------------------------ plan-file sweep
 
@@ -1465,7 +2856,7 @@ class PurgeDetailTest(PurgeBase):
         record.update(overrides)
         return record
 
-    def _sweep(self, record, *, purge: bool, dirs=()):
+    def _sweep(self, record, *, purge: bool, dirs=(), retained=None):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             result = purge_mod._sweep_plan_files(
@@ -1474,6 +2865,7 @@ class PurgeDetailTest(PurgeBase):
                 dirs=list(dirs),
                 held_claimants=set(),
                 purge=purge,
+                retained=set() if retained is None else retained,
             )
         return result, out.getvalue(), err.getvalue()
 

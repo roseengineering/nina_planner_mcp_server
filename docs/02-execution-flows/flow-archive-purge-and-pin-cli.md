@@ -10,19 +10,19 @@ The observatory's capture-to-cloud lifecycle is orchestrated across one MCP diag
 1. Content-derived plan IDs are pinned before any plan JSON edit so existing frames on disk never lose attribution (`nina-pin-id`).
 2. Completed plans (and their attributed lights, pooled calibration frames, joined weather CSVs, and own-token `junk/` frames) are atomically staged and committed into `<dest>/<stem>__<plan_id>/` (`nina-archive`).
 3. Every live own-token frame is recorded in `manifest.json` (either under its type folder or under `junk/`), guaranteeing `preserved(F)` can be satisfied for `nina-purge`.
-4. Imaging-root cleanup proceeds in two human-gated stages (`nina-purge --apply` to `.quarantine/`, followed by `nina-purge --purge` for permanent deletion and original plan JSON removal), holding shared calibration folders until every claiming plan completes.
+4. `nina-purge` offers report-only, `--apply`, and `--purge` CLI phases but prompts for nothing; the archive-lifecycle skill asks for two confirmations. `--apply --purge` can be combined in one invocation, so use separate approvals in the skill flow. Shared calibration is held by default even after every claimant releases.
 
 ```mermaid
 stateDiagram-v2
     [*] --> UnpinnedPlan: write_plan_file()\n(stamps plan_id on creation;\nmanual JSON may omit plan_id)
     UnpinnedPlan --> PinnedPlan: nina-pin-id PLAN.json\n(pin_id.py:57-86 stamps _base_plan_id)
     PinnedPlan --> Acquiring: load_sequence() + start_sequence()\nFrames written to <imaging_root> + ImageMetaData.csv
-    Acquiring --> CompleteOnDisk: progress_verdict().complete == True\n(all pointings & groups satisfied within window)
+    Acquiring --> CompleteOnDisk: completion.plan_done().done == True\n(light groups complete; shared calibration credit is age-independent; purge applies a separate retention guard)
     CompleteOnDisk --> StagedArchive: nina-archive\n(archive.py:542-836 stages dest/.<folder>.partial)
-    StagedArchive --> CommittedArchive: staging.rename(final) -> dest/<folder>\nmanifest.json v2 + archive-index.jsonl
+    StagedArchive --> CommittedArchive: staging.rename(final) -> dest/<folder>\nmanifest.json v3 written; v2 still readable + archive-index.jsonl
     CommittedArchive --> CloudVerified: Operator runs NINA_UPLOAD_CMD\nthen NINA_VERIFY_CMD (exit 0)
-    CloudVerified --> Quarantined: nina-purge --apply\n(purge.py:415-472 moves dir to <root>/.quarantine/<dir>)
-    Quarantined --> Purged: nina-purge --purge\n(purge.py:475-698 3-gate check, deletes quarantine + unlinks plan.json)
+    CloudVerified --> Quarantined: nina-purge --apply\n(purge.py:760-850 moves dir to <root>/.quarantine/<dir>)
+    Quarantined --> Purged: nina-purge --purge\n(purge.py:853-1163 rechecks plan gates + retention receipt, deletes eligible quarantine + unlinks plan.json)
     Purged --> [*]
 ```
 
@@ -149,7 +149,7 @@ sequenceDiagram
                         Stage->>FS: Remove staging; do not commit final or index
                         Note over Stage,FS: --all does not waive copy integrity; --force preserves prior final
                     else All copies succeed
-                         Stage->>FS: Write plan.json + manifest v2 with eligibility, archive_integrity, and deficit warnings
+                        Stage->>FS: Write plan.json + manifest v3 (v2 remains readable) with eligibility, archive_integrity, and deficit warnings
                         Stage->>FS: Atomic swap (.partial -> final, via .replaced if needed)
                         Stage->>FS: Append archive-index.jsonl only after commit
                     end
@@ -164,7 +164,7 @@ sequenceDiagram
 1. **Canonical `shipped` Set & Exact-Token `junk/` Diversion:**
    - A live row is eligible for own-plan diversion only when `classify_plan_token` recognizes an exact base ID or valid pane token against the deterministic loaded-plan inventory. A broad `_<base-id>-...` prefix does not establish ownership; ambiguous base/pane collisions and malformed suffixes are unknown.
    - A row whose canonical source identity is not selected into any loaded plan's type folders is diverted to `junk/` with `reason="degenerate"` (e.g., `0.00003s` Smart-Exposure darks) or `reason="uncredited"` (outside a window or an unrequested filter/exposure). Distinct directories with identical basenames remain distinct identities.
-   - Because `junk/` files are recorded in `manifest.json` (`files[]` with `"type": "JUNK"`), `nina-purge` sees them in `preserved` and never blocks directory cleanup on uncredited own-token frames.
+   - Because `junk/` files are recorded in `manifest.json` (`files[]` with `"type": "JUNK"`), `nina-purge` sees their sources as preserved. A calibration source gets the JUNK age exemption only when a verified `archive_integrity` receipt records it as JUNK; legacy manifests without a verified receipt still preserve their listed sources but grant no age exemption.
 2. **Weather Sidecar Join (`_merge_weather`, `lines 241-272`, called at `lines 987-991`):**
    - Joins the meteorological columns from sibling `WeatherData.csv` keyed by `(Path(file_path_str).parent, str(exposure_number))` so multi-night captures never cross-contaminate exposure numbers. Applied only to `LIGHT` rows (including light rows later diverted to `junk/`).
 3. **Copy Integrity, Read-Only Preview, and Crash-Safe Swap:**
@@ -177,9 +177,9 @@ sequenceDiagram
 
 ## 5. Flow 3: Manifest-Verified Quarantine & Permanent Purge (`nina-purge`)
 
-Implemented in `nina_planner/purge.py:1-1091`. `nina-purge` frees space in the N.I.N.A. imaging root only when every frame in a top-level directory is both **released** (claimed only by completed plans, or unclaimed by any live plan) and **preserved** (listed by source `file_path` in a committed `<dest>/*/manifest.json`).
+Implemented in `nina_planner/purge.py:1-1682`. `nina-purge` frees space in the N.I.N.A. imaging root only when every frame in a top-level directory is **preserved** (listed by source `file_path` in a committed `<dest>/*/manifest.json`), all of its claimants are released, and its retention gate passes. Ordinary shared calibration additionally requires `--purge-calibration` and an age-qualified `ExposureStartUTC`.
 
-Purge builds the same project-wide token inventory with `--dest` excluded, then scopes it around archive `_select_frames` and `completion.plan_done` without changing those helper signatures or return values. A `finally`-reset context restores any previous inventory even when selection or progress raises. Ambiguous tokens remain unclaimed, and the existing deletion/manifest gates are otherwise unchanged.
+Purge builds the same project-wide token inventory with `--dest` excluded, then scopes it around archive `_select_frames` and `completion.plan_done` without changing those helper signatures or return values. A `finally`-reset context restores any previous inventory even when selection or progress raises. Ambiguous tokens remain unclaimed, and the separate calibration-retention gate applies in addition to the existing deletion/manifest gates.
 
 When a manifest includes the additive `archive_integrity` receipt, purge validates its counts and unique source identities and confirms every listed archive-relative file exists at the recorded size before trusting its `files[].source` paths as preserved. Legacy v2 manifests without that field remain readable; an invalid new receipt is ignored with a warning, so its sources stay held.
 
@@ -187,57 +187,57 @@ When a manifest includes the additive `archive_integrity` receipt, purge validat
 sequenceDiagram
     autonumber
     actor CLI as Operator / Agent
-    participant Run as purge.run<br/>(purge.py:761-1077)
-    participant Gates as _read_manifests / _plan_file_gate / _classify<br/>(purge.py:174-409)
+    participant Run as purge.run<br/>(purge.py:1246-1668)
+    participant Gates as _read_manifests / _plan_file_gate / _classify<br/>(purge.py:239-284, 315-401, 495-694)
     participant PUtil as plan_utils.py<br/>(load_plan_token_inventory)
     participant Prog as archive.py<br/>(_select_frames / plan_done)
-    participant Idle as _idle_state<br/>(purge.py:226-244)
-    participant Mut as _quarantine / _purge_quarantine / _sweep_plan_files<br/>(purge.py:415-698)
+    participant Idle as _idle_state<br/>(purge.py:291-309)
+    participant Mut as _quarantine / _purge_quarantine / _sweep_plan_files<br/>(purge.py:760-1163)
     participant FS as Filesystem (<imaging_root>, <dest>, <project_dir>)
 
-    CLI->>Run: nina-purge [--dest .archive] [--apply | --purge]
-    Run->>Run: Resolve imaging root & verify not _inside(dest, root) (777-792)
-    Run->>FS: Read ImageMetaData.csv (report_dropped=True) (794-802)
+    CLI->>Run: nina-purge [--dest .archive] [--apply] [--purge] [--purge-calibration] [--calibration-retention-days N]
+    Run->>Run: Resolve imaging root & verify not _inside(dest, root) (1271-1286)
+    Run->>FS: Read ImageMetaData.csv (report_dropped=True) (1288-1296)
     Run->>PUtil: load_plan_token_inventory(project_dir, exclude_paths=[dest])
     PUtil-->>Run: project-wide inventory
-    Run->>Gates: _read_manifests(dest) -> (by_plan, preserved, manifest_warnings) (250-296, 805)
-    Run->>Gates: Load all project plans outside dest (abort on any broken plan-shaped JSON) (822-832, 871-881)
+    Run->>Gates: _read_manifests(dest) -> (by_plan, preserved, junk_sources, ordinary_calibration, warnings) (315-401, 1316-1333)
+    Run->>Gates: Load all project plans outside dest (abort on any broken plan-shaped JSON) (1348-1408)
     Run->>Prog: _select_frames / plan_done inside scoped inventory context
-    Run->>Gates: Check _plan_file_gate & build claims across all plans (174-219, 836-870)
-    Run->>Gates: Compute released set & scan BAD_ twins from dropped_rows (900-940)
-    Run->>Gates: _classify(root, rows, rejects, claims, released, preserved, ...) (302-409, 942-944)
+    Run->>Gates: Check _plan_file_gate & build claims across all plans (239-284, 1359-1397)
+    Run->>Gates: Compute released set & scan BAD_ twins from dropped_rows (1428-1468)
+    Run->>Gates: _classify(root, rows, rejects, claims, released, preserved, ...) (495-694, 1470-1484)
     Gates-->>Run: (dirs: list[prune|hold], outside: list)
 
-    opt (args.apply and prunable) or args.purge (980-987)
-        Run->>Idle: await _idle_state() -> client._sequence_is_running() (226-244, 982)
+    opt (args.apply and prunable) or args.purge (1537-1544)
+        Run->>Idle: await _idle_state() -> client._sequence_is_running() (291-309, 1539)
         alt Sequence is RUNNING in N.I.N.A.
             Idle-->>Run: (False, "a N.I.N.A. sequence is RUNNING...")
-            Run->>Run: Print error & set errors_occurred = True (984-985)
+            Run->>Run: Print error & set errors_occurred = True (1540-1542)
         end
     end
 
-    opt args.apply is True and prunable and not errors_occurred (989-1012)
-        Run->>Mut: _quarantine(root, prunable) (415-472, 990)
+    opt args.apply is True and prunable and not errors_occurred (1546-1571)
+        Run->>Mut: _quarantine(root, prunable) (760-850, 1547)
         Mut->>FS: Move each prunable dir to <root>/.quarantine/<name>[~N]
         Mut->>FS: Append {"action": "quarantine", ...} to <root>/purge-index.jsonl
     end
 
-    opt args.purge is True and not errors_occurred (1016-1043)
-        Run->>Gates: _quarantine_gates(root, plan_records, by_plan, plan_names) (534-609, 1019-1021)
-        Run->>Mut: _purge_quarantine(root, purgeable, skip_reasons) (475-531, 1022)
+    opt args.purge is True and not errors_occurred (1573-1617)
+        Run->>Gates: _quarantine_gates(root, plan_records, by_plan, plan_names) (912-1067, 1582)
+        Run->>Mut: _purge_quarantine(root, purgeable, skip_reasons) (853-909, 1583)
         Mut->>FS: shutil.rmtree(<root>/.quarantine/<child>) & log {"action": "purge"}
-        Run->>Mut: _sweep_plan_files(plan_records, root=root, dirs=dirs, held_claimants=held_ids, purge=True) (612-698, 1038-1040)
-        Mut->>FS: plan_file.unlink() for gate-verified plans with 0 live/quarantined frames
+        Run->>Mut: _sweep_plan_files(plan_records, root=root, dirs=dirs, held_claimants=held_ids, purge=True) (1070-1163, 1607-1617)
+        Mut->>FS: plan_file.unlink() once lights and uniquely owned frames are gone; retained shared calibration is excluded (D1)
         Mut->>FS: Append {"action": "plan-file", ...} to <root>/purge-index.jsonl
     end
-    Run-->>CLI: Print report & return exit code (0 or 1, lines 1049-1077)
+    Run-->>CLI: Print report & return exit code (0 or 1, lines 1659-1668)
 ```
 
 ### Key Safety Gates in `nina-purge`
-1. **Fail-Closed Plan Discovery (`purge.py:822-832, 871-881`):** Unlike `audit_plans` (which tolerates corrupt unreferenced JSON), `nina-purge` aborts immediately (`exit 1`) if any plan-shaped JSON file (`_looks_like_plan_file`) fails to load, because an unreadable plan's calibration claims are unknown.
-2. **Three-Gate Plan & Quarantine Verification (`_plan_file_gate` at `174-219` & `_quarantine_gates` at `534-609`):**
-   - **Gate 1 (`lines 182-184, 200-207`):** The plan's committed archive directory `<dest>/<folder>/` and `<dest>/<folder>/plan.json` must exist on disk (`archive_ok=True`).
-   - **Gate 2 (`lines 185-188, 208-218`):** `<dest>/<folder>/plan.json` must be **byte-identical** (`read_bytes()`) to the live project plan JSON. Any post-archive edit marks the archive `stale=True`, refuses to release or delete that plan's frames/file (`lines 883-904`), and exits `1` (`line 1068`) until `nina-archive --force` refreshes it.
-   - **Gate 3 (`lines 189-191, 198-199`):** The plan file must not reside inside `--dest` (checked first in `_plan_file_gate` and excluded during discovery at `line 823`).
-3. **Shared Calibration Pool Hold (`_classify` at `302-409`):** A frame `F` is only prunable when `path in preserved` and `claimants - released` is empty (`lines 366-379`). Thus, a shared dark/bias/flat directory claimed by both a finished plan and an incomplete/unarchived plan remains `hold` until the second plan also finishes and is archived.
-4. **Unrecorded Files & Empty-CSV Directory Hold (`_classify` at `386-398`, `_unrecorded_count` at `153-164`, `_quarantine` at `448-470`):** A directory with zero recorded CSV frames and zero `BAD_` rejects is held (`"no recorded frames (unrecorded files are never classified)"`, `lines 396-397`). When a directory *does* contain prunable recorded frames (and zero held frames), any non-sidecar files not in `ImageMetaData.csv` ride along into `.quarantine/`, where `_unrecorded_count` tallies them into the `purge-index.jsonl` record (`"unrecorded"`) and prints `"⚠ <dir>: <N> unrecorded file(s) rode along — inspect before --purge"`.
+1. **Fail-Closed Plan Discovery (`purge.py:1246-1668`):** Unlike `audit_plans` (which tolerates corrupt unreferenced JSON), `nina-purge` aborts immediately (`exit 1`) if any plan-shaped JSON file (`_looks_like_plan_file`) fails to load, because an unreadable plan's calibration claims are unknown.
+2. **Three-Gate Plan & Quarantine Verification (`_plan_file_gate` at `239-284` & `_quarantine_gates` at `912-1067`):**
+   - **Gate 1 (`lines 263-272`):** The plan's committed archive directory `<dest>/<folder>/` and `<dest>/<folder>/plan.json` must exist on disk (`archive_ok=True`).
+   - **Gate 2 (`lines 273-283`):** `<dest>/<folder>/plan.json` must be **byte-identical** (`read_bytes()`) to the live project plan JSON. Any post-archive edit marks the archive `stale=True`, refuses to release or delete that plan's frames/file (`lines 1372-1373, 1430-1432`), and exits `1` (`lines 1659-1660`) until `nina-archive --force` refreshes it.
+   - **Gate 3 (`lines 263-264`):** The plan file must not reside inside `--dest` (checked first in `_plan_file_gate` and excluded during discovery at `lines 1348-1350`).
+3. **Shared Calibration Pool Hold (`_classify` at `495-694`):** Claimant release is no longer sufficient to prune ordinary shared calibration. A frame `F` must be preserved, every claimant must be released, and its retention gate must pass. By default, calibration retention holds the directory even after all claimants release; only `--purge-calibration` plus an age-qualified `ExposureStartUTC` can make ordinary `DARK/BIAS/FLAT` eligible.
+4. **Unrecorded Files & Empty-CSV Directory Hold (`_classify` at `495-694`, `_unrecorded_count` at `218-229`, `_quarantine` at `760-850`):** A directory with zero recorded CSV frames and zero `BAD_` rejects is held (`"no recorded frames (unrecorded files are never classified)"`, `lines 670-672`). When a directory *does* contain prunable recorded frames (and zero held frames), any non-sidecar files not in `ImageMetaData.csv` ride along into `.quarantine/`, where `_unrecorded_count` tallies them into the `purge-index.jsonl` record (`"unrecorded"`) and prints `"⚠ <dir>: <N> unrecorded file(s) rode along — inspect before --purge"`.
