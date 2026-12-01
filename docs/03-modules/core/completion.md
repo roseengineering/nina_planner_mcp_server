@@ -12,18 +12,18 @@
 | **Architectural Layer** | Core Domain Policy — one definition of "this plan is done for archival" |
 | **Package** | `nina_planner` |
 
-`completion.py` answers exactly one question: **may `nina-archive` archive this plan (and may `nina-purge` release its frames)?**
+`completion.plan_done()` answers whether **this plan is done for archive** and supplies the age-independent verdict for releasing that plan's claims. It does **not** by itself authorize deleting a physical calibration source: `nina-purge` applies separate preservation, claimant-release, and calibration-retention gates.
 
 It deliberately does **not** answer "what is left to shoot", "are the frames any good", or "is the copy on the archive disk intact". Those remain `progress.plan_progress` / `progress.progress_verdict` (quality- and window-aware), `tools/plans.audit_plans` row statuses, and `archive_integrity` respectively.
 
-Three divergent "done" predicates existed previously — `get_plan_progress.complete` (quality + window aware), `audit_plans.all_saved` (quality-agnostic, junk-sensitive, window-aware), and the archive gate (window-aware, quality-free). `completion.plan_done` adds one explicit predicate and every consumer that asks *"may this plan be archived/released"* is wired to it, so the archive, purge and audit can never disagree.
+Three divergent "done" predicates existed previously — `get_plan_progress.complete` (quality + window aware), `audit_plans.all_saved` (quality-agnostic, junk-sensitive, window-aware), and the archive gate (window-aware, quality-free). `completion.plan_done` adds one explicit archive-done predicate; the archive uses it to decide whether to archive, and purge uses it to decide whether a plan's claims may be released. Purge still decides physical-source deletion with its own gates, including the separate calibration-retention rule.
 
 ### Inbound Callers
 
 | Caller | Symbol | Usage |
 |---|---|---|
 | `nina_planner/archive.py` | `plan_done`, `PlanCompletion` | Gate (`report.done`), counts (`report.counts()`), calibration selection (`report.credited`), manifest eligibility (`archive._manifest_eligibility`), `--explain-progress`, and the `--report-json` per-plan entries. |
-| `nina_planner/purge.py` | `plan_done` | Live release check: a plan is released when `report.done` (age-independent), or when its manifest's `complete: false` is the `--all` waiver. |
+| `nina_planner/purge.py` | `plan_done` | Live claimant-release check: a plan is released when `report.done` (age-independent), or when its manifest's `complete: false` is the `--all` waiver. This does not bypass purge's separate calibration-retention gate. |
 | `nina_planner/tools/plans.py` | `plan_done` | `get_plan_progress` adds `done_for_archive` + `archive_completion`; `audit_plans` adds the additive `archive` block. |
 
 ### Outbound Imports
@@ -104,7 +104,8 @@ The window keeps three jobs and loses one.
 | Which calibration frames get copied? | **`credited` ∪ every in-window matching surplus frame**; out-of-window surplus is not copied. `counts[*].archived` counts what shipped, so for calibration it **can exceed `expected`** when in-window surplus ships. |
 | What should I shoot next? (`remaining_count`, `load_sequence --mode remaining`, `audit_plans` `EXPIRED`) | **Window-aware, unchanged.** |
 | Is `get_plan_progress.complete` true? | **Window- and quality-aware, unchanged**; `done_for_archive` is the archive answer. |
-| May `nina-purge` release the frames? | **Archive-done** (age-independent). |
+| May `nina-purge` release this plan's claims? | **Archive-done** (age-independent); the `--all` waiver also releases the plan's claims. |
+| May `nina-purge` delete a physical calibration source? | Not from `plan_done()` alone. Purge also requires preservation, all discovered claimants released, and—by default—holds ordinary `DARK/BIAS/FLAT` until opted in with `--purge-calibration` and past the retention age. |
 
 The anchor itself is unchanged: ±`calibration_window_days` around the **earliest attributed light** for each pointing. For archive-done, calibration is plan-level, so a frame counts as "in-window" if it lies inside **any** pointing's window (union of anchors). The window decides *preference*, never *eligibility*.
 
@@ -155,7 +156,7 @@ class PlanCompletion:
 
 | Member | Meaning |
 |---|---|
-| `done` | `lights_complete and calibration_complete`. The archive/purge gate. |
+| `done` | `lights_complete and calibration_complete`. The archive-done verdict and one input to purge's claimant-release check; it does not authorize physical-source deletion by itself. |
 | `never_shot` | No LIGHT row carries any pointing's token (token-based, not group-based: a captured light whose filter/exposure matches no group still means the plan was shot). Reported, never done. |
 | `credited` | The claimed rows per type, deduped by `canonical_file_identity` and sorted by `file_path`. The archive copies these **plus every in-window matching surplus frame** (see 2.2), so out-of-window surplus is the only match left behind. |
 | `deficits()` | Only the light groups whose verdict is not `complete`, plus the plan-level calibration groups when the plan was shot at all (`never_shot` omits calibration: its blocker is the lights). Counts, never rows. |
@@ -343,7 +344,7 @@ Written atomically with `plan_utils.write_text_atomic` (relative paths resolve a
 | Consumer | Uses | Behaviour change |
 |---|---|---|
 | `archive.py` | gate, counts, `credited` selection, eligibility, warnings, `--report-json` | Out-of-window matching calibration is now archived; previously-skipped plans become done. |
-| `purge.py` | live release check | A done archive whose calibration is out-of-window is now releasable. The `--all` waiver (`manifest.complete is False`) and the byte-identical `plan.json` gate are unchanged. |
+| `purge.py` | live claimant-release check | A done archive whose calibration is out-of-window releases that plan's claims. Physical-source deletion still requires preservation and all claimant-release checks; ordinary shared calibration is held by a separate retention gate by default. The `--all` waiver (`manifest.complete is False`) and the byte-identical `plan.json` gate are unchanged. |
 | `tools/plans.py` | reporting only | Existing fields untouched; additions are additive. |
 
 - **Manifest v2 → v3.** All v2 fields are retained; the version bump marks the changed meaning of `complete` plus the new eligibility fields. `purge` reads both.

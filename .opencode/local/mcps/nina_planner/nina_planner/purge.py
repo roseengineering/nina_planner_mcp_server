@@ -2,8 +2,8 @@
 
 Where ``nina-archive`` copies completed plans out to a portable folder,
 ``nina-purge`` completes the lifecycle: it removes from the imaging root the
-frames an archive already holds. Nothing here deletes on the first pass —
-quarantine first, live with it, then ``--purge`` for real.
+frames an archive already holds. ``--apply`` alone never deletes; passing
+both ``--apply --purge`` in one run quarantines and then deletes.
 
 The rule, per recorded frame F (deletion only ever considers frames the
 Session Metadata plugin recorded):
@@ -11,6 +11,7 @@ Session Metadata plugin recorded):
     prunable(F)  <=>  preserved(F)              # some committed manifest.json
                                                 # under --dest lists F's source
                      AND every plan P whose selection contains F is released
+                     AND retention_ok(F)
 
 ``released(P)`` needs both halves of "finished AND archived": P must have an
 archive folder (found by plan id across ``<dest>/*/manifest.json``), AND at
@@ -28,10 +29,12 @@ orphans — prunable when preserved, reported and kept otherwise.
 Claims reuse ``archive._select_frames`` verbatim — the same attribution
 ``nina-archive`` ships — so a light is claimed only by the plan whose
 ``_{plan_id}_`` token it carries, while pooled calibration (flats by
-type+filter, darks by type+exposure, bias by type, regardless of age — the
-credited set the archive copies) is claimed by EVERY plan that would credit
-it: a finished plan's darks stay put exactly as long as any unarchived plan
-still draws on them.
+type+filter, darks by type+exposure, bias by type, regardless of age) may be
+claimed by EVERY plan that would credit it. Those archived copies are not
+reused by ``load_sequence``, which reads only the live imaging root, so
+pooled ``DARK``/``BIAS``/``FLAT`` sources stay in that root by default to
+preserve the library for future plans. ``--purge-calibration`` together
+with ``--calibration-retention-days`` is the only path to reclaim them.
 
 Directories are the unit of quarantine and the verdict is an AND over every
 recorded frame in them: one held frame keeps the whole landing directory.
@@ -39,9 +42,11 @@ N.I.N.A. ``BAD_`` reject twins are prunable garbage: they ride with their
 directory and never block it. Own-token frames no plan ships into a type
 folder (degenerate captures and real but uncredited ones) are archived
 under ``junk/`` and listed in the manifest like any other file, so they
-read ``preserved`` and ride along too. Files no CSV row ever recorded stay
-invisible by design (the Session Metadata plugin is trusted): they ride
-along, are counted in the index record, and are never classified.
+read ``preserved`` and ride along too. Only a verified archive receipt grants
+JUNK rows the calibration-retention age exemption; legacy or unverified JUNK
+rows remain held as ordinary pooled calibration. Files no CSV row ever
+recorded stay invisible by design (the Session Metadata plugin is trusted):
+they ride along, are counted in the index record, and are never classified.
 
 Deletion is two deliberate steps. ``--apply`` MOVES each prunable directory
 into ``<imaging-root>/.quarantine/<dir>`` — a dot directory every
@@ -55,11 +60,13 @@ unreachable N.I.N.A. is treated as idle, and ``--imaging-root`` bypasses
 the profile lookup entirely.
 
 This tool never deletes or modifies the archive folders under ``--dest``:
-they are the preserved copy. Confirm your own cloud upload and local
-download are intact before running ``--purge``.
+they are the preserved copy and are never re-read by ``load_sequence``.
+The CLI does not verify a cloud copy or ask for confirmation. ``--apply``
+quarantines and ``--purge`` deletes; both flags can be combined in one run.
 
-Plan files are removed as the LAST step of ``--purge``, once the plan's
-frames are gone — the archive holds the verbatim ``plan.json``, while a
+Plan files are unlinked as the LAST step of ``--purge``, only after the
+plan's lights and any selected frame not deliberately retained as shared
+calibration are gone — the archive holds the verbatim ``plan.json``, while a
 leftover plan whose rows went with its frames reads as NEVER_SHOT to
 ``audit_plans`` and could be re-shot. Three gates run BEFORE any frame is
 deleted, so a refusal leaves everything intact: the archive folder
@@ -89,12 +96,13 @@ import asyncio
 import json
 import shutil
 import sys
-from datetime import UTC, datetime
-from pathlib import Path
+from datetime import UTC, datetime, timedelta
+from pathlib import Path, PurePosixPath
 from typing import Any
 
-from . import archive, config, metadata, plan_utils
+from . import archive, config, imaging, metadata, plan_utils
 from .archive import (
+    _FOLDER_NAMES,
     _MANIFEST_NAME,
     ArchiveError,
     _folder_name,
@@ -107,10 +115,13 @@ from .client import _sequence_is_running
 from .completion import plan_done
 from .imaging import _prunable_dir, canonical_file_identity, read_imaging_csv
 from .models.plan import ObservationPlan
+from .progress import _exposure_instant
 
 _QUARANTINE_DIR = ".quarantine"
 _INDEX_NAME = "purge-index.jsonl"
 _FRAME_TYPES = ("light", "dark", "bias", "flat")
+_CALIBRATION_TYPES = frozenset({"DARK", "BIAS", "FLAT"})
+_DEFAULT_RETENTION_DAYS = 365
 # Plugin-written metadata that legitimately lives beside frames: it rides
 # into quarantine with the frames (which is what hides the rows from the
 # next attribution pass) and is never counted as "unrecorded".
@@ -133,6 +144,59 @@ def _now() -> datetime:
 def _norm(path: Any) -> str:
     """Canonical string form of a recorded path, matching the archive's."""
     return str(Path(str(path)))
+
+
+def _calibration_retention(
+    row: dict[str, Any],
+    *,
+    now: datetime,
+    opt_in: bool,
+    days: int,
+    junk_sources: frozenset[str] | set[str],
+) -> tuple[str, datetime | None]:
+    """Return a calibration source's retention status and naive UTC instant."""
+    image_type = str(row.get("image_type") or row.get("frame_type") or "").upper()
+    if image_type not in _CALIBRATION_TYPES:
+        return "exempt", None
+
+    file_path = str(row.get("file_path") or "")
+    if file_path and _norm(file_path) in junk_sources:
+        return "exempt", None
+
+    instant = _exposure_instant(row)
+    if instant is None:
+        return "unknown", None
+    if opt_in:
+        cutoff = now.astimezone(UTC).replace(tzinfo=None) - timedelta(days=days)
+        if instant <= cutoff:
+            return "expired", instant
+    return "within", instant
+
+
+def _retained_calibration_sources(
+    rows: list[dict[str, Any]],
+    junk_sources: frozenset[str] | set[str],
+    *,
+    now: datetime,
+    opt_in: bool,
+    days: int,
+) -> set[str]:
+    """Normalized source paths whose retention_ok(F) is False."""
+    retained: set[str] = set()
+    for row in rows:
+        file_path = str(row.get("file_path") or "")
+        if not file_path:
+            continue
+        status, _instant = _calibration_retention(
+            row,
+            now=now,
+            opt_in=opt_in,
+            days=days,
+            junk_sources=junk_sources,
+        )
+        if status in ("within", "unknown"):
+            retained.add(_norm(file_path))
+    return retained
 
 
 def _append_index(base: Path, record: dict[str, Any]) -> None:
@@ -250,27 +314,37 @@ async def _idle_state() -> tuple[bool, str]:
 
 def _read_manifests(
     dest: Path,
-) -> tuple[dict[str, dict[str, Any]], set[str], list[str]]:
+) -> tuple[
+    dict[str, dict[str, Any]],
+    set[str],
+    set[str],
+    set[str],
+    list[str],
+]:
     """Archive knowledge from ``<dest>/*``/``manifest.json``.
 
-    Returns ``(by plan id, preserved source paths, warnings)``. Only
-    committed folders count — hidden staging siblings (``.<name>.partial``
-    from an interrupted archive) are skipped, so a half-built archive can
-    never release a plan. Duplicate plan ids merge with the ``--all``
-    waiver (``complete: false``) winning, and ``preserved`` is the union
-    of every manifest's ``files[].source`` — the strings the archive
-    recorded, normalized the same way this tool normalizes row paths. New
-    manifests carrying ``archive_integrity`` are trusted only when the receipt
-    and every listed archive file validate; older manifests without the field
-    keep the legacy read path.
+    Returns ``(by_plan, preserved, junk_sources, ordinary_calibration,
+    warnings)``. Only committed folders count — hidden staging siblings
+    (``.<name>.partial`` from an interrupted archive) are skipped, so a
+    half-built archive can never release a plan. Duplicate plan ids merge
+    with the ``--all`` waiver (``complete: false``) winning. ``preserved`` is
+    the union of every accepted manifest's ``files[].source``. JUNK sources
+    receive the age exemption only from manifests with a verified
+    ``archive_integrity`` receipt; ordinary calibration classifications are
+    collected from every accepted manifest before duplicate ids are merged.
+    Older manifests without the field keep the legacy read path.
     """
     by_plan: dict[str, dict[str, Any]] = {}
     preserved: set[str] = set()
+    junk_sources: set[str] = set()
+    ordinary_calibration: set[str] = set()
     warnings: list[str] = []
     if not dest.is_dir():
         return (
             by_plan,
             preserved,
+            junk_sources,
+            ordinary_calibration,
             [f"no archive at {dest} — nothing reads as preserved"],
         )
     for folder in sorted(dest.iterdir()):
@@ -287,28 +361,44 @@ def _read_manifests(
         if not isinstance(data, dict):
             warnings.append(f"manifest {manifest_path} is not an object — ignored")
             continue
-        if "archive_integrity" in data:
-            integrity_issue = _archive_integrity_issue(folder, data)
+        has_integrity_receipt = "archive_integrity" in data
+        integrity_issue = (
+            _archive_integrity_issue(folder, data) if has_integrity_receipt else None
+        )
+        if has_integrity_receipt:
             if integrity_issue:
                 warnings.append(
                     f"invalid archive integrity in {manifest_path}: "
                     f"{integrity_issue} — ignored"
                 )
                 continue
+        verified = has_integrity_receipt and integrity_issue is None
         plan_id = str(data.get("plan_id") or "")
         if not plan_id:
             warnings.append(f"manifest {manifest_path} has no plan_id — ignored")
             continue
+        files = data.get("files")
+        if isinstance(files, list):
+            for entry in files:
+                if not isinstance(entry, dict):
+                    continue
+                source = entry.get("source")
+                if source:
+                    normalized = _norm(source)
+                    preserved.add(normalized)
+                    if not isinstance(source, str) or not source.strip():
+                        continue
+                    image_type = str(entry.get("type") or "").strip().upper()
+                    if image_type == "JUNK" and verified:
+                        junk_sources.add(normalized)
+                    elif image_type in ("FLAT", "DARK", "BIAS"):
+                        ordinary_calibration.add(normalized)
         existing = by_plan.get(plan_id)
         if existing is None or (
             existing.get("complete") is not False and data.get("complete") is False
         ):
             by_plan[plan_id] = data  # an explicit --all waiver wins the merge
-        for entry in data.get("files") or []:
-            source = entry.get("source")
-            if source:
-                preserved.add(_norm(source))
-    return by_plan, preserved, warnings
+    return by_plan, preserved, junk_sources, ordinary_calibration, warnings
 
 
 def _archive_integrity_issue(folder: Path, manifest: dict[str, Any]) -> str | None:
@@ -355,15 +445,43 @@ def _archive_integrity_issue(folder: Path, manifest: dict[str, Any]) -> str | No
             return f"files[] contains duplicate source identity {source!r}"
         identities.add(identity)
 
-        if not isinstance(relative_path, str) or not relative_path:
+        if not isinstance(relative_path, str):
             return f"files[{index}].path is missing"
+        posix_path = PurePosixPath(relative_path)
+        path_parts = posix_path.parts
+        if (
+            posix_path.is_absolute()
+            or Path(relative_path).is_absolute()
+            or any(part in ("", ".", "..") for part in relative_path.split("/"))
+            or any(part in ("", ".", "..") for part in path_parts)
+        ):
+            return f"files[{index}].path is not a safe relative path"
+
         archived_path = folder / relative_path
+        raw_type = entry.get("type")
+        if not isinstance(raw_type, str):
+            return f"files[{index}].type is missing or unsupported"
+        image_type = raw_type.strip()
+        if image_type not in _FOLDER_NAMES:
+            return f"files[{index}].type is missing or unsupported"
+        if not path_parts or path_parts[0] != _FOLDER_NAMES[image_type]:
+            return f"files[{index}].path is not under {_FOLDER_NAMES[image_type]}/"
+        try:
+            under_type_folder = _inside(
+                archived_path, folder / _FOLDER_NAMES[image_type]
+            )
+        except (OSError, RuntimeError, ValueError):
+            return f"files[{index}].path is not under {_FOLDER_NAMES[image_type]}/"
+        if not under_type_folder:
+            return f"files[{index}].path is not under {_FOLDER_NAMES[image_type]}/"
+
         try:
             inside_folder = _inside(archived_path, folder)
         except (OSError, RuntimeError, ValueError) as exc:
             return f"files[{index}].path cannot be resolved: {exc}"
         if not inside_folder:
             return f"files[{index}].path escapes the archive folder"
+
         try:
             if not archived_path.is_file():
                 return f"archived file is missing: {relative_path}"
@@ -400,6 +518,12 @@ def _classify(
     preserved: set[str],
     plan_names: dict[str, str],
     notes: dict[str, str],
+    *,
+    now: datetime,
+    purge_calibration: bool,
+    retention_days: int,
+    junk_sources: set[str],
+    retained: set[str],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Per top-level directory verdicts, plus outside-root reports.
 
@@ -407,7 +531,8 @@ def _classify(
     held frame keeps the whole directory; ``BAD_`` reject twins never
     hold (they are garbage and ride along); a directory with no recorded
     frames is held — unrecorded files are never classified, so nothing
-    about them can be proven preserved.
+    about them can be proven preserved. Ordinary pooled calibration also
+    stays live by default; only the opt-in age gate can release it.
     """
     buckets: dict[str, dict[str, list[Any]]] = {}
     outside: list[dict[str, Any]] = []
@@ -442,14 +567,58 @@ def _classify(
     }
 
     out: list[dict[str, Any]] = []
+    cutoff_utc = (
+        (
+            now.astimezone(UTC).replace(tzinfo=None) - timedelta(days=retention_days)
+        ).isoformat()
+        if purge_calibration
+        else None
+    )
+    plural_types = {"DARK": "darks", "BIAS": "biases", "FLAT": "flats"}
     for name in sorted(on_disk | set(buckets)):
         entries = buckets.get(name, {"frames": [], "rejects": []})
         held_reasons: list[str] = []
+        retention_holds: dict[str, dict[str, int]] = {}
         prunable_frames = 0
         total_bytes = 0
         plan_ids: set[str] = set()
+        image_type_counts: dict[str, int] = {}
+        pooled_calibration_counts: dict[str, int] = {}
+        retention_counts = {
+            "pool": 0,
+            "expired": 0,
+            "within_retention": 0,
+            "timestamp_unknown": 0,
+            "junk_exempt": 0,
+        }
         for row in entries["frames"]:
             path = _norm(row["file_path"])
+            image_type = str(
+                row.get("image_type") or row.get("frame_type") or ""
+            ).upper()
+            if image_type:
+                image_type_counts[image_type] = image_type_counts.get(image_type, 0) + 1
+            retention_status, _instant = _calibration_retention(
+                row,
+                now=now,
+                opt_in=purge_calibration,
+                days=retention_days,
+                junk_sources=junk_sources,
+            )
+            if image_type in _CALIBRATION_TYPES:
+                if retention_status == "exempt":
+                    retention_counts["junk_exempt"] += 1
+                else:
+                    retention_counts["pool"] += 1
+                    pooled_calibration_counts[image_type] = (
+                        pooled_calibration_counts.get(image_type, 0) + 1
+                    )
+                    if retention_status == "expired":
+                        retention_counts["expired"] += 1
+                    elif retention_status == "unknown":
+                        retention_counts["timestamp_unknown"] += 1
+                    else:
+                        retention_counts["within_retention"] += 1
             try:
                 total_bytes += Path(path).stat().st_size
             except OSError:
@@ -467,8 +636,39 @@ def _classify(
                     for pid in unreleased
                 )
                 held_reasons.append(f"claimed by {named}")
+                continue
+            if path in retained:
+                if purge_calibration:
+                    hold_kind = "unknown" if retention_status == "unknown" else "within"
+                else:
+                    hold_kind = "default"
+                counts = retention_holds.setdefault(hold_kind, {})
+                counts[image_type] = counts.get(image_type, 0) + 1
+                continue
+            prunable_frames += 1
+
+        for hold_kind, type_counts in retention_holds.items():
+            types = ", ".join(
+                plural_types.get(image_type, image_type.lower())
+                for image_type in ("DARK", "BIAS", "FLAT")
+                if type_counts.get(image_type)
+            )
+            frame_count = sum(type_counts.values())
+            if hold_kind == "default":
+                held_reasons.append(
+                    f"pooled {types} retained — calibration library "
+                    f"({frame_count} frame(s)); pass --purge-calibration to reclaim"
+                )
+            elif hold_kind == "within":
+                held_reasons.append(
+                    f"pooled {types} within {retention_days}-day retention "
+                    f"({frame_count} frame(s))"
+                )
             else:
-                prunable_frames += 1
+                held_reasons.append(
+                    f"pooled {types} have no usable ExposureStartUTC "
+                    f"({frame_count} frame(s)) — never expire"
+                )
         reject_count = len(entries["rejects"])
         for twin in entries["rejects"]:
             try:
@@ -496,6 +696,16 @@ def _classify(
                 "rejects": reject_count,
                 "bytes": total_bytes,
                 "plan_ids": sorted(plan_ids),
+                "image_type_counts": image_type_counts,
+                "pooled_calibration_counts": pooled_calibration_counts,
+                "held_reason": reason if verdict == "hold" else None,
+                "calibration_retention": {
+                    "opt_in": purge_calibration,
+                    "days": retention_days,
+                    "evaluated_at": now.isoformat(),
+                    "cutoff_utc": cutoff_utc,
+                    **retention_counts,
+                },
             }
         )
     return out, outside
@@ -504,9 +714,71 @@ def _classify(
 # --------------------------------------------------------------- actions
 
 
+def _receipt_issue(record: dict[str, Any]) -> str | None:
+    """Why this quarantine record's retention receipt is unusable, else None."""
+    pooled_counts = record.get("pooled_calibration_counts")
+    if not isinstance(pooled_counts, dict) or not all(
+        image_type in _CALIBRATION_TYPES
+        and isinstance(count, int)
+        and not isinstance(count, bool)
+        and count >= 0
+        for image_type, count in pooled_counts.items()
+    ):
+        return "retention receipt is incomplete — restore and re-classify"
+    if not any(count > 0 for count in pooled_counts.values()):
+        return "retention receipt is incomplete — restore and re-classify"
+
+    receipt = record.get("retention_receipt")
+    if receipt is None:
+        return "no retention receipt — restore and re-classify"
+    if not isinstance(receipt, dict):
+        return "retention receipt is incomplete — restore and re-classify"
+
+    days = receipt.get("days")
+    cutoff_utc = receipt.get("cutoff_utc")
+    if (
+        not isinstance(days, int)
+        or isinstance(days, bool)
+        or days < 1
+        or not isinstance(cutoff_utc, str)
+        or not cutoff_utc.strip()
+    ):
+        return "retention receipt is incomplete — restore and re-classify"
+
+    counters = (
+        "expired",
+        "within_retention",
+        "timestamp_unknown",
+        "junk_exempt",
+    )
+    values: dict[str, int] = {}
+    for key in counters:
+        value = receipt.get(key)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            return "retention receipt is incomplete — restore and re-classify"
+        values[key] = value
+
+    if receipt.get("opt_in") is not True:
+        return "calibration retained by policy"
+    if values["within_retention"] != 0 or values["timestamp_unknown"] != 0:
+        return "calibration retained by policy"
+    if values["expired"] + values["within_retention"] + values[
+        "timestamp_unknown"
+    ] != sum(pooled_counts.values()):
+        return (
+            "retention receipt does not match the recorded frame counts — "
+            "restore and re-classify"
+        )
+    if values["expired"] < 1:
+        return "calibration retained by policy"
+    return None
+
+
 def _quarantine(
     root: Path,
     entries: list[dict[str, Any]],
+    *,
+    retained: set[str],
 ) -> list[dict[str, Any]]:
     """Move each prunable directory into the hidden quarantine.
 
@@ -516,8 +788,22 @@ def _quarantine(
     """
     quarantine = root / _QUARANTINE_DIR
     moved: list[dict[str, Any]] = []
+    root_resolved = root.resolve()
+    retained_dirs: set[str] = set()
+    for path in retained:
+        try:
+            retained_dirs.add(Path(path).resolve().relative_to(root_resolved).parts[0])
+        except (ValueError, IndexError):
+            continue
     for entry in entries:
         name = entry["dir"]
+        if name in retained_dirs:
+            print(
+                f"  ⚠ {name}: retained calibration source detected before the "
+                "move — skipped",
+                file=sys.stderr,
+            )
+            continue
         src = root / name
         if not src.is_dir():
             print(
@@ -548,7 +834,24 @@ def _quarantine(
             "unrecorded": unrecorded,
             "bytes": total,
             "claimants": entry["plan_ids"],
+            "image_type_counts": entry["image_type_counts"],
+            "pooled_calibration_counts": entry["pooled_calibration_counts"],
+            "calibration_retention": entry["calibration_retention"],
         }
+        if any(entry["pooled_calibration_counts"].values()):
+            retention = entry["calibration_retention"]
+            record["retention_receipt"] = {
+                key: retention[key]
+                for key in (
+                    "opt_in",
+                    "days",
+                    "expired",
+                    "within_retention",
+                    "timestamp_unknown",
+                    "junk_exempt",
+                    "cutoff_utc",
+                )
+            }
         _append_index(root, record)
         print(
             f"  📦 {name} → {record['quarantine']}/ "
@@ -572,7 +875,7 @@ def _purge_quarantine(
     Only children the plan-file gates released (``purgeable``) are unlinked:
     a kept child is reported with its reason (``skips``), so a gate refusal
     after ``--apply`` leaves the quarantine — the frames — intact. Loose
-    files (never created by this tool, never claimed) always ride along.
+    files have no quarantine record or gate and are always kept.
     """
     quarantine = root / _QUARANTINE_DIR
     if not quarantine.is_dir():
@@ -580,7 +883,7 @@ def _purge_quarantine(
         return 0, 0, 0
     removed = files = total = skipped = failed = 0
     for child in sorted(quarantine.iterdir()):
-        if child.is_dir() and child.name not in purgeable:
+        if not child.is_dir() or child.name not in purgeable:
             skipped += 1
             print(
                 f"  ⏭ {child.name}: kept in quarantine — "
@@ -628,25 +931,37 @@ def _quarantine_gates(
     plan_records: list[dict[str, Any]],
     by_plan: dict[str, dict[str, Any]],
     plan_names: dict[str, str],
-) -> tuple[Path | None, dict[str, set[str]], set[str], dict[str, str]]:
+) -> tuple[
+    Path | None,
+    dict[str, set[str]],
+    set[str],
+    dict[str, str],
+    set[str],
+]:
     """Gate the quarantine against the plan-file gates before unlinking.
 
-    Returns ``(quarantine dir, child → claimants, purgeable children, skip
-    reasons)``. Claimants come from the ``quarantine`` records this tool
-    itself appended to ``<root>/purge-index.jsonl`` (each carries the moved
-    path and the claiming plan ids). A quarantined directory is purgable
-    only when EVERY plan whose frames it carries still passes its gates —
-    a stale archive (gate 2) or a vanished archive folder (gate 1) after
-    ``--apply`` must leave those frames intact. A claimant whose plan file
-    is already gone is vouched for by a surviving manifest (the old
+    Returns ``(quarantine, claimants, purgeable, skips, indeterminate)``.
+    ``indeterminate`` contains skipped child names whose claimant information
+    cannot be trusted: missing or malformed index records, invalid retention
+    receipts, or failed claimant gates. Claimants come from the ``quarantine``
+    records this tool itself appended to ``<root>/purge-index.jsonl`` (each
+    carries the moved path and the claiming plan ids). A quarantined directory
+    is purgable only when EVERY plan whose frames it carries still passes its
+    gates — a stale archive (gate 2) or a vanished archive folder (gate 1)
+    after ``--apply`` must leave those frames intact. A claimant whose plan
+    file is already gone is vouched for by a surviving manifest (the old
     move-the-file-out workflow); with neither, the directory's claims are
-    unverifiable and it is kept. A directory with no record at all (moved
-    in by hand) is never purged automatically.
+    unverifiable and it is kept. A directory with no record at all (moved in
+    by hand) is never purged automatically. A child kept only because its
+    known claimants are unreleased is not indeterminate.
     """
     quarantine = root / _QUARANTINE_DIR
     if not quarantine.is_dir():
-        return None, {}, set(), {}
+        return None, {}, set(), {}, set()
     claimants: dict[str, set[str]] = {}
+    quarantine_records: dict[str, dict[str, Any]] = {}
+    malformed_records: set[str] = set()
+    malformed_unscoped_record = False
     index = root / _INDEX_NAME
     if index.is_file():
         for line in index.read_text(encoding="utf-8").splitlines():
@@ -654,10 +969,66 @@ def _quarantine_gates(
                 record = json.loads(line)
             except ValueError:
                 continue
-            if record.get("action") == "quarantine" and record.get("quarantine"):
-                claimants[Path(str(record["quarantine"])).name] = set(
-                    record.get("claimants") or []
+            if not isinstance(record, dict) or record.get("action") != "quarantine":
+                continue
+            quarantine_value = record.get("quarantine")
+            if not isinstance(quarantine_value, str) or not quarantine_value:
+                if not isinstance(quarantine_value, str):
+                    malformed_unscoped_record = True
+                candidates: set[str] = set()
+                if isinstance(quarantine_value, str) and quarantine_value:
+                    candidate = Path(quarantine_value).name
+                    if candidate:
+                        candidates.add(candidate)
+                elif quarantine_value is not None:
+                    candidate = Path(str(quarantine_value)).name
+                    if candidate:
+                        candidates.add(candidate)
+                directory = record.get("dir")
+                if isinstance(directory, str) and directory:
+                    candidates.add(Path(directory).name)
+                if candidates:
+                    for name in candidates:
+                        malformed_records.add(name)
+                        quarantine_records[name] = record
+                else:
+                    malformed_unscoped_record = True
+                continue
+            name = Path(quarantine_value).name
+            recorded_path = Path(quarantine_value)
+            if not recorded_path.is_absolute():
+                recorded_path = root / recorded_path
+            try:
+                quarantine_resolved = quarantine.resolve()
+                resolved_recorded_path = recorded_path.resolve()
+                valid_quarantine_path = (
+                    _inside(resolved_recorded_path, quarantine)
+                    and resolved_recorded_path.parent == quarantine_resolved
                 )
+            except (OSError, RuntimeError, ValueError):
+                valid_quarantine_path = False
+            if not valid_quarantine_path:
+                candidates = {name} if name else set()
+                directory = record.get("dir")
+                if isinstance(directory, str) and directory:
+                    candidates.add(Path(directory).name)
+                for candidate in candidates:
+                    malformed_records.add(candidate)
+                    quarantine_records[candidate] = record
+                if not candidates or not candidates.intersection(
+                    child.name for child in quarantine.iterdir()
+                ):
+                    malformed_unscoped_record = True
+                continue
+            claimant_value = record.get("claimants")
+            quarantine_records[name] = record
+            if not isinstance(claimant_value, list) or not all(
+                isinstance(plan_id, str) for plan_id in claimant_value
+            ):
+                malformed_records.add(name)
+                claimants[name] = set()
+                continue
+            claimants[name] = set(claimant_value)
     stale_ids = {r["plan_id"] for r in plan_records if r["stale"]}
     gate1_ids = {r["plan_id"] for r in plan_records if r["archive_ok"]}
     gate1_reason = {
@@ -666,39 +1037,85 @@ def _quarantine_gates(
     file_ids = {r["plan_id"] for r in plan_records}
     purgeable: set[str] = set()
     skips: dict[str, str] = {}
+    indeterminate: set[str] = set()
     for child in sorted(quarantine.iterdir()):
         if not child.is_dir():
-            purgeable.add(child.name)  # loose files: never claimed
+            skips[child.name] = "loose file in quarantine — inspect manually"
+            indeterminate.add(child.name)
+            continue
+        if child.name in malformed_records or malformed_unscoped_record:
+            skips[child.name] = "malformed quarantine record — restore and re-classify"
+            indeterminate.add(child.name)
             continue
         ids = claimants.get(child.name)
         if ids is None:
             skips[child.name] = "no quarantine record — inspect manually"
+            indeterminate.add(child.name)
             continue
         bad = ""
+        claimant_indeterminate = False
         for plan_id in sorted(ids):
             if plan_id in stale_ids:
-                bad = (
-                    f"{plan_names.get(plan_id, plan_id)} [{plan_id}: archive is stale]"
-                )
-                break
-            if plan_id in file_ids:
-                if plan_id not in gate1_ids:
+                claimant_indeterminate = True
+                if not bad:
                     bad = (
                         f"{plan_names.get(plan_id, plan_id)} "
-                        f"[{plan_id}: {gate1_reason.get(plan_id, 'no archive folder')}]"
+                        f"[{plan_id}: archive is stale]"
                     )
-                    break
+                continue
+            if plan_id in file_ids:
+                if plan_id not in gate1_ids:
+                    # The live plan is known, so a failed archive gate means
+                    # it is unreleased, not that the quarantine's claimant
+                    # identity is indeterminate.
+                    if not bad:
+                        bad = (
+                            f"{plan_names.get(plan_id, plan_id)} "
+                            f"[{plan_id}: "
+                            f"{gate1_reason.get(plan_id, 'no archive folder')}]"
+                        )
             elif plan_id not in by_plan:
-                bad = (
-                    f"{plan_names.get(plan_id, plan_id)} "
-                    f"[{plan_id}: no plan file and no manifest]"
-                )
-                break
+                claimant_indeterminate = True
+                if not bad:
+                    bad = (
+                        f"{plan_names.get(plan_id, plan_id)} "
+                        f"[{plan_id}: no plan file and no manifest]"
+                    )
+        record = quarantine_records[child.name]
+        record_indeterminate = False
+        pooled_counts = record.get("pooled_calibration_counts")
+        non_calibration = False
+        if isinstance(pooled_counts, dict):
+            counts_valid = all(
+                image_type in _CALIBRATION_TYPES
+                and isinstance(count, int)
+                and not isinstance(count, bool)
+                and count > 0
+                for image_type, count in pooled_counts.items()
+            )
+            if not counts_valid:
+                record_indeterminate = True
+                if not bad:
+                    bad = "malformed quarantine record — restore and re-classify"
+            else:
+                non_calibration = not any(pooled_counts.values())
+        elif "pooled_calibration_counts" in record:
+            record_indeterminate = True
+            if not bad:
+                bad = "malformed quarantine record — restore and re-classify"
+        if not non_calibration:
+            receipt_issue = _receipt_issue(record)
+            if receipt_issue:
+                record_indeterminate = True
+                if not bad:
+                    bad = receipt_issue
         if bad:
             skips[child.name] = bad
+            if claimant_indeterminate or record_indeterminate:
+                indeterminate.add(child.name)
         else:
             purgeable.add(child.name)
-    return quarantine, claimants, purgeable, skips
+    return quarantine, claimants, purgeable, skips, indeterminate
 
 
 def _sweep_plan_files(
@@ -708,6 +1125,7 @@ def _sweep_plan_files(
     dirs: list[dict[str, Any]],
     held_claimants: set[str],
     purge: bool,
+    retained: set[str],
 ) -> tuple[int, int, int]:
     """Print each plan file's final status — the LAST step per plan.
 
@@ -715,10 +1133,14 @@ def _sweep_plan_files(
     remains: still on disk in a directory this run would not prune (report)
     or still present after the purge (``purge``), or inside a quarantine
     directory the gates kept (``held_claimants``). Under ``purge`` the file
-    is actually unlinked — only after its frames are gone — and every
+    is actually unlinked — only after its non-retained frames are gone.
+    Retained shared calibration is not this plan's data and does not pin the
+    plan file; lights and every other selected frame still do. Every
     evaluated file appends a ``plan_file_deleted`` record to the root's
     purge index; a report run writes nothing. Returns
     ``(removed, kept, failed)``.
+    This sweep may only run when every remaining quarantine child has a
+    trustworthy claimant set.
     """
     verdict_by_dir = {entry["dir"]: entry["verdict"] for entry in dirs}
     root_resolved = root.resolve()
@@ -754,6 +1176,8 @@ def _sweep_plan_files(
             reason = "frames still in quarantine"
         else:
             for path in record["selected"]:
+                if _norm(path) in retained:
+                    continue
                 frame = Path(path)
                 if not frame.is_file():
                     continue  # gone — the state this step waits for
@@ -799,8 +1223,9 @@ def _build_parser() -> argparse.ArgumentParser:
         description=(
             "Retire archived frames from the N.I.N.A. imaging root "
             "(quarantine first, delete only on request) — including each "
-            "purged plan's original plan JSON. Dry-run by default; "
-            "--apply quarantines, --purge really deletes."
+            "purged plan's original plan JSON. Report-only by default "
+            "(there is no --dry-run flag); --apply quarantines, --purge "
+            "really deletes."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
@@ -847,6 +1272,25 @@ def _build_parser() -> argparse.ArgumentParser:
             "original plan JSON (independent of --apply; idempotent)"
         ),
     )
+    parser.add_argument(
+        "--purge-calibration",
+        action="store_true",
+        help=(
+            "allow pooled DARK/BIAS/FLAT sources to be pruned only when "
+            "preserved, all claimants are released, and ExposureStartUTC "
+            "meets the retention age; without this flag they are retained"
+        ),
+    )
+    parser.add_argument(
+        "--calibration-retention-days",
+        type=int,
+        default=_DEFAULT_RETENTION_DAYS,
+        help=(
+            "minimum age in days for --purge-calibration (default: 365), "
+            "measured from ExposureStartUTC; missing or unusable timestamps "
+            "never expire"
+        ),
+    )
     return parser
 
 
@@ -857,6 +1301,15 @@ async def run(args: argparse.Namespace) -> int:
     only deleted with ``--purge``. Exit 0 means the requested work (or an
     idempotent no-op) happened; 1 means an error or nothing found to act on.
     """
+    days = getattr(args, "calibration_retention_days", _DEFAULT_RETENTION_DAYS)
+    if days < 1:
+        print(
+            "nina-purge: error: --calibration-retention-days must be a "
+            "positive integer",
+            file=sys.stderr,
+        )
+        return 2
+    purge_calibration = bool(getattr(args, "purge_calibration", False))
     project_dir = (
         Path(args.project_dir).expanduser() if args.project_dir else config.PROJECT_DIR
     )
@@ -892,6 +1345,16 @@ async def run(args: argparse.Namespace) -> int:
     except FileNotFoundError as exc:
         print(f"✗ {exc}", file=sys.stderr)
         return 1
+    darkflat_rows = sum(
+        str(row.get("image_type") or "").strip().upper() == "DARKFLAT"
+        for metadata_path in imaging.visible_rglob(root, "ImageMetaData.csv")
+        for row in imaging._read_csv(metadata_path)
+    )
+    if darkflat_rows:
+        print(
+            f"⚠ {darkflat_rows} DARKFLAT row(s) are not a supported frame type — "
+            "they ride with their directory and are never classified"
+        )
 
     try:
         inventory = await plan_utils.load_plan_token_inventory(
@@ -902,7 +1365,21 @@ async def run(args: argparse.Namespace) -> int:
         return 1
 
     now = _now()
-    by_plan, preserved, manifest_warnings = _read_manifests(dest)
+    (
+        by_plan,
+        preserved,
+        junk_sources,
+        ordinary_calibration,
+        manifest_warnings,
+    ) = _read_manifests(dest)
+    effective_junk_sources = junk_sources - ordinary_calibration
+    retained = _retained_calibration_sources(
+        rows,
+        effective_junk_sources,
+        now=now,
+        opt_in=purge_calibration,
+        days=days,
+    )
     for warning in manifest_warnings:
         print(f"  ⚠ {warning}", file=sys.stderr)
 
@@ -1042,7 +1519,19 @@ async def run(args: argparse.Namespace) -> int:
             gone += 1
 
     dirs, outside = _classify(
-        root, rows, rejects, claims, released, preserved, plan_names, notes
+        root,
+        rows,
+        rejects,
+        claims,
+        released,
+        preserved,
+        plan_names,
+        notes,
+        now=now,
+        purge_calibration=purge_calibration,
+        retention_days=days,
+        junk_sources=effective_junk_sources,
+        retained=retained,
     )
     prunable = [e for e in dirs if e["verdict"] == "prune"]
     held = [e for e in dirs if e["verdict"] == "hold"]
@@ -1058,10 +1547,27 @@ async def run(args: argparse.Namespace) -> int:
     )
     for entry in dirs:
         icon = "✂️ " if entry["verdict"] == "prune" else "🔒"
+        known_types = ("LIGHT", "DARK", "BIAS", "FLAT")
+        image_types = (
+            *(
+                image_type
+                for image_type in known_types
+                if image_type in entry["image_type_counts"]
+            ),
+            *sorted(set(entry["image_type_counts"]) - set(known_types)),
+        )
+        type_summary = " ".join(
+            f"{image_type.lower()}={entry['image_type_counts'][image_type]}"
+            for image_type in image_types
+            if image_type in entry["image_type_counts"]
+        )
+        reason = entry["reason"]
+        if type_summary:
+            reason = f"{reason}; {type_summary}"
         print(
             f"  {icon} {entry['dir']:<40} {entry['verdict'].upper():<6} "
             f"{entry['frames']} frames, {entry['rejects']} rejects, "
-            f"{_human_bytes(entry['bytes'])}  ({entry['reason']})"
+            f"{_human_bytes(entry['bytes'])}  ({reason})"
         )
     if rejects:
         print(
@@ -1089,7 +1595,7 @@ async def run(args: argparse.Namespace) -> int:
             print(f"  ⚠ {message}")
 
     if args.apply and prunable and not errors_occurred:
-        moved = _quarantine(root, prunable)
+        moved = _quarantine(root, prunable, retained=retained)
         actionable += len(moved)
         if moved:
             print(
@@ -1118,9 +1624,13 @@ async def run(args: argparse.Namespace) -> int:
     if args.purge and not errors_occurred:
         # Gates first (they were checked before any deletion above): only
         # directories whose claiming plans still pass them are unlinked.
-        quarantine_dir, claimants, purgeable, skip_reasons = _quarantine_gates(
-            root, plan_records, by_plan, plan_names
-        )
+        (
+            quarantine_dir,
+            claimants,
+            purgeable,
+            skip_reasons,
+            indeterminate,
+        ) = _quarantine_gates(root, plan_records, by_plan, plan_names)
         purged, kept_dirs, failed = _purge_quarantine(root, purgeable, skip_reasons)
         actionable += purged
         if kept_dirs or failed:
@@ -1137,12 +1647,25 @@ async def run(args: argparse.Namespace) -> int:
         if quarantine_dir is not None and quarantine_dir.is_dir():
             for child in quarantine_dir.iterdir():
                 held_ids |= claimants.get(child.name, set())
-        swept, _kept, sweep_failed = _sweep_plan_files(
-            plan_records, root=root, dirs=dirs, held_claimants=held_ids, purge=True
-        )
-        actionable += swept
-        if sweep_failed:
-            errors_occurred = True
+        if indeterminate:
+            print(
+                f"⏭ plan files kept: {len(indeterminate)} quarantined "
+                "director(y|ies) have no trustworthy claimant record — "
+                "restore and re-classify before retiring plan files",
+                file=sys.stderr,
+            )
+        else:
+            swept, _kept, sweep_failed = _sweep_plan_files(
+                plan_records,
+                root=root,
+                dirs=dirs,
+                held_claimants=held_ids,
+                purge=True,
+                retained=retained,
+            )
+            actionable += swept
+            if sweep_failed:
+                errors_occurred = True
 
     # A pure verdict-table run (no action flags) is actionable when it
     # FOUND work: exit 0 means "something would be quarantined" per the
@@ -1152,9 +1675,13 @@ async def run(args: argparse.Namespace) -> int:
         actionable += len(prunable)
         # Plan-file preview: what the --apply → --purge chain would remove.
         # Not counted as actionable — only --purge ever removes a file.
-        _qdir, q_claimants, q_purgeable, q_skips = _quarantine_gates(
-            root, plan_records, by_plan, plan_names
-        )
+        (
+            _qdir,
+            q_claimants,
+            q_purgeable,
+            q_skips,
+            q_indeterminate,
+        ) = _quarantine_gates(root, plan_records, by_plan, plan_names)
         for dirname, why in sorted(q_skips.items()):
             print(f"  ⏭ {dirname}: would keep in quarantine — {why}")
         held_ids = {
@@ -1163,9 +1690,22 @@ async def run(args: argparse.Namespace) -> int:
             if dirname not in q_purgeable
             for plan_id in ids
         }
-        _sweep_plan_files(
-            plan_records, root=root, dirs=dirs, held_claimants=held_ids, purge=False
-        )
+        if q_indeterminate:
+            print(
+                f"⏭ plan files kept: {len(q_indeterminate)} quarantined "
+                "director(y|ies) have no trustworthy claimant record — "
+                "restore and re-classify before retiring plan files",
+                file=sys.stderr,
+            )
+        else:
+            _sweep_plan_files(
+                plan_records,
+                root=root,
+                dirs=dirs,
+                held_claimants=held_ids,
+                purge=False,
+                retained=retained,
+            )
 
     if errors_occurred or refusals:
         return 1

@@ -6,7 +6,7 @@
 
 ## 1. Async & Thread-Offloaded Execution Architecture
 
-`nina-planner` runs inside an `asyncio` / `anyio` event loop hosted by `FastMCP` (`nina_planner/__main__.py:8`, `nina_planner/server.py:61`) or `asyncio.run(...)` in the CLI entrypoints (`archive.py:1200`, `purge.py:1087`, `pin_id.py:162`, `scripts/gen_sequence.py:399`).
+`nina-planner` runs inside an `asyncio` / `anyio` event loop hosted by `FastMCP` (`nina_planner/__main__.py:8`, `nina_planner/server.py:61`) or `asyncio.run(...)` in the CLI entrypoints (`archive.py:1200`, `purge.py:1678`, `pin_id.py:162`, `scripts/gen_sequence.py:399`).
 
 All 22 `@mcp.tool()` functions are `async def` coroutines. To keep the event loop responsive while reading large `ImageMetaData.csv` files, walking SMB network mounts, invoking Windows `schtasks.exe`/`taskkill.exe` subprocesses, or performing synchronous SIMBAD/SESAME lookups and Astropy grid evaluations, blocking operations are bridged across `anyio.to_thread.run_sync`.
 
@@ -56,7 +56,7 @@ Several lightweight or CLI-only filesystem operations execute synchronously with
 1. **`client.log_payload` (`client.py:42-59`):** Appends a single debug line to `NINA_PLANNER_LOG` via `path.open("a", encoding="utf-8")`, swallowing `OSError`.
 2. **`plan_utils.plan_files` (`plan_utils.py:235-255`), `_probe_plan_id` (`tools/plans.py:362-376`), & `_count_fits` (`tools/plans.py:444-472`):** Walks `project_dir` via `_walk_visible` during `list_plans` (`tools/plans.py:1183`) and `_load_project_plans` (`tools/plans.py:413`), and scans `root.iterdir()` / `_count_fits` during `audit_plans` (`tools/plans.py:993-1018, 1125-1126`) after `await metadata.read_metadata()` (`tools/plans.py:822, 837`).
 3. **`system_time.write_nina_launcher` (`system_time.py:133-144`):** Called inside `_launch_nina_interactive` (`tools/lifecycle.py:38`); note that `get_launcher_paths()` (`system_time.py:88-94`) invokes `subprocess.run(["cmd.exe", "/d", "/c", "echo", "%TEMP%"], ..., timeout=10)` synchronously on non-Windows (`sys.platform != "win32"`) hosts.
-4. **CLI Engines (`archive.py:924-1188` and `purge.py:761-1077`):** Run inside dedicated single-task `asyncio.run(...)` CLI processes where synchronous `shutil.copy2`, `shutil.move`, and `shutil.rmtree` do not contend with concurrent MCP requests.
+4. **CLI Engines (`archive.py:924-1188` and `purge.py:1246-1668`):** Run inside dedicated single-task `asyncio.run(...)` CLI processes where synchronous `shutil.copy2`, `shutil.move`, and `shutil.rmtree` do not contend with concurrent MCP requests.
 
 ---
 
@@ -99,8 +99,8 @@ stateDiagram-v2
 ```
 
 1. **Plan JSON Files (`plan_utils.py:30-53`):** `write_text_atomic(path, text)` writes to a hidden sibling `.{name}.<rand>.tmp` in the same directory via `os.fdopen(fd, "w", encoding="utf-8")`, preserves file mode (`st_mode & 0o7777` or `_NEW_PLAN_MODE = 0o644`), and commits via `os.replace(tmp, path)` (unlinking `tmp` on `BaseException`).
-2. **Archive Folders (`archive.py:218-238, 542-836`):** `_archive_one` stages into `dest/.<folder>.partial` (`lines 577-581`). Because leading-dot directories are pruned by `_prunable_dir` (`imaging.py:34-36`) and ignored by `purge._read_manifests` (`purge.py:274`), an interrupted staging directory is invisible to both plan discovery and `nina-purge`. On `--force`, the existing archive is moved aside to `dest/.<folder>.replaced` before renaming `.partial` into place (`lines 798-810`), and `_recover_replaced` (`archive.py:218-238`) heals any mid-swap crash on the next run.
-3. **Quarantine & Purge (`purge.py:415-698`):** `--apply` moves directories into `<imaging_root>/.quarantine/<name>[~N]` (`_quarantine` at `415-472`), which is immediately invisible to `read_imaging_csv` because `.quarantine` starts with `"."`. `--purge` permanently deletes quarantined directories only after re-verifying all three archive gates (`_quarantine_gates` at `534-609`).
+2. **Archive Folders (`archive.py:218-238, 542-836`):** `_archive_one` stages into `dest/.<folder>.partial` (`lines 577-581`). Because leading-dot directories are pruned by `_prunable_dir` (`imaging.py:34-36`) and ignored by `purge._read_manifests` (`purge.py:315-401`), an interrupted staging directory is invisible to both plan discovery and `nina-purge`. On `--force`, the existing archive is moved aside to `dest/.<folder>.replaced` before renaming `.partial` into place (`lines 798-810`), and `_recover_replaced` (`archive.py:218-238`) heals any mid-swap crash on the next run.
+3. **Quarantine & Purge (`purge.py:760-1163`):** `--apply` moves directories into `<imaging_root>/.quarantine/<name>[~N]` (`_quarantine` at `760-850`), which is immediately invisible to `read_imaging_csv` because `.quarantine` starts with `"."`. `--purge` permanently deletes quarantined directories only after re-verifying all three archive gates (`_quarantine_gates` at `912-1067`).
 
 ---
 
@@ -115,7 +115,7 @@ stateDiagram-v2
 | `RuntimeError` | `client.unwrap_response` (`client.py:81-115`), `client.stop_running_sequence_and_wait` (`166-182`), `client.wait_until_sequence_started` (`209-242`), `tools/equipment.py:_get_site_equipment_status` (`137-141`), `tools/lifecycle.py` (`22-188`) | Non-2xx HTTP status, invalid JSON, `Success=False` envelope from N.I.N.A., sequence start/stop timeout, devices mid-auto-connect (`"Equipment connecting: ..."`), or `start_nina`/`stop_nina` precondition/subprocess failure. | Propagates out of the `@mcp.tool()` coroutine as an MCP tool error. |
 | `FileNotFoundError` | `imaging._require_root` (`imaging.py:139-152`), `plan_utils.load_plan` (`plan_utils.py:273`) | Missing plan JSON path, or missing/unmounted local imaging root (`local_image_save_path` / `NINA_DRIVE_MOUNT`). | Propagates from `get_plan_progress`, `load_sequence` (wrapped as `ValueError` in `rows()` at `tools/sequence.py:207-211`), and `audit_plans` (`tools/plans.py:821-822, 836-837`). |
 | `ArchiveError` | `nina_planner/archive.py:118-119` (`_folder_name`, `_dest_child`, `_copy_file`, `_archive_one`, `_resolve_root`) | Unsafe archive folder name, `--dest` inside `--imaging-root`, size/SHA-256 mismatch during copy, or zero selected frames copied (`copied == 0`, `lines 709-718`). | Caught in `archive.run` (`lines 968, 1063, 1138`), printed to `stderr`, recorded in `errors`, and exits with code `1`. |
-| `PurgeError` | `nina_planner/purge.py:121-122` (`_resolve_root`) | Imaging root cannot be resolved from `--imaging-root` or N.I.N.A. profile. | Caught in `purge.run` (`line 779`), printed to `stderr`, and exits with code `1`. |
+| `PurgeError` | `nina_planner/purge.py:133-134` (`_resolve_root`) | Imaging root cannot be resolved from `--imaging-root` or N.I.N.A. profile. | Caught in `purge.run` (`line 1273`), printed to `stderr`, and exits with code `1`. |
 | `PinError` | `nina_planner/pin_id.py:39-40` (`pin_plan_file` at `57-86`) | Named plan file cannot be loaded (`load_plan` failure) or atomic write raises `OSError`. | Caught in `pin_id.run` (`line 141`), printed to `stderr`, and exits with code `1`. |
 | `ScriptError` | `scripts/gen_sequence.py:73-74` | Profile/equipment fetch failure, plan validation error, or `/sequence/load` failure in `gen_sequence.py`. | Caught in `gen_sequence.main` (`lines 400-402`), printed to `stderr`, and exits with code `1`. |
 
