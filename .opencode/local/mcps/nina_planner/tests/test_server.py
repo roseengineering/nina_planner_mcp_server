@@ -347,6 +347,67 @@ class HelperFunctionsTest(unittest.TestCase):
         self.assertEqual(label, "_api_post:")
         self.assertIn('"loaded": true', payload)
 
+    def test_api_get_timeout_names_the_call_and_its_budget(self):
+        """A transport timeout explains itself instead of arriving blank.
+
+        A bare httpx timeout reaches the MCP boundary with no text at all — the
+        empty error that hid a slow device connect.
+        """
+        import httpx
+
+        from nina_planner.client import api_get as _api_get
+
+        class _TimeoutClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def get(self, path):
+                raise httpx.ConnectTimeout("no answer")
+
+        with patch(
+            "nina_planner.client.httpx.AsyncClient",
+            lambda **kwargs: _TimeoutClient(),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                asyncio.run(_api_get("/equipment/info", timeout=90.0))
+
+        message = str(ctx.exception)
+        self.assertIn("GET", message)
+        self.assertIn("/equipment/info", message)
+        self.assertIn("90s", message)
+
+    def test_api_get_forwards_the_callers_timeout(self):
+        """api_get hands its own budget to httpx, not the 10 s default."""
+        import httpx
+
+        from nina_planner.client import api_get as _api_get
+
+        seen: dict[str, Any] = {}
+
+        class _Client:
+            def __init__(self, **kwargs):
+                seen.update(kwargs)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def get(self, path):
+                return httpx.Response(
+                    200, json={"Success": True, "Response": {"Connected": True}}
+                )
+
+        with patch("nina_planner.client.httpx.AsyncClient", _Client):
+            result = asyncio.run(_api_get("/equipment/info", timeout=90.0))
+
+        self.assertEqual(seen["timeout"], 90.0)
+        self.assertEqual(result, {"Connected": True})
+
     @staticmethod
     def _api_response(status: int, *, json_body=None, text: str = ""):
         import httpx
@@ -1100,6 +1161,103 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
                 await _get_site_equipment_status(profile)
         self.assertTrue(connect_called)
         self.assertIn("Guider", str(ctx.exception))
+
+    async def test_get_site_equipment_status_connects_devices_at_once(self):
+        """Pending connects overlap, and the result reflects the new state.
+
+        Serialised connects would multiply the slowest device by the size of
+        the rig (a Seestar mount alone can take ~60 s), so the tool gathers
+        them — proven here by having each connect wait for the other to start.
+        """
+        from nina_planner.tools.equipment import (
+            _get_site_equipment_status as _get_site_equipment_status,
+        )
+
+        profile = self._minimal_profile().model_copy(
+            update={
+                "equipment": EquipmentConfig(
+                    has_mount=True,
+                    has_camera=True,
+                    has_focuser=False,
+                    has_filter_wheel=False,
+                    has_guider=False,
+                    has_rotator=False,
+                    has_dome=False,
+                    has_weather=False,
+                    has_safety_monitor=False,
+                    has_switch=False,
+                    has_flat_device=False,
+                )
+            }
+        )
+        down = {
+            "Mount": {"Connected": False, "Name": "TestMount"},
+            "Camera": {"Connected": False, "Name": "TestCamera"},
+        }
+        up = {
+            "Mount": {"Connected": True, "Name": "TestMount"},
+            "Camera": {"Connected": True, "Name": "TestCamera"},
+        }
+        connects: list[str] = []
+        both_started = asyncio.Event()
+
+        async def fake(path, **kwargs):
+            if path.endswith("/connect"):
+                connects.append(path)
+                if len(connects) == 2:
+                    both_started.set()
+                # A serialised implementation never gets past here: the first
+                # connect would wait for a second one that never starts.
+                await asyncio.wait_for(both_started.wait(), timeout=1)
+                return {}
+            return up if connects else down
+
+        with patch("nina_planner.client.api_get", side_effect=fake):
+            equipment = await _get_site_equipment_status(profile)
+
+        self.assertEqual(len(connects), 2)
+        self.assertTrue(equipment.mount.connected)
+        self.assertTrue(equipment.camera.connected)
+
+    async def test_get_site_equipment_status_names_a_failed_connect(self):
+        """A connect that fails is reported with the device and the reason."""
+        from nina_planner.tools.equipment import (
+            _get_site_equipment_status as _get_site_equipment_status,
+        )
+
+        profile = self._minimal_profile().model_copy(
+            update={
+                "equipment": EquipmentConfig(
+                    has_mount=True,
+                    has_camera=False,
+                    has_focuser=False,
+                    has_filter_wheel=False,
+                    has_guider=False,
+                    has_rotator=False,
+                    has_dome=False,
+                    has_weather=False,
+                    has_safety_monitor=False,
+                    has_switch=False,
+                    has_flat_device=False,
+                )
+            }
+        )
+        raw = {"Mount": {"Connected": False, "Name": "TestMount"}}
+
+        async def fake(path, **kwargs):
+            if path.endswith("/connect"):
+                raise RuntimeError(
+                    "GET /equipment/mount/connect got no response within 90s"
+                )
+            return raw
+
+        with patch("nina_planner.client.api_get", side_effect=fake):
+            with self.assertRaises(RuntimeError) as ctx:
+                await _get_site_equipment_status(profile)
+
+        message = str(ctx.exception)
+        self.assertIn("Mount", message)
+        self.assertIn("90s", message)
 
     async def test_get_events_returns_filtered(self):
         """Events outside the `since` window drop; timestamps render local."""
