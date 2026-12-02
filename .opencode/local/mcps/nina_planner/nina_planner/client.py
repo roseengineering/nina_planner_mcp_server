@@ -2,8 +2,9 @@
 
 Every call unwraps the ``Success``/``Error``/``Response`` envelope through
 ``unwrap_response``, so failures surface as ``RuntimeError`` carrying N.I.N.A.'s
-own refusal text. Requests carry a 10 s timeout; payloads are best-effort logged
-to ``NINA_PLANNER_LOG``.
+own refusal text. Requests default to a 10 s timeout — callers that drive slow
+operations (a device connect can take a minute) pass their own; payloads are
+best-effort logged to ``NINA_PLANNER_LOG``.
 """
 
 import json
@@ -22,6 +23,10 @@ import httpx
 from . import config
 
 _WINDOWS_ABSOLUTE_PATH = re.compile(r"^[A-Za-z]:[\\/]")
+
+#: Default per-request budget. Long-running operations (device connects,
+#: sequence stops) pass their own instead of stretching this for everyone.
+DEFAULT_TIMEOUT_S = 10.0
 
 
 def _log_file() -> Path | None:
@@ -115,43 +120,79 @@ def unwrap_response(method: str, path: str, resp: httpx.Response) -> dict[str, A
     return data
 
 
-async def api_get(path: str) -> Any:
+def _request_failure(
+    method: str, path: str, timeout: float, exc: httpx.RequestError
+) -> RuntimeError:
+    """Name the request and budget when the transport never delivered a reply.
+
+    Without this, a timeout escapes as a bare ``httpx`` exception whose text is
+    empty at the MCP boundary — the caller sees a failure with no reason. The
+    message says which call and how long it waited, matching the envelope
+    errors ``unwrap_response`` raises.
+    """
+    url = f"{config.NINA_API_URL}{path}"
+    if isinstance(exc, httpx.TimeoutException):
+        return RuntimeError(
+            f"{method} {url} got no response within {timeout:g}s "
+            "(N.I.N.A. still busy, or the device is slow to answer)"
+        )
+    return RuntimeError(f"{method} {url} could not be reached: {exc!r}")
+
+
+async def api_get(path: str, *, timeout: float = DEFAULT_TIMEOUT_S) -> Any:
     """GET ``path`` and return its ``Response`` payload.
 
     Args:
         path: API path relative to the ``/v2/api`` base.
+        timeout: Seconds to wait for N.I.N.A.; slow calls (device connect)
+            pass a longer budget than the default.
 
     Returns:
         The ``Response`` value, or an empty dict when the API sent none.
 
     Raises:
-        RuntimeError: N.I.N.A. refused, or the body was not a JSON object.
+        RuntimeError: N.I.N.A. refused, timed out, or the body was not a JSON
+            object.
     """
-    async with httpx.AsyncClient(base_url=config.NINA_API_URL, timeout=10.0) as client:
-        resp = await client.get(path)
-        data = unwrap_response("GET", path, resp)
-        log_payload("_api_get:", json.dumps(data, indent=2))
-        return data.get("Response", {})
+    try:
+        async with httpx.AsyncClient(
+            base_url=config.NINA_API_URL, timeout=timeout
+        ) as client:
+            resp = await client.get(path)
+    except httpx.RequestError as exc:
+        raise _request_failure("GET", path, timeout, exc) from exc
+    data = unwrap_response("GET", path, resp)
+    log_payload("_api_get:", json.dumps(data, indent=2))
+    return data.get("Response", {})
 
 
-async def api_post(path: str, body: Any) -> dict[str, Any]:
+async def api_post(
+    path: str, body: Any, *, timeout: float = DEFAULT_TIMEOUT_S
+) -> dict[str, Any]:
     """POST ``body`` to ``path`` and return its ``Response`` object.
 
     Args:
         path: API path relative to the ``/v2/api`` base.
         body: JSON-serializable request payload.
+        timeout: Seconds to wait for N.I.N.A.; slow calls pass a longer budget.
 
     Returns:
         The ``Response`` value, always a dict for a successful POST.
 
     Raises:
-        RuntimeError: N.I.N.A. refused, or the body was not a JSON object.
+        RuntimeError: N.I.N.A. refused, timed out, or the body was not a JSON
+            object.
     """
-    async with httpx.AsyncClient(base_url=config.NINA_API_URL, timeout=10.0) as client:
-        resp = await client.post(path, json=body)
-        data = unwrap_response("POST", path, resp)
-        log_payload("_api_post:", json.dumps(data, indent=2))
-        return cast(dict[str, Any], data.get("Response", {}))
+    try:
+        async with httpx.AsyncClient(
+            base_url=config.NINA_API_URL, timeout=timeout
+        ) as client:
+            resp = await client.post(path, json=body)
+    except httpx.RequestError as exc:
+        raise _request_failure("POST", path, timeout, exc) from exc
+    data = unwrap_response("POST", path, resp)
+    log_payload("_api_post:", json.dumps(data, indent=2))
+    return cast(dict[str, Any], data.get("Response", {}))
 
 
 def _sequence_running(state: Any) -> bool:

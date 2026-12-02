@@ -1,5 +1,6 @@
 """Equipment and profile MCP tools: status, site, filters, safety and weather."""
 
+import asyncio
 import json
 from collections.abc import Set as AbstractSet
 from datetime import datetime
@@ -17,6 +18,19 @@ from ..models.profile import (
     SiteLocationInfo,
 )
 from ..nina_utils import ascom_float, ascom_int, to_local_display, to_snake
+
+#: Device connects are slow — a Seestar mount can take ~60 s — so they get their
+#: own budget instead of the default per-request timeout.
+CONNECT_TIMEOUT_S = 90.0
+
+
+async def _connect_device(name: str, path: str) -> tuple[str, str | None]:
+    """Connect one device; return its name and the failure text, if any."""
+    try:
+        await client.api_get(path + "/connect", timeout=CONNECT_TIMEOUT_S)
+    except RuntimeError as exc:
+        return name, str(exc)
+    return name, None
 
 
 def _convert_keys(d: Any) -> Any:
@@ -126,18 +140,39 @@ async def _get_site_equipment_status(
 
     devices_connecting: list[str] = []
 
-    for key, (_, path) in DEVICE_MAP.items():
-        if not EXISTS[key]:
-            continue
-        data = raw.get(key, {})
-        if data and not data.get("Connected"):
-            await client.api_get(path + "/connect")
-            devices_connecting.append(key)
+    # A Seestar can take ~60 s to bring a device up, so connects get their own
+    # budget and run concurrently: in sequence, six devices would multiply the
+    # one slow connect by the size of the rig.
+    pending = [
+        (key, path)
+        for key, (_, path) in DEVICE_MAP.items()
+        if EXISTS[key] and raw.get(key) and not raw.get(key, {}).get("Connected")
+    ]
+    if pending:
+        connect_results = await asyncio.gather(
+            *(_connect_device(key, path) for key, path in pending)
+        )
+        failures = {key: error for key, error in connect_results if error}
+        # ``raw`` predates the connects; re-read so the returned data reflects
+        # what is actually connected now, not the pre-connect snapshot.
+        refreshed = await client.api_get("/equipment/info")
+        if refreshed:
+            raw = refreshed
+        devices_connecting = [
+            key for key, _ in pending if not raw.get(key, {}).get("Connected")
+        ]
+    else:
+        failures = {}
 
     if devices_connecting:
+        details = "; ".join(
+            f"{key}: {failures[key]}" if key in failures else key
+            for key in devices_connecting
+        )
         raise RuntimeError(
-            f"Equipment connecting: {', '.join(devices_connecting)}. "
-            "Please try again in a few seconds."
+            f"Equipment still disconnected after a {CONNECT_TIMEOUT_S:g}s "
+            f"connect attempt: {details}. N.I.N.A. may still be bringing the "
+            "device up; retry shortly."
         )
 
     def _build(data: dict, model_cls: type) -> Any:
@@ -169,7 +204,7 @@ async def _get_site_equipment_status(
 
 @mcp.tool()
 async def get_site_equipment_status() -> ObservatoryEquipment:
-    """Returns the current connection, operating state, measurements, and capabilities of active observatory equipment, including weather and safety-monitor status (whether the enclosure is open and it is safe to unpark) and the mount's `can_park` / `can_find_home` capabilities. Use it for live operational and safety checks. Auto-connects any device that is present but disconnected; if any device is mid-connect the call errors and should be retried after a few seconds. This is N.I.N.A. API state only — the nina-notify wake pipeline (pin target, event-socket health) is `nina_notify_check`, a different tool."""
+    """Returns the current connection, operating state, measurements, and capabilities of active observatory equipment, including weather and safety-monitor status (whether the enclosure is open and it is safe to unpark) and the mount's `can_park` / `can_find_home` capabilities. Use it for live operational and safety checks. Auto-connects any device that is present but disconnected — all pending devices at once, waiting up to 90 s each — and returns the refreshed state; it errors only if a device is still disconnected afterwards, naming it and the reason. This is N.I.N.A. API state only — the nina-notify wake pipeline (pin target, event-socket health) is `nina_notify_check`, a different tool."""
     profile = await get_site_profile()
     equipment = await _get_site_equipment_status(profile)
     client.log_payload("Equipment:", equipment.model_dump_json(indent=2))
