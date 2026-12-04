@@ -840,6 +840,23 @@ class LightCalibrationReferenceTest(unittest.TestCase):
             ["/pool/matching-two.fits"],
         )
 
+    def test_extreme_integer_settings_are_rejected_without_huge_int_conversion(self):
+        """Malformed enormous gain/offset values are ignored, not converted."""
+        from nina_planner.progress import _row_int
+
+        self.assertEqual(_row_int({"gain": "100"}, "gain"), 100)
+        self.assertIsNone(_row_int({"gain": "1e1000000"}, "gain"))
+        self.assertIsNone(_row_int({"gain": "9" * 100}, "gain"))
+
+        light = self._light(
+            gain="1e1000000",
+            offset="9" * 100,
+            binning="1x1",
+        )
+        reference = light_calibration_reference(_plan(), [light])
+        self.assertFalse(reference.gains)
+        self.assertFalse(reference.offsets)
+
 
 class QualityFilterTest(unittest.TestCase):
     """Quality thresholds gate which light frames count toward the plan."""

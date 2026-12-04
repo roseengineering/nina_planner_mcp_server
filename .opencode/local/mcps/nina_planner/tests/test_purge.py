@@ -1143,6 +1143,54 @@ class PurgeCalibrationPolicyTest(PurgeBase):
         self.assertIn("HOLD", pool_line)
         self.assertIn("not preserved", pool_line)
 
+    def test_timestampless_light_reference_survives_archive_to_purge(self):
+        """A light with no ExposureStartUTC still supplies the dark reference."""
+        plan = _plan(
+            light_frames=[
+                {"filter_name": "L", "exposure_time_seconds": 60.0, "total_count": 1}
+            ],
+            flat_frames=[{"filter_name": "L", "total_count": 1}],
+            dark_frames=[{"exposure_time_seconds": 60.0, "total_count": 1}],
+            bias_frames=[{"total_count": 1}],
+        )
+        self.seed_full(
+            plan=plan, light_count=1, flat_count=1, dark_count=1, bias_count=1
+        )
+        light_rows = self.csv_rows()["LIGHT"]
+        light_rows[0].pop("ExposureStartUTC", None)
+        light_rows[0].update(
+            {
+                "Gain": "100",
+                "Offset": "20",
+                "Binning": "1x1",
+                "CameraTemp": "-10",
+            }
+        )
+        self.write_metadata("LIGHT", light_rows)
+
+        dark_rows = self.csv_rows()["DARK"]
+        dark_rows[0].update(
+            {
+                "Gain": "100",
+                "Offset": "20",
+                "Binning": "1X1",
+                "CameraTemp": "-10.5",
+                "ExposureStartUTC": "2020-01-01T00:00:00Z",
+            }
+        )
+        self.write_metadata("DARK", dark_rows)
+        for image_type in ("FLAT", "BIAS"):
+            self._set_calibration_timestamp(image_type, "2020-01-01T00:00:00Z")
+
+        self.assertEqual(self.run_archive(), 0)
+        base = self.dest / self.folders()[0]
+        self.assertEqual(len(list((base / "darks").glob("*.fits"))), 1)
+
+        code, out, _err = self.run_purge("--apply")
+
+        self.assertEqual(code, 0, out)
+        self.assertTrue((self.quarantine / "M31_plan-abc123_").is_dir())
+
     def test_no_purge_calibration_retains_old_calibration(self):
         """The opt-out holds the same old preserved calibration in place."""
         self._archive_full()

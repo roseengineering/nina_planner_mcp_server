@@ -53,6 +53,10 @@ _PLAN_TOKEN_RE = re.compile(
 PlanTokenInventory = Mapping[str, int]
 _LOG = logging.getLogger(__name__)
 
+# Gain/offset are small ASCOM integer settings. Bound their magnitude before
+# int() so a malformed huge Decimal can never allocate an enormous integer.
+_MAX_METADATA_INT = 2**31 - 1
+
 
 @dataclass(frozen=True)
 class LightCalibrationReference:
@@ -257,6 +261,8 @@ def _row_int(row: dict[str, Any], key: str) -> int | None:
     except (InvalidOperation, TypeError, ValueError):
         return None
     if not value.is_finite() or value != value.to_integral_value():
+        return None
+    if value.copy_abs() > _MAX_METADATA_INT:
         return None
     try:
         return int(value)
