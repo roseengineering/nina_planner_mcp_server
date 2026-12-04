@@ -72,7 +72,7 @@ if N.I.N.A. is down.
 
 **Dark matching uses the plan's attributed `LIGHT` rows in `ImageMetaData.csv`.**
 Gain, offset, and binning must match exactly. Temperature prefers measured
-`CameraTemp`, falls back to `CameraTargetTemp`, and uses a `1.0 °C` tolerance.
+`CameraTemp`, falls back to `CameraTargetTemp`, and uses a `1.0 °C` tolerance by default (`NINA_DARK_TEMP_TOLERANCE_C` overrides it).
 If the light reference has no value for a field, that field is unconstrained;
 if a dark row lacks a field the lights provide, it does not match.
 `load_sequence(action="dark")` uses the earliest light's gain, offset, and
