@@ -1113,18 +1113,19 @@ def plan_progress(
     reported in two parts. Darks use measured ``CameraTemp`` only;
     ``CameraTargetTemp`` is never used.
 
-    * ``acquired_count`` — frames shot inside ``calibration_window_days`` of
-      that anchor, on either side of it. Always truthful, whether or not the
+    * ``acquired_count`` — every matching row this group sees before its
+      quota is claimed (first-fit, plan order). It can exceed ``total_count``
+      when a later group could still use the same rows; the field is a match
+      count, not a unique credited count. Always truthful, whether or not the
       window is still open.
 
-    Each frame is credited toward at most ONE group of its type: ``acquired``
-    counts the rows no earlier group claimed, and each group then claims up
-    to ``total_count`` of its matches (first-fit, plan order). Overlapping
-    groups — duplicate light groups sharing filter+exposure, or two flat
-    groups on one filter, where flat matching deliberately ignores exposure —
-    used to count the same rows twice, reporting a plan complete at half its
-    ask; the sum of a type's remaining counts now always equals
-    ``total − unique matching frames``.
+    Each frame is credited toward at most ONE group of its type: each group
+    claims up to ``total_count`` of its matches by canonical source identity
+    and removes them from the pool later groups see. Overlapping groups —
+    duplicate light groups sharing filter+exposure, or two flat groups on one
+    filter, where flat matching deliberately ignores exposure — must not
+    report a plan complete at half its ask; the sum of a type's remaining
+    counts always equals ``total − unique matching frames``.
     * ``remaining_count`` — what the plan still demands. While ``now`` sits
       inside the window this is ``total - acquired``; once ``now`` falls
       outside it, no frame shot now could ever be credited, so remaining is
@@ -1141,9 +1142,12 @@ def plan_progress(
     ``window_end`` (the window's upper bound, ``anchor + window``, rendered in
     the host's local time with its UTC offset — the arithmetic behind it runs
     on naive UTC), so a zero remaining can be told apart from a finished plan.
-    Light items carry neither, but do carry ``surplus_count`` — frames
-    attributed beyond the plan's ``total_count``. It cannot exceed zero for
-    calibration, so it is lights-only.
+    Light items carry neither, but do carry ``surplus_count`` — unique
+    matching light frames beyond the SUM of the plan's light group totals,
+    assigned to the earliest groups that have unclaimed extras. Overlapping
+    groups therefore cannot manufacture surplus: a row a later group can
+    still claim is not surplus. It cannot exceed zero for calibration, so it
+    is lights-only.
 
     ``surplus_count`` exists because ``acquired_count`` is cumulative across
     every run of the plan while ``total_count`` is a per-plan constant. A
@@ -1189,6 +1193,19 @@ def plan_progress(
             max_hfr_st_dev=max_hfr_st_dev,
             inventory=inventory,
         )
+        # Surplus is a plan-wide fact: unique light frames beyond the sum of
+        # all light group totals. Computing it per group from ``len(matched)``
+        # would count rows that a later overlapping group can still claim.
+        light_surplus = 0
+        if image_type == "LIGHT":
+            light_total = sum(int(g.total_count) for g in groups)
+            seen: set[Any] = set()
+            for matched in matched_groups:
+                for row in matched:
+                    identity = canonical_file_identity(row.get("file_path"))
+                    if identity is not None:
+                        seen.add(identity)
+            light_surplus = max(len(seen) - light_total, 0)
         for g, matched in zip(groups, matched_groups, strict=True):
             data = g.model_dump()
             total = data["total_count"]
@@ -1209,7 +1226,10 @@ def plan_progress(
                 # on every plan. This is also the one field that catches a
                 # truncated mode=full re-shoot (acquired is cumulative, so
                 # `remaining_count` stays 0 either way — see the docstring).
-                item["surplus_count"] = max(acquired - total, 0)
+                extra = max(acquired - total, 0)
+                surplus = min(extra, light_surplus)
+                light_surplus -= surplus
+                item["surplus_count"] = surplus
             if image_type != "LIGHT":
                 item["window_open"] = window_open
                 # window_end is a naive-UTC instant; attach UTC so it renders

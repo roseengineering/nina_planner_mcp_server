@@ -116,6 +116,43 @@ class PlanProgressTest(unittest.TestCase):
         self.assertEqual(exact["remaining_count"], 0)
         self.assertEqual(exact["surplus_count"], 0)
 
+    def test_overlapping_light_groups_do_not_manufacture_surplus(self):
+        """A row a later group can still claim is not plan surplus."""
+        # Two identical groups ask 30 total; only 25 unique frames exist.
+        # Group 1 sees all 25 (its acquired_count stays a match count), but
+        # the plan is 5 short — it must not read as a 25-frame overshoot.
+        plan = _plan(
+            plan_id="plan-abc123",
+            light_frames=[
+                {"filter_name": "LP", "exposure_time_seconds": 60.0, "total_count": 10},
+                {"filter_name": "LP", "exposure_time_seconds": 60.0, "total_count": 20},
+            ],
+        )
+        rows = _rows(25, target="M31 _plan-abc123_")
+        progress = plan_progress(plan, rows)
+        self.assertEqual(sum(g["surplus_count"] for g in progress["light"]), 0)
+        self.assertEqual(sum(g["remaining_count"] for g in progress["light"]), 5)
+        # acquired_count stays a match count: group 1 saw all 25, group 2 the
+        # 15 that group 1 did not claim. Neither is a surplus claim.
+        self.assertEqual(progress["light"][0]["acquired_count"], 25)
+        self.assertEqual(progress["light"][1]["acquired_count"], 15)
+
+    def test_disjoint_light_surplus_is_reported_once(self):
+        """Extras that no other light group can claim are true surplus."""
+        plan = _plan(
+            plan_id="plan-abc123",
+            light_frames=[
+                {"filter_name": "LP", "exposure_time_seconds": 60.0, "total_count": 10},
+                {"filter_name": "R", "exposure_time_seconds": 120.0, "total_count": 10},
+            ],
+        )
+        rows = _rows(15, target="M31 _plan-abc123_") + _rows(
+            10, target="M31 _plan-abc123_", filter_name="R", duration="120.0"
+        )
+        progress = plan_progress(plan, rows)
+        self.assertEqual(sum(g["surplus_count"] for g in progress["light"]), 5)
+        self.assertEqual(sum(g["remaining_count"] for g in progress["light"]), 0)
+
     def test_calibration_groups_carry_no_surplus(self):
         """Calibration groups carry no surplus_count field — lights only."""
         # Calibration is pool-credited by type+filter across plans, so a flat

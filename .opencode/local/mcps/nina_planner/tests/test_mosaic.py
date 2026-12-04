@@ -258,6 +258,21 @@ class PlanMosaicTest(unittest.TestCase):
         self.assertAlmostEqual(decs[1] - 20.0, 20.0 - decs[0], places=6)
         self.assertTrue(all(p.position_angle_deg == 0.0 for p in pointings))
 
+    def test_pa_rounding_at_360_wraps_to_zero(self):
+        """PA 359.9999° rounds to 0.0°, never the invalid 360.0°."""
+        pointings = plan_mosaic(6.0, 20.0, 1, 1, 1.0, 1.0, 359.9999)
+        self.assertEqual(pointings[0].position_angle_deg, 0.0)
+
+    def test_pa_rounding_just_below_360_stays_valid(self):
+        """An angle that rounds to 359.999 remains inside [0, 360)."""
+        pointings = plan_mosaic(6.0, 20.0, 1, 1, 1.0, 1.0, 359.9986)
+        self.assertEqual(pointings[0].position_angle_deg, 359.999)
+
+    def test_pa_rounding_359_9994_stays_below_360(self):
+        """A value that rounds to 359.999 must not become 360."""
+        pointings = plan_mosaic(6.0, 20.0, 1, 1, 1.0, 1.0, 359.9994)
+        self.assertEqual(pointings[0].position_angle_deg, 359.999)
+
     def test_pane_centers_wrap_across_ra_zero(self):
         """A grid straddling 0h wraps centers into [0, 24) instead of clamping."""
         # A grid straddling 0h: every center must stay in [0, 24) hours —
