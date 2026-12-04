@@ -281,11 +281,13 @@ When `sequence_deepsky` builds a N.I.N.A. target container (`sequence/builders.p
 | `image_type` | `filter_name` Constraint | `exposure` Constraint (`_exposure_matches`) | Rationale |
 |---|---|---|---|
 | `"LIGHT"` | `group.filter_name` | `group.exposure_time_seconds` ($\pm 0.05\text{ s}$) | Light frames must match the pointing's token, filter, and sub-exposure duration (`line 514`). |
-| `"FLAT"` | `group.filter_name` | `None` (unconstrained) | N.I.N.A.'s `SkyFlat` dynamically adapts exposure time to hit target histogram ADU (`lines 508-509`). |
+| `"FLAT"` | `group.filter_name` | `None` (unconstrained) | N.I.N.A.'s `SkyFlat` dynamically adapts exposure time to hit target histogram ADU (`lines 508-509`); optional temperature matching is a separate predicate. |
 | `"DARK"` | `None` (unconstrained) | `group.exposure_time_seconds` ($\pm 0.05\text{ s}$) plus light-derived calibration fields | Gain, offset, binning, and temperature are derived from this plan's attributed light rows in `ImageMetaData.csv`; camera identity is not matched. |
 | `"BIAS"` | `None` (unconstrained) | `None` (unconstrained) | Bias exposures have `0s` duration and no filter dependency (`lines 512-513`). |
 
-For dark matching, gain, offset, and binning must match exactly. Temperature prefers measured `CameraTemp`, falls back to `CameraTargetTemp`, and uses a `1.0 °C` tolerance by default (`NINA_DARK_TEMP_TOLERANCE_C` overrides it). If a light-reference field is missing, it is unconstrained; if the reference has a value and a dark row lacks that field, that row does not match. The plan schema remains unchanged: each `dark_frames` entry still contains only exposure and count. `load_sequence(action="dark")` uses the earliest attributed light's available gain/offset/binning when acquiring darks, falling back to camera defaults (`-1`, `-1`, `1x1`) when no light metadata is available.
+For dark matching, gain, offset, and binning must match exactly. Temperature uses measured `CameraTemp` only and the unchanged `1.0 °C` tolerance by default (`NINA_DARK_TEMP_TOLERANCE_C` overrides it); `CameraTargetTemp` is recorded but never used for matching or the setpoint warning. If a light-reference field is missing, it is unconstrained; if the reference has a value and a dark row lacks that field, that row does not match. The plan schema remains unchanged: each `dark_frames` entry still contains only exposure and count. `load_sequence(action="dark")` uses the earliest attributed light's available gain/offset/binning when acquiring darks, falling back to camera defaults (`-1`, `-1`, `1x1`) when no light metadata is available.
+
+Flats still require FLAT type, a usable `file_path`, exact filter, and the applicable calibration window. Flat exposure, gain, offset, and binning remain ignored.
 
 #### 5. Fail-Closed Quality Filtering (`_quality_accepted`, `progress.py:312-357`)
 In `ImageMetaData.csv`, N.I.N.A.'s Session Metadata plugin serializes unmeasured ASCOM metrics as `0` (or `0.0`). `_quality_accepted` enforces **fail-closed sentinel semantics** on `LIGHT` rows:

@@ -82,11 +82,13 @@ A calibration frame is creditable when:
 1. its `ImageType` matches the group type;
 2. it has a non-empty recorded `file_path` (pathless rows can never be copied and never credit);
 3. it has a parseable `ExposureStartUTC` (a frame with no timestamp never credits);
-4. it matches the group's constraints (`progress.frame_group_constraints`): FLAT by `filter_name`, DARK by exposure ±0.05 s plus gain, offset, binning, and temperature derived from this plan's attributed `LIGHT` rows in `ImageMetaData.csv`, BIAS by type alone;
+4. it matches the group's constraints (`progress.frame_group_constraints`): FLAT by exact `filter_name`, DARK by exposure ±0.05 s plus gain, offset, binning, and temperature derived from this plan's attributed `LIGHT` rows in `ImageMetaData.csv`, BIAS by type alone;
 5. it may carry **any** token or none — own-token, another plan's token, and pool-only frames all credit (the shared pool);
 6. **age is not a gate.** Frames outside every calibration window still credit.
 
-For dark matching, gain, offset, and binning are exact matches. Temperature prefers measured `CameraTemp`, falling back to `CameraTargetTemp`, and uses a `1.0 °C` tolerance by default (`NINA_DARK_TEMP_TOLERANCE_C` overrides it). A missing field in the light reference leaves that field unconstrained; if the reference contains it, a dark row missing the field does not match. Camera identity is not matched. These settings are derived from light metadata, not added to the plan schema: `dark_frames` still specifies only exposure and count.
+Flats still require FLAT type, a usable `file_path`, exact filter, and the applicable calibration window. Flat exposure, gain, offset, and binning remain ignored. The applicable window depends on the caller: progress matching uses it, while this completion predicate remains age-independent as described above.
+
+For dark matching, gain, offset, and binning are exact matches. Temperature uses measured `CameraTemp` only and the unchanged `1.0 °C` tolerance by default (`NINA_DARK_TEMP_TOLERANCE_C` overrides it). `CameraTargetTemp` is recorded but never used for matching or the setpoint warning. A missing field in the light reference leaves that field unconstrained; if the reference contains it, a dark row missing the field does not match. Camera identity is not matched. These settings are derived from light metadata, not added to the plan schema: `dark_frames` still specifies only exposure and count.
 
 Allocation is first-fit in plan group order over unique canonical source identities. Within one group, **in-window frames are preferred over out-of-window frames**; out-of-window frames are claimed only when in-window matches are insufficient. Surplus in-window frames are left for later groups exactly as `progress.allocate_group_rows` does with `prefer` set. The archive copies the credited set **plus every in-window matching surplus frame**, so pooled frames beyond every group's `total_count` are preserved rather than stranded; out-of-window surplus is not copied.
 

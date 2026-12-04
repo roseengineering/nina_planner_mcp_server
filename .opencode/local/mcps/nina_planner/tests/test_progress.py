@@ -3,6 +3,7 @@
 import os
 import unittest
 from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 
 from conftest import make_metadata_row as _row
 from pydantic import ValidationError
@@ -544,10 +545,11 @@ class PlanProgressTest(unittest.TestCase):
         self.assertEqual(progress["dark"][0]["acquired_count"], 0)
 
     def test_flat_progress_ignores_exposure_mismatch(self):
-        """Flats match by filter alone at any exposure, and report no exposure."""
+        """Flat exposure is ignored; the optional temperature gate is disabled."""
         # Flat specs carry no exposure at all now (N.I.N.A. picks it), and
-        # attribution is by filter alone — a flat shot at any duration still
-        # satisfies the group.
+        # this fixture has no light temperature reference, so even an enabled
+        # temperature gate is inert; a flat shot at any duration still
+        # satisfies the group by filter.
         plan = _plan()
         rows = [
             _row(
@@ -602,7 +604,7 @@ class LightCalibrationReferenceTest(unittest.TestCase):
             gain="100",
             offset="20",
             binning="1X1",
-            camera_target_temp="-10.0",
+            camera_temp="-10.0",
             hfr="9.0",
         )
         unrelated = self._light(
@@ -668,10 +670,10 @@ class LightCalibrationReferenceTest(unittest.TestCase):
         self.assertEqual(reference.preferred_binning, (1, 1))
         self.assertEqual(reference.gains, frozenset({101, 202, 303}))
 
-    def test_temperature_falls_back_to_sensor_and_ignores_invalid_values(self):
-        """Measured sensor temperatures are used when no target is present."""
+    def test_measured_temperature_ignores_target_and_invalid_values(self):
+        """Measured temperatures are the only source; invalid values are ignored."""
         light = self._light(
-            camera_target_temp="NaN",
+            camera_target_temp="-5.0",
             camera_temp="-12.5",
             gain="NaN",
             offset="",
@@ -693,8 +695,8 @@ class LightCalibrationReferenceTest(unittest.TestCase):
         self.assertFalse(reference.offsets)
         self.assertFalse(reference.binnings)
 
-    def test_measured_temperature_takes_precedence_over_cooler_target(self):
-        """A usable CameraTemp reference wins over CameraTargetTemp."""
+    def test_measured_temperature_ignores_cooler_target(self):
+        """CameraTargetTemp does not contribute beside a measured value."""
         light = self._light(camera_temp="-11.5", camera_target_temp="-5.0")
 
         reference = light_calibration_reference(_plan(), [light])
@@ -727,7 +729,7 @@ class LightCalibrationReferenceTest(unittest.TestCase):
             gain="100",
             offset="20",
             binning="1x1",
-            camera_target_temp="-10",
+            camera_temp="-10",
         )
 
         cases = (
@@ -863,7 +865,6 @@ class DarkTemperatureToleranceEnvTest(unittest.TestCase):
     """The dark temperature tolerance is overridable via the environment."""
 
     def _tolerance(self, value: str | None) -> float:
-        from unittest.mock import patch
 
         from nina_planner.progress import (
             _DARK_TEMP_TOLERANCE_ENV,
@@ -902,6 +903,84 @@ class DarkTemperatureToleranceEnvTest(unittest.TestCase):
             LightCalibrationReference().temperature_tolerance_c,
             DARK_TEMPERATURE_TOLERANCE_C,
         )
+
+
+class MeasuredTemperatureSourceTest(unittest.TestCase):
+    """Darks and flats use measured CameraTemp only, never cooler targets."""
+
+    @staticmethod
+    def _light(**settings):
+        row = _row(image_type="LIGHT", target="M31 _plan-abc123_")
+        row.update(settings)
+        return row
+
+    @staticmethod
+    def _dark(**settings):
+        row = _row(image_type="DARK", target="Calibration pool")
+        row.update(settings)
+        return row
+
+    def test_reference_uses_measured_camera_temp_only(self):
+        """Only measured light sensor temperatures enter the reference."""
+        measured_and_target = self._light(
+            camera_temp="-12.5", camera_target_temp="-5.0"
+        )
+        target_only = self._light(
+            camera_target_temp="-30",
+        )
+
+        reference = light_calibration_reference(
+            _plan(), [measured_and_target, target_only]
+        )
+
+        self.assertEqual(reference.temperatures, frozenset({-12.5}))
+        self.assertEqual(reference.preferred_temperature, -12.5)
+
+    def test_target_only_lights_leave_dark_temperature_unconstrained(self):
+        """Cooler targets alone do not constrain dark matching."""
+        plan = _plan(dark_frames=[{"exposure_time_seconds": 60.0, "total_count": 1}])
+        light = self._light(camera_target_temp="-10")
+        dark = self._dark(camera_temp="-30")
+
+        item = plan_progress(plan, [light, dark])["dark"][0]
+
+        self.assertEqual(item["acquired_count"], 1)
+
+    def test_dark_with_only_target_temperature_fails_closed_when_reference_exists(self):
+        """A target-only dark fails when measured light temperatures constrain it."""
+        plan = _plan(dark_frames=[{"exposure_time_seconds": 60.0, "total_count": 1}])
+        light = self._light(camera_temp="-10")
+        target_only_dark = self._dark(camera_target_temp="-10")
+
+        item = plan_progress(plan, [light, target_only_dark])["dark"][0]
+
+        self.assertEqual(item["acquired_count"], 0)
+
+    def test_preferred_temperature_is_none_without_measured_lights(self):
+        """Preferred temperature is absent when lights record only targets."""
+        light = self._light(camera_target_temp="-10")
+
+        reference = light_calibration_reference(_plan(), [light])
+
+        self.assertEqual(reference.temperatures, frozenset())
+        self.assertIsNone(reference.preferred_temperature)
+
+    def test_empty_reference_still_reports_other_light_settings(self):
+        """Removing target temperatures leaves gain, offset and binning intact."""
+        light = self._light(
+            gain="100",
+            offset="20",
+            binning="1x1",
+            camera_target_temp="-10",
+        )
+
+        reference = light_calibration_reference(_plan(), [light])
+
+        self.assertEqual(reference.gains, frozenset({100}))
+        self.assertEqual(reference.offsets, frozenset({20}))
+        self.assertEqual(reference.binnings, frozenset({(1, 1)}))
+        self.assertFalse(reference.temperatures)
+        self.assertIsNone(reference.preferred_temperature)
 
 
 class QualityFilterTest(unittest.TestCase):
@@ -1542,7 +1621,7 @@ class FilterMetadataRowsTest(unittest.TestCase):
         self.assertEqual(out[0]["duration"], "60.0")
 
     def test_flat_matches_filter_only(self):
-        """Flat rows match by filter inside the window, at any exposure."""
+        """Flat rows match exact filter and window; exposure remains ignored."""
         # Exposure is not part of flat attribution: any flat through the
         # right filter inside the window counts, whatever duration it was
         # shot at. The wrong filter still does not.
@@ -1622,11 +1701,11 @@ class FrameGroupConstraintsTest(unittest.TestCase):
         return datetime.now(UTC)
 
     def test_constraints_stated_per_type(self):
-        """Each image type yields its own (filter, exposure) constraint pair."""
+        """Each type's tuple constraints are explicit; flats add a separate gate."""
         from nina_planner.progress import frame_group_constraints
 
         plan = _plan()
-        # Flat: filter only (SkyFlat picks its own exposure, so none is asked).
+        # Flat: filter in the tuple; the matcher may separately gate temperature.
         self.assertEqual(
             frame_group_constraints("FLAT", plan.flat_frames[0]), ("LP", None)
         )

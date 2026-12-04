@@ -2688,6 +2688,25 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("plan's cooler setpoint", result)
         api_post.assert_awaited_once()
 
+    async def test_dark_warning_ignores_target_only_light_temperatures(self):
+        """Target-only light metadata emits no cooler setpoint warning."""
+        now = datetime.now(UTC).replace(microsecond=0).isoformat()
+        light = {
+            "image_type": "LIGHT",
+            "file_path": "C:/NINA/LIGHT/M31 _plan-test123__60.00s_target.fits",
+            "filter_name": "L",
+            "duration": "60.0",
+            "exposure_start_utc": now,
+            "camera_target_temp": "-10.0",
+        }
+
+        result, api_post = await self._load_entry("dark", metadata=[light])
+
+        self.assertNotIsInstance(result, Exception, result)
+        self.assertNotIn("light-derived camera temperature", result)
+        self.assertNotIn("plan's cooler setpoint", result)
+        api_post.assert_awaited_once()
+
     async def test_load_sequence_dark_warns_when_lights_disagree_on_settings(self):
         """The earliest light settings are used when attributed lights disagree."""
         now = datetime.now(UTC).replace(microsecond=0).isoformat()

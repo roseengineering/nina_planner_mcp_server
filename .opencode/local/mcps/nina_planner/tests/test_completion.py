@@ -325,7 +325,7 @@ class CalibrationAgeCompletionTest(unittest.TestCase):
                 gain="100",
                 offset="20",
                 binning="1x1",
-                camera_target_temp="-10",
+                camera_temp="-10",
             )
         matching = _row(
             image_type="DARK",
