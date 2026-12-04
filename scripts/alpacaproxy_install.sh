@@ -1,3 +1,8 @@
+# Sample Script I use to install a background service for
+# my alapcaproxy.py code on macOS
+# This sets up a LaunchAgent plist for the service and ensures it runs at load
+# It also configures environment variables and program arguments for the service
+
 service=local.alpacaproxy
 
 if [ "$1" = "list" ]; then
@@ -62,9 +67,8 @@ EOF
   launchctl bootout   gui/$(id -u) ~/Library/LaunchAgents/$service.plist
   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/$service.plist
   launchctl list | grep 'local\.' | grep --color=always -E "$service|\$" 
-
 else
-  echo 'accepts: list restart uninstall install'
+  echo 'accepts: list restart uninstall install log'
 fi
 
 
