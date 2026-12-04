@@ -21,7 +21,6 @@
           "NINA_ENDPOINT": "10.0.0.35:1888",
           "NINA_DRIVE_MOUNT": "/System/Volumes/Data/Network",
           "NINA_PLANNER_LOG": "/tmp/nina-planner-debug.log",
-          "NINA_DARK_TEMP_TOLERANCE_C": "2",
           "NINA_ARCHIVE_DEST": ".archive/",
           "NINA_UPLOAD_CMD": "gcloud storage rsync --recursive .archive gs://YOUR-BUCKET/nina-archive",
           "NINA_VERIFY_CMD": "gcloud storage rsync --recursive .archive gs://YOUR-BUCKET/nina-archive --dry-run"
