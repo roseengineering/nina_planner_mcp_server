@@ -207,6 +207,45 @@ class ReadImagingCsvTest(unittest.TestCase):
         self.assertEqual(rows, [])
         self.assertEqual(diagnostics[0]["conflicting_fields"], ["plan_tokens"])
 
+    def test_gain_and_temperature_disagreements_exclude_duplicate_rows(self):
+        """Calibration-setting conflicts are detected on duplicate paths."""
+        path = str(self.root / "frame.fits")
+        for field, first_value, second_value in (
+            ("gain", "100", "200"),
+            ("camera_temp", "-10.0", "-9.0"),
+        ):
+            with self.subTest(field=field):
+                first = {
+                    "image_type": "LIGHT",
+                    "duration": "60.0",
+                    "file_path": path,
+                    "binning": "1x1",
+                    field: first_value,
+                }
+                second = {**first, "binning": "1X1", field: second_value}
+
+                unique, diagnostics = deduplicate_imaging_rows([first, second])
+
+                self.assertEqual(unique, [])
+                self.assertEqual(diagnostics[0]["conflicting_fields"], [field])
+
+    def test_binning_fingerprints_are_canonical(self):
+        """Equivalent binning spellings deduplicate to one metadata row."""
+        path = str(self.root / "frame.fits")
+        first = {
+            "image_type": "LIGHT",
+            "duration": "60.0",
+            "file_path": path,
+            "binning": "1x1",
+            "gain": "100",
+        }
+        equivalent = {**first, "binning": "1X1", "gain": "100.0"}
+
+        unique, diagnostics = deduplicate_imaging_rows([first, equivalent])
+
+        self.assertEqual(unique, [first])
+        self.assertEqual(diagnostics, [])
+
     def test_missing_file_row_dropped(self):
         """A row whose FITS file is gone is dropped; live rows survive."""
         mount = self.root / "mnt"

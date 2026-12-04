@@ -212,6 +212,27 @@ def _normalized_number(value: Any) -> str:
         return str(value).strip()
 
 
+def _normalized_binning(value: Any) -> str:
+    """Canonical fingerprint for binning metadata, preserving invalid values."""
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if not text:
+        return ""
+    if text == "1":
+        return "1x1"
+    match = re.fullmatch(r"([0-9]+)\s*[xX]\s*([0-9]+)", text)
+    if match is None:
+        return f"invalid:{text}"
+    try:
+        x, y = int(match.group(1)), int(match.group(2))
+    except ValueError:
+        return f"invalid:{text}"
+    if x < 1 or y < 1:
+        return f"invalid:{text}"
+    return f"{x}x{y}"
+
+
 def _detected_stars_count(value: Any) -> int | None:
     """Parse an exact detected-star count, or ``None`` when not a valid count.
 
@@ -314,6 +335,11 @@ def _matching_metadata(row: dict[str, Any]) -> dict[str, str | tuple[str, ...]]:
         "hfr_st_dev": _normalized_number(row.get("hfr_st_dev")),
         "detected_stars": _normalized_detected_stars(row.get("detected_stars")),
         "guiding_rms_arc_sec": _normalized_number(row.get("guiding_rms_arc_sec")),
+        "gain": _normalized_number(row.get("gain")),
+        "offset": _normalized_number(row.get("offset")),
+        "binning": _normalized_binning(row.get("binning")),
+        "camera_temp": _normalized_number(row.get("camera_temp")),
+        "camera_target_temp": _normalized_number(row.get("camera_target_temp")),
         "plan_tokens": _parsed_plan_tokens(row.get("file_path")),
     }
     return values

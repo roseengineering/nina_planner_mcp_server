@@ -208,7 +208,7 @@ async def get_plan_progress(file_path: str) -> dict[str, Any]:
   - `"expired_with_deficit": bool` — `True` if any pointing has `status == "expired_with_deficit"`.
   - `"overshot": bool` — `True` if the sum of light `surplus_count` across pointings is `> 0`.
   - `"warning": str | None` — Combined diagnostic message when `overshot` and/or `expired_with_deficit` is `True`, else `None`.
-  - `"pointings": list[dict[str, Any]]` — Per-pointing entries containing `"pointing_index"` (`1..N`), `"label"`, `"plan_id"` (`plan.effective_plan_id(index)`), `"complete"`, `"status"`, and `"frame_types"` (`{"light": [...], "flat": [...], "dark": [...], "bias": [...]}`).
+  - `"pointings": list[dict[str, Any]]` — Per-pointing entries containing `"pointing_index"` (`1..N`), `"label"`, `"plan_id"` (`plan.effective_plan_id(index)`), `"complete"`, `"status"`, and `"frame_types"` (`{"light": [...], "flat": [...], "dark": [...], "bias": [...]}`). Non-empty dark groups include an additive `reference` with the light-derived match values and preferred acquisition settings.
 
 #### 4. Step-by-Step Internal Logic
 1. Loads `plan = await plan_utils.load_plan(file_path)`, then builds `inventory = await plan_utils.load_plan_token_inventory(extra_plans=(plan,))` so every project plan and the requested plan participate in collision resolution.
@@ -225,7 +225,7 @@ async def get_plan_progress(file_path: str) -> dict[str, Any]:
 
 #### Calibration pool behavior
 
-Calibration groups use a shared pool: matching flat, dark, or bias rows can satisfy a plan even when their path carries another plan's token or no recognizable plan token. Progress deduplicates by canonical resolved source path before first-fit allocation, so duplicate CSV records and repeated references cannot satisfy multiple captures. Flats match by type and filter, darks by type and exposure, and biases by type; all are constrained by the plan's session-anchored calibration window. A calibration row must have a nonempty `file_path` to count. Ownership diagnostics use complete delimited plan tokens (`_id_`, `[id]`, `(id)`) and a deterministic loaded-plan inventory; valid pane suffixes are canonical positive indices within `pointing_count`, with the single-point `-1` form retained for legacy data. Ambiguous pane/base collisions are `unknown_source`, but remain eligible for shared-pool progress. Public `get_plan_progress` and `audit_plans` response shapes are unchanged.
+Calibration groups use a shared pool: matching flat, dark, or bias rows can satisfy a plan even when their path carries another plan's token or no recognizable plan token. Progress deduplicates by canonical resolved source path before first-fit allocation, so duplicate CSV records and repeated references cannot satisfy multiple captures. Flats match by type and filter, biases by type, and darks by type and exposure plus gain, offset, binning, and temperature derived from this plan's attributed `LIGHT` rows across all pointings in `ImageMetaData.csv`; this reference is about acquisition settings and does not apply light-quality thresholds. When lights disagree, a dark can match any known reference value for each field. Gain/offset/binning match exactly; temperature prefers measured `CameraTemp`, falls back to `CameraTargetTemp`, and uses a `1.0 °C` tolerance. A missing light-reference field is unconstrained, while a missing dark field fails closed when constrained. Camera identity is not matched (`CAMERA` folder names are organisational only). All calibration progress is constrained by the plan's session-anchored calibration window. A calibration row must have a nonempty `file_path` to count. Ownership diagnostics use complete delimited plan tokens (`_id_`, `[id]`, `(id)`) and a deterministic loaded-plan inventory; valid pane suffixes are canonical positive indices within `pointing_count`, with the single-point `-1` form retained for legacy data. Ambiguous pane/base collisions are `unknown_source`, but remain eligible for shared-pool progress. Non-empty dark groups add their light-derived `reference` to `get_plan_progress`; `audit_plans` rows reflect dark matching without requiring a new audit reference field.
 
 The shared inventory loader gives explicit/request plans precedence in caller order, then scans loadable project plans in deterministic `plan_files()` order; duplicate file paths are resolved and the first plan for a duplicate base ID supplies its pointing count. A light token ambiguous between a base plan and a pane is not counted and cannot anchor `_session_start`; calibration rows can still receive shared-pool credit independent of token ownership.
 
@@ -793,7 +793,7 @@ async def audit_plans(
   - `plans: list[str] | None = None` — Optional explicit list of plan filenames/paths to audit. When provided (`explicit = True`), audits *only* those files (even if unshot) and treats any load failure among them as an error.
   - `project_dir: str | None = None` — Optional directory override; defaults to `config.PROJECT_DIR`.
   - `types: list[str] | None = None` — Optional case-insensitive subset of `("light", "flat", "dark", "bias")`.
-  - `include_orphans: bool = True` — When `True`, scans unclaimed directories on the imaging root for FITS files and reports them in `orphans`.
+  - `include_orphans: bool = True` — When `True`, scans unclaimed directories on the imaging root for FITS files and reports them in `orphans`. Top-level calibration-pool names (`DARK`, `FLAT`, `BIAS`, `CAL`, `CALIBRATION`, optionally followed by `_` or `-` and any suffix, case-insensitive) are exempt; tokenless light pools and arbitrary directories are not.
 
 Token classification is project-wide in both discovery and explicit modes: `audit_plans` adds selected external plans to the full project inventory, but explicit selection still controls which plans appear in audit rows. Thus an unselected project collision affects whether a selected plan owns a light token without expanding the audit output.
 
@@ -805,7 +805,7 @@ Token classification is project-wide in both discovery and explicit modes: `audi
   - `"blocked": list[dict[str, Any]]` — `EXPIRED` calibration rows requiring `calibration_window_days` increase or a new plan.
   - `"never_shot": list[dict[str, Any]]` — Loadable plan files in discovery mode with zero attributed light frames.
   - `"rows": list[dict[str, Any]]` — Per-plan × type rows (per-pointing for lights, plan-level for calibration).
-  - `"orphans": list[dict[str, Any]]` — Unclaimed imaging-root directories containing FITS files (`[]` if `include_orphans=False`).
+  - `"orphans": list[dict[str, Any]]` — Unclaimed imaging-root directories containing FITS files, excluding reserved top-level calibration-pool directories (`[]` if `include_orphans=False`).
   - `"errors": list[dict[str, Any]]` — Unclaimed light frames in `ImageMetaData.csv` plus load failures for plans referenced by the CSV (or explicit-mode load failures).
   - `"root": str | None` — Resolved imaging root path string (or `None` when project has no plan files in discovery mode).
   - `"warning": str` *(optional)* — Present only on early return when `audited` is empty (`lines 951-961`).
@@ -824,8 +824,8 @@ flowchart TD
     D & E & F --> G["never_shot, never_shot_todos = _never_shot_report(unreferenced)\n(line 932)"]
     G --> H{"audited empty?\n(line 934)"}
     H -- "True" --> I["Build early-return summary with warning, log & return\n(lines 935-963)"]
-    H -- "False" --> J["Scan root.iterdir() against longest-first known tokens:\n- Matched dirs -> count bad_light via _count_fits\n- Unmatched dirs with FITS -> append to unclaimed (orphans)\n(lines 977-1018)"]
-    J --> K["For each audited plan:\n- Build per-pointing light rows via plan_progress & _audit_row\n- Build plan-level flat/dark/bias rows (with own_rows & junk)\nFilter out light rows if 'light' not in wanted\n(lines 1024-1081)"]
+    H -- "False" --> J["Scan root.iterdir() against longest-first known tokens:\n1. Matched dirs -> count bad_light via _count_fits\n2. Unmatched reserved calibration-pool names -> skip orphan check\n3. Other unmatched dirs with FITS -> append to unclaimed\n(lines 977-1018)"]
+    J --> K["For each audited plan:\n- Build per-pointing light rows via plan_progress & _audit_row\n- Build plan-level flat/dark/bias rows (dark matching uses light-derived settings)\nFilter out light rows if 'light' not in wanted\n(lines 1024-1081)"]
     K --> L["Partition rows_out into left_to_do (MISSING_FILES, NEVER_SHOT)\nand blocked (EXPIRED); extend left_to_do with never_shot_todos;\nbuild orphans if include_orphans; compute all_saved & return\n(lines 1083-1165)"]
 ```
 
@@ -840,7 +840,8 @@ flowchart TD
    - Collects unclaimed `"LIGHT"` rows (not in `claimed_by` and not in `failed_ids`), extracts candidate plan IDs via `_plan_ids_in_path(path)`, and appends gap entries to `errors` (`lines 906-930`).
 5. **Lines 932–963:** Calls `never_shot, never_shot_todos = _never_shot_report(unreferenced)`. If `not audited`, builds and logs the early-return dictionary (including `warning`) and returns.
 6. **Lines 977–1018 (Imaging Root Directory Scan):** Builds `known` mapping trailing directory tokens (`_{effective_id}_` and `_{base}_`) to `(base, pointing_or_None)`, sorted longest-first (`tokens_longest_first`) so mosaic pane tokens (`_base-1_`) match before `_base_`. Iterates over visible directories in `root.iterdir()`:
-   - Unmatched directories containing any `.fits`/`.fits.fz` file are appended to `unclaimed`.
+    - After token matching, top-level names matching `DARK`, `FLAT`, `BIAS`, `CAL`, or `CALIBRATION` case-insensitively, either exactly or followed by `_`/`-` and any suffix, are exempt from orphan reporting.
+    - Other unmatched directories containing any `.fits`/`.fits.fz` file are appended to `unclaimed`; this includes tokenless `LIGHT`/`LIGHTS` pools and arbitrary folder names. A name such as `DARK2026` is not exempt. This exemption changes only `orphans`; it does not change `all_saved`, calibration progress, archive selection, or purge behavior.
    - Matched directories have `_count_fits(entry).get("bad_light", 0)` accumulated into `bad_files[matched_key]`.
 7. **Lines 1024–1081 (Row Construction):** For each `(_path, plan)` in `audited`:
    - Evaluates `plan_progress(plan, rows, pointing_index=i, now=now)` (deliberately *without* quality kwargs so `audit_plans` reports what is on disk) for each pointing `1..len(plan.pointings)` and appends light `_audit_row` entries (`lines 1027-1049`).

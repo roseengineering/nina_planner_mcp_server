@@ -535,11 +535,11 @@
 7. **Complexity & Risk Notes:** $O(1)$.
 
 #### 3.3.15 `take_exposure` (`instructions.py:399-411`)
-1. **Purpose & Architectural Role:** Emits `TakeExposure` for a single frame of `exposure` seconds and `image_type` (`"LIGHT"`, `"DARK"`, `"BIAS"`, `"FLAT"`), using camera-default gain/offset (`-1`) and `1x1` binning.
-2. **Signature, Decorators & Inputs:** `def take_exposure(exposure: float, image_type: str) -> dict[str, Any]:`.
-3. **Outputs & Return Semantics:** Returns `TakeExposure` node dict with nested `BinningMode(X=1, Y=1)`.
+1. **Purpose & Architectural Role:** Emits `TakeExposure` for a single frame of `exposure` seconds and `image_type` (`"LIGHT"`, `"DARK"`, `"BIAS"`, `"FLAT"`). Optional gain, offset, and square binning values override the camera defaults; omitted values preserve gain/offset `-1` and `1x1` binning.
+2. **Signature, Decorators & Inputs:** `def take_exposure(exposure: float, image_type: str, *, gain: int | None = None, offset: int | None = None, binning: int | None = None) -> dict[str, Any]:`.
+3. **Outputs & Return Semantics:** Returns `TakeExposure` node dict with `Gain`, `Offset`, and nested `BinningMode(X, Y)` set from the supplied values or defaults. `load_sequence(action="dark")` supplies the earliest attributed light's available gain/offset/binning; with no light metadata, the camera defaults are used.
 4. **Step-by-Step Internal Logic:**
-   1. Lines `401-411`: Merges `"ImageType": image_type`, `"ExposureTime": exposure`, `"Gain": -1`, `"Offset": -1`, `"ExposureCount": 0`, and `"Binning": _child("NINA.Core.Model.Equipment.BinningMode, NINA.Core") | {"X": 1, "Y": 1}` onto `_child("NINA.Sequencer.SequenceItem.Imaging.TakeExposure, NINA.Sequencer")`.
+   1. Lines `401-411`: Merges `"ImageType": image_type`, `"ExposureTime": exposure`, `"Gain": -1 if gain is None else gain`, `"Offset": -1 if offset is None else offset`, `"ExposureCount": 0`, and `"Binning": _child("NINA.Core.Model.Equipment.BinningMode, NINA.Core") | {"X": 1 if binning is None else binning, "Y": 1 if binning is None else binning}` onto `_child("NINA.Sequencer.SequenceItem.Imaging.TakeExposure, NINA.Sequencer")`.
 5. **Side Effects & I/O:** None.
 6. **Error Handling & Edge Cases:** `exposure=0` (or `0.0`) is used for `BIAS` frames and inside `SkyFlat` (where `SkyFlat` dynamically overrides exposure duration).
 7. **Complexity & Risk Notes:** $O(1)$.
@@ -548,18 +548,22 @@
 1. **Purpose & Architectural Role:** Builds N.I.N.A.'s `SmartExposure` container for `count` exposures (`target_payload_darks`, `targets.py:149-158`). Always populates positional `Conditions[0]` (`LoopCondition`), `Triggers[0]` (`DitherAfterExposures`), `Items[0]` (`SwitchFilter`), and `Items[1]` (`TakeExposure`).
 2. **Signature, Decorators & Inputs:**
    ```python
-   def smart_exposure(
-       count: int,
-       exposure: float,
-       image_type: str,
-       filter_name: str | None = None,
-       filter_position: int | None = None,
-       dither: int = 0,
-   ) -> dict[str, Any]:
+    def smart_exposure(
+        count: int,
+        exposure: float,
+        image_type: str,
+        filter_name: str | None = None,
+        filter_position: int | None = None,
+        dither: int = 0,
+        *,
+        gain: int | None = None,
+        offset: int | None = None,
+        binning: int | None = None,
+    ) -> dict[str, Any]:
    ```
 3. **Outputs & Return Semantics:** Returns `SmartExposure` container node dict.
 4. **Step-by-Step Internal Logic:**
-   1. Lines `441-450`: Calls `_container_base` with `ctype="NINA.Sequencer.SequenceItem.Imaging.SmartExposure, NINA.Sequencer"`, `name="Smart Exposure"`, `conditions=[loop_for_iterations(count)]`, `triggers=[dither_after_exposures(dither)]`, and `instructions=[switch_filter(filter_name, filter_position), take_exposure(exposure, image_type)]`.
+   1. Lines `441-450`: Calls `_container_base` with `ctype="NINA.Sequencer.SequenceItem.Imaging.SmartExposure, NINA.Sequencer"`, `name="Smart Exposure"`, `conditions=[loop_for_iterations(count)]`, `triggers=[dither_after_exposures(dither)]`, and `instructions=[switch_filter(filter_name, filter_position), take_exposure(exposure, image_type, gain=gain, offset=offset, binning=binning)]`.
 5. **Side Effects & I/O:** None.
 6. **Error Handling & Edge Cases:**
    - **Critical N.I.N.A. Positional Validation Invariant (lines `429-440`):** `SmartExposure.Validate()` in N.I.N.A. dereferences `Triggers[0]`, `Items[0]`, and `Items[1]` unconditionally by index. Omitting `dither_after_exposures` or `switch_filter` throws an unhandled exception during validation that aborts the sequence run silently (`SEQUENCE-STARTING -> FINISHED`, step stays `CREATED`). Passing `dither=0` sets `AfterExposures=0` (disabling dither validation), and passing `filter_name=None` sets `Filter=null` on `SwitchFilter` (causing N.I.N.A. to skip the filter switch cleanly at runtime).

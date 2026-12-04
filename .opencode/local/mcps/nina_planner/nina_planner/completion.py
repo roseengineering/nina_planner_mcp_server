@@ -53,6 +53,7 @@ class GroupCompletion:
     unknown_source_acquired: int = 0
     window_open: bool | None = None
     window_end: str | None = None
+    reference: dict[str, Any] = field(default_factory=dict)
     credited: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -172,6 +173,7 @@ def _diagnostic_group(
         verdict=group_verdict(item),
         window_open=item.get("window_open"),
         window_end=item.get("window_end"),
+        reference=dict(item.get("reference") or {}),
     )
 
 
@@ -203,6 +205,7 @@ def plan_done(
     anchors: list[dict[str, Any]] = []
     anchor_instants: list[datetime] = []
     light_groups: list[GroupCompletion] = []
+    calibration_references: dict[str, dict[str, Any]] = {}
     lights_complete = True
     never_shot = True
 
@@ -214,6 +217,11 @@ def plan_done(
             now=reference_now,
             inventory=inventory,
         )
+        for frame_type in ("flat", "dark", "bias"):
+            for item in progress[frame_type]:
+                if item.get("reference"):
+                    calibration_references[frame_type] = dict(item["reference"])
+                    break
         pointing_groups = [
             _light_group(item, pointing_index=index, group_index=group_index)
             for group_index, item in enumerate(progress["light"], start=1)
@@ -311,6 +319,7 @@ def plan_done(
                         verdict="incomplete",
                         window_open=any_open,
                         window_end=plan_window_end,
+                        reference=calibration_references.get(lower, {}),
                     )
                 )
     else:
@@ -324,6 +333,7 @@ def plan_done(
                 session_start=None,
                 inventory=inventory,
                 prefer=in_any_window,
+                reference_rows=rows,
             )
             groups = getattr(plan, f"{lower}_frames")
             for group_index, (group, matched) in enumerate(
@@ -355,6 +365,7 @@ def plan_done(
                         window_open=any_open,
                         window_end=plan_window_end,
                         credited=claimed,
+                        reference=calibration_references.get(lower, {}),
                         **sources,
                     )
                 )

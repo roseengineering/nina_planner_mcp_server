@@ -19,7 +19,7 @@ Completes the observation-plan storage lifecycle by retiring archived frames and
 
   A recorded frame $F$ is prunable if and only if:
   $$\text{prunable}(F) \iff \text{preserved}(F) \land \left(\forall P \in \text{claims}(F),\ \text{released}(P)\right) \land \text{retention\_ok}(F)$$
-   where $\text{preserved}(F)$ means $F$'s source path appears in at least one committed `<dest>/*/manifest.json` (`files[].source`, including `junk/` frames), and $\text{released}(P)$ requires that plan $P$'s archive folder passes all 3 plan-file gates **and** either $P$ still reads archive-done on live rows now (`completion.plan_done`, age-independent: every light group satisfied and every calibration group satisfiable from the shared pool regardless of window age) or its `manifest.json` carries the explicit `--all` waiver (`"complete": false`). `retention_ok(F)` is always true for non-calibration frames; a calibration source is age-exempt as `JUNK` only when a verified `archive_integrity` receipt records it as `JUNK` and no accepted manifest also lists it as ordinary calibration. Ordinary `DARK/BIAS/FLAT` otherwise requires `--purge-calibration` and an age-qualified `ExposureStartUTC`. For new manifests that include `archive_integrity`, purge verifies the receipt counts, unique source identities, archived relative paths, and recorded byte sizes before using any source path as preserved. New archives write manifest v3; legacy v2 manifests remain readable. Top-level directories are the unit of quarantine: a directory is `PRUNE` only if **every** recorded frame inside it is prunable (an `AND` verdict; `BAD_` reject twins ride along and never block, while directories with zero recorded frames are held).
+   where $\text{preserved}(F)$ means $F$'s source path appears in at least one committed `<dest>/*/manifest.json` (`files[].source`, including `junk/` frames), and $\text{released}(P)$ requires that plan $P$'s archive folder passes all 3 plan-file gates **and** either $P$ still reads archive-done on live rows now (`completion.plan_done`, age-independent: every light group satisfied and every calibration group satisfiable from the shared pool regardless of window age) or its `manifest.json` carries the explicit `--all` waiver (`"complete": false`). Dark groups are matched by type and exposure plus gain, offset, binning, and temperature derived from their plan's attributed light metadata: gain/offset/binning match exactly, and measured `CameraTemp` is preferred over `CameraTargetTemp` with a `1.0 °C` tolerance. Missing reference fields are unconstrained; missing dark fields fail closed when constrained. Camera identity is not matched. `retention_ok(F)` is always true for non-calibration frames; a calibration source is age-exempt as `JUNK` only when a verified `archive_integrity` receipt records it as `JUNK` and no accepted manifest also lists it as ordinary calibration. Ordinary `DARK/BIAS/FLAT` reclamation is enabled by default and requires an age-qualified `ExposureStartUTC`; `--no-purge-calibration` opts out, while the existing `--purge-calibration` flag remains accepted. For new manifests that include `archive_integrity`, purge verifies the receipt counts, unique source identities, archived relative paths, and recorded byte sizes before using any source path as preserved. New archives write manifest v3; legacy v2 manifests remain readable. Top-level directories are the unit of quarantine: a directory is `PRUNE` only if **every** recorded frame inside it is prunable (an `AND` verdict; `BAD_` reject twins ride along and never block, while directories with zero recorded frames are held).
 
 ### 1.1 Inbound Callers
 - **CLI Entrypoint:** Invoked as `nina-purge` (`pyproject.toml:62`) or `python -m nina_planner.purge` (`purge.py:1681-1682`).
@@ -55,8 +55,9 @@ Completes the observation-plan storage lifecycle by retiring archived frames and
 | `--project-dir` | `default=None` | `None` (`config.PROJECT_DIR`) | Project directory holding observation plan JSON files. |
 | `--apply` | `action="store_true"` | `False` | Move prune-eligible top-level directories into `<imaging-root>/.quarantine/` (no flags means report-only; there is no `--dry-run` flag). |
 | `--purge` | `action="store_true"` | `False` | Permanently delete eligible directories in `<imaging-root>/.quarantine/` and unlink eligible original `plan.json` files (independent of `--apply`; idempotent; may be combined with `--apply`). |
-| `--purge-calibration` | `action="store_true"` | `False` | Opt into pruning preserved ordinary pooled `DARK/BIAS/FLAT` only when every claimant is released and its `ExposureStartUTC` meets the retention age. |
-| `--calibration-retention-days N` | positive integer | `365` | Minimum age for `--purge-calibration`; age alone does not enable calibration reclamation, and missing, unusable, or future timestamps never expire. |
+| `--purge-calibration` | `argparse.BooleanOptionalAction` | `True` | Enable reclamation of preserved ordinary pooled `DARK/BIAS/FLAT` when every claimant is released and `ExposureStartUTC` meets the retention age. Accepted for explicit policy even though this is the default. |
+| `--no-purge-calibration` | BooleanOptionalAction negated form | — | When passed, set reclamation to false and retain the ordinary calibration library. |
+| `--calibration-retention-days N` | positive integer | `365` | Minimum age for calibration reclamation; changing the age does not enable or disable it. Missing, unusable, or future timestamps never expire. |
 
 ### 1.5 Exit Code Contract (`purge.py:1-131`, `1246-1668`)
 
@@ -480,7 +481,7 @@ Completes the observation-plan storage lifecycle by retiring archived frames and
         - Looks up `claimants = claims.get(path, set())` and unions `plan_ids |= claimants`.
       - If `path not in preserved:`: appends `"not preserved — run nina-archive first"` to `held_reasons` and continues.
       - Computes `unreleased = sorted(claimants - released)`. If non-empty, formats `named` with `plan_names` and `notes` and appends `f"claimed by {named}"` to `held_reasons`.
-       - If all claimants are released, applies the calibration-retention gate: ordinary `DARK/BIAS/FLAT` remains held by default; it is eligible only with `--purge-calibration` and an expired usable `ExposureStartUTC`. A calibration source is age-exempt as `JUNK` only when a verified `archive_integrity` receipt records it as JUNK and no accepted manifest also lists it as ordinary calibration. Only a preserved frame with released claims and a passing retention gate increments `prunable_frames`.
+       - If all claimants are released, applies the calibration-retention gate: ordinary `DARK/BIAS/FLAT` reclamation is enabled by default and becomes eligible when its usable `ExposureStartUTC` meets the retention age; `--no-purge-calibration` retains it. A calibration source is age-exempt as `JUNK` only when a verified `archive_integrity` receipt records it as JUNK and no accepted manifest also lists it as ordinary calibration. Only a preserved frame with released claims and a passing retention gate increments `prunable_frames`.
       - Counts `reject_count = len(entries["rejects"])` and adds each reject twin's stat size to `total_bytes`.
    5. **Lines 661-672 (Directory Verdict Selection):**
       - If `held_reasons` is non-empty: `verdict = "hold"`, `reason = _unique_join(held_reasons)`.
@@ -497,8 +498,8 @@ Completes the observation-plan storage lifecycle by retiring archived frames and
       E -->|No| F["held_reasons.append(<br/>'not preserved — run nina-archive first')"]
       E -->|Yes| G{"claimants - released<br/>non-empty? (line 614)"}
       G -->|Yes| H["held_reasons.append(<br/>f'claimed by {named}')"]
-      G -->|No| R{"retention_ok(frame)?<br/>(ordinary calibration needs opt-in + age)"}
-      R -->|No| HOLD_CAL["held_reasons.append(<br/>calibration retention reason)"]
+      G -->|No| R{"retention_ok(frame)?<br/>(ordinary calibration enabled by default + age)"}
+       R -->|No| HOLD_CAL["held_reasons.append(<br/>calibration retention reason)"]
       R -->|Yes| I["prunable_frames += 1<br/>(includes preserved orphans with 0 claimants)"]
       F & H & HOLD_CAL & I --> J["After all frames + rejects in dir:<br/>Evaluate Directory Verdict (lines 661-672)"]
       J --> K{"held_reasons<br/>non-empty?"}
@@ -513,7 +514,7 @@ Completes the observation-plan storage lifecycle by retiring archived frames and
    - **Filesystem Read/Stat:** Lists `root.iterdir()`, resolves frame paths, and stats recorded frames and `BAD_` twins.
 
 6. **Error Handling & Edge Cases**
-   - **Orphan Frames (`claimants == set()`):** If a frame is not claimed by any loaded plan (`claimants` is empty), `unreleased = sorted(set() - released)` is empty, so it is prune-eligible only if it is preserved and its retention gate passes (e.g., an orphan ordinary calibration source still needs the calibration opt-in and age).
+    - **Orphan Frames (`claimants == set()`):** If a frame is not claimed by any loaded plan (`claimants` is empty), `unreleased = sorted(set() - released)` is empty, so it is prune-eligible only if it is preserved and its retention gate passes (an orphan ordinary calibration source is reclaimed by default once it meets the retention age, unless `--no-purge-calibration` is set).
    - **Wholly Unrecorded Directories:** A directory on disk with no recorded CSV frames and no `BAD_` twins falls into the final `else` branch (`verdict = "hold"`), preventing `nina-purge` from ever touching user directories that N.I.N.A.'s Session Metadata plugin never wrote to.
 
 7. **Complexity & Risk Notes**
@@ -768,11 +769,11 @@ Completes the observation-plan storage lifecycle by retiring archived frames and
    - **Parameters:** None.
 
 3. **Outputs & Return Semantics**
-   - **Returns:** `argparse.ArgumentParser` configured with `prog="nina-purge"` and 7 optional flags (`--dest`, `--imaging-root`, `--project-dir`, `--apply`, `--purge`, `--purge-calibration`, `--calibration-retention-days`).
+   - **Returns:** `argparse.ArgumentParser` configured with `prog="nina-purge"` and 7 optional flag groups (`--dest`, `--imaging-root`, `--project-dir`, `--apply`, `--purge`, `--purge-calibration` / `--no-purge-calibration`, `--calibration-retention-days`).
 
 4. **Step-by-Step Internal Logic**
    1. **Lines 1170-1187:** Instantiates `argparse.ArgumentParser` with `prog="nina-purge"`, description, `RawDescriptionHelpFormatter`, and example epilog.
-   2. **Lines 1188-1242:** Adds `"--dest"` (`default=".archive"`), `"--imaging-root"` (`default=None), `"--project-dir"` (`default=None), `"--apply"` (`action="store_true"`), `"--purge"` (`action="store_true"`), `"--purge-calibration"` (opt-in), and `"--calibration-retention-days"` (positive integer, default `365`).
+   2. **Lines 1188-1242:** Adds `"--dest"` (`default=".archive"`), `"--imaging-root"` (`default=None), `"--project-dir"` (`default=None), `"--apply"` (`action="store_true"`), `"--purge"` (`action="store_true"`), `"--purge-calibration"` (`argparse.BooleanOptionalAction`, default `True`, also accepts `"--no-purge-calibration"`), and `"--calibration-retention-days"` (positive integer, default `365`).
    3. **Line 1243:** Returns `parser`.
 
 5. **Side Effects & I/O**
@@ -888,14 +889,14 @@ Completes the observation-plan storage lifecycle by retiring archived frames and
 
 ## What purge will and will not delete
 
-> **What purge will and will not delete.** `--apply` moves eligible *top-level directories*, never individual files: if any recorded frame in a directory is held, the whole directory stays. Ordinary pooled `DARK/BIAS/FLAT` sources are held by default after every current claimant releases, because they are the shared pool for plans that do not exist yet; only `--purge-calibration` plus an age-qualified `ExposureStartUTC` can release them. The verified-receipt JUNK exception is described in the table below. The archive under `--dest` is never touched, and its per-plan copies are not reused by `load_sequence`.
+> **What purge will and will not delete.** `--apply` moves eligible *top-level directories*, never individual files: if any recorded frame in a directory is held, the whole directory stays. Ordinary pooled `DARK/BIAS/FLAT` sources are eligible for reclamation by default after every current claimant releases and their `ExposureStartUTC` meets the 365-day retention age; `--no-purge-calibration` retains them. The verified-receipt JUNK exception is described in the table below. The archive under `--dest` is never touched, and its per-plan copies are not reused by `load_sequence`.
 
 | Type / path | Preserved required | All claimants released required | Default result | Flag that changes it |
 |---|---:|---:|---|---|
 | `LIGHT` frame | yes | yes | prune-eligible | none |
-| ordinary `DARK` | yes | yes | **hold** (pooled calibration) | `--purge-calibration` **and** expired |
-| ordinary `BIAS` | yes | yes | **hold** | same |
-| ordinary `FLAT` | yes | yes | **hold** | same |
+| ordinary `DARK` | yes | yes | eligible when age-qualified | `--no-purge-calibration` retains |
+| ordinary `BIAS` | yes | yes | eligible when age-qualified | `--no-purge-calibration` retains |
+| ordinary `FLAT` | yes | yes | eligible when age-qualified | `--no-purge-calibration` retains |
 | source archived as `JUNK` in a manifest with a verified `archive_integrity` receipt | yes | yes (if claimed) | prune-eligible, no age gate unless also listed as ordinary calibration | none — the explicit exception |
 | `BAD_` reject twin | no | no | non-blocking, rides with directory | none |
 | sidecar CSV (`ImageMetaData.csv`, `WeatherData.csv`, `AcquisitionDetails.csv`) | no | no | not classified, rides | none |
@@ -907,7 +908,7 @@ One held row holds the whole top-level directory. `BAD_` twins, sidecars, and un
 
 ### Calibration flags and authorization chain
 
-`--purge-calibration` opts into pruning ordinary pooled `DARK/BIAS/FLAT` only when each source is preserved, every discovered claimant is released, and its `ExposureStartUTC` is at least the retention age. `--calibration-retention-days N` sets that age (positive integer; default `365`) and does not enable reclamation by itself; missing, blank, malformed, or future timestamps never expire. `DARKFLAT` is not a recognized frame type; it produces a warning only and does not change a verdict. An `--apply` receipt records the policy used for the quarantine move; a later `--purge` uses that receipt to authorize deletion. `--apply --purge --purge-calibration` may also perform both phases in one invocation.
+Ordinary pooled `DARK/BIAS/FLAT` reclamation is enabled by default when each source is preserved, every discovered claimant is released, and its `ExposureStartUTC` is at least the retention age. `--no-purge-calibration` opts out and retains ordinary calibration; the existing `--purge-calibration` flag remains accepted to explicitly request the default policy. `--calibration-retention-days N` sets the age (positive integer; default `365`); changing it does not enable or disable reclamation. Missing, blank, malformed, or future timestamps never expire. `DARKFLAT` is not a recognized frame type; it produces a warning only and does not change a verdict. Report-only remains the default action; nothing moves without `--apply` and nothing is deleted without `--purge`. An `--apply` receipt records the policy used for the quarantine move; a later `--purge` uses that receipt to authorize deletion. `--apply --purge --purge-calibration --calibration-retention-days 365` may also perform both phases in one invocation.
 
 ### Legacy quarantine
 

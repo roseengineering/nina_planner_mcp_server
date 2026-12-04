@@ -2604,6 +2604,138 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Sequence loaded (1 of 1 step(s))", result)
         self.assertIn("start_sequence()", result)
 
+    async def test_load_sequence_dark_uses_earliest_light_settings(self):
+        """A dark sequence emits gain, offset and binning from its light rows."""
+        now = datetime.now(UTC).replace(microsecond=0).isoformat()
+        light = {
+            "image_type": "LIGHT",
+            "file_path": "C:/NINA/LIGHT/M31 _plan-test123__60.00s_0000.fits",
+            "filter_name": "L",
+            "duration": "60.0",
+            "exposure_start_utc": now,
+            "gain": "120",
+            "offset": "35",
+            "binning": "2X2",
+            "camera_temp": "-10.0",
+        }
+
+        result, api_post = await self._load_entry("dark", metadata=[light])
+
+        self.assertIn("Sequence loaded", result)
+        api_post.assert_awaited_once()
+        body = api_post.await_args.args[1]
+
+        def find_takes(node):
+            if isinstance(node, dict):
+                found = [node] if "TakeExposure" in str(node.get("$type", "")) else []
+                return found + [
+                    item for child in node.values() for item in find_takes(child)
+                ]
+            if isinstance(node, list):
+                return [item for child in node for item in find_takes(child)]
+            return []
+
+        (take,) = find_takes(body)
+        self.assertEqual(take["ImageType"], "DARK")
+        self.assertEqual(take["Gain"], 120)
+        self.assertEqual(take["Offset"], 35)
+        self.assertEqual((take["Binning"]["X"], take["Binning"]["Y"]), (2, 2))
+
+    async def test_load_sequence_full_dark_without_metadata_uses_camera_defaults(self):
+        """Full mode loads darks with defaults if light metadata is unavailable."""
+        result, api_post = await self._load_entry(
+            "dark",
+            request={"mode": "full"},
+            metadata=FileNotFoundError("imaging root missing"),
+        )
+
+        self.assertNotIsInstance(result, Exception, result)
+        self.assertIn("Sequence loaded", result)
+        api_post.assert_awaited_once()
+        body = api_post.await_args.args[1]
+
+        def find_takes(node):
+            if isinstance(node, dict):
+                found = [node] if "TakeExposure" in str(node.get("$type", "")) else []
+                return found + [
+                    item for child in node.values() for item in find_takes(child)
+                ]
+            if isinstance(node, list):
+                return [item for child in node for item in find_takes(child)]
+            return []
+
+        (take,) = find_takes(body)
+        self.assertEqual(take["Gain"], -1)
+        self.assertEqual(take["Offset"], -1)
+        self.assertEqual((take["Binning"]["X"], take["Binning"]["Y"]), (1, 1))
+
+    async def test_load_sequence_dark_warns_for_light_temperature_mismatch(self):
+        """A differing measured light temperature is an advisory note."""
+        now = datetime.now(UTC).replace(microsecond=0).isoformat()
+        light = {
+            "image_type": "LIGHT",
+            "file_path": "C:/NINA/LIGHT/M31 _plan-test123__60.00s_temp.fits",
+            "filter_name": "L",
+            "duration": "60.0",
+            "exposure_start_utc": now,
+            "camera_temp": "-20.0",
+        }
+
+        result, api_post = await self._load_entry("dark", metadata=[light])
+
+        self.assertNotIsInstance(result, Exception, result)
+        self.assertIn("light-derived camera temperature -20 °C", result)
+        self.assertIn("plan's cooler setpoint", result)
+        api_post.assert_awaited_once()
+
+    async def test_load_sequence_dark_warns_when_lights_disagree_on_settings(self):
+        """The earliest light settings are used when attributed lights disagree."""
+        now = datetime.now(UTC).replace(microsecond=0).isoformat()
+        light_rows = [
+            {
+                "image_type": "LIGHT",
+                "file_path": ("C:/NINA/LIGHT/M31 _plan-test123__60.00s_first.fits"),
+                "filter_name": "L",
+                "duration": "60.0",
+                "exposure_start_utc": now,
+                "gain": "100",
+                "offset": "20",
+                "binning": "1x1",
+            },
+            {
+                "image_type": "LIGHT",
+                "file_path": ("C:/NINA/LIGHT/M31 _plan-test123__60.00s_second.fits"),
+                "filter_name": "L",
+                "duration": "60.0",
+                "exposure_start_utc": now,
+                "gain": "200",
+                "offset": "30",
+                "binning": "2x2",
+            },
+        ]
+
+        result, api_post = await self._load_entry("dark", metadata=light_rows)
+
+        self.assertIn("multiple distinct gain, offset, binning values", result)
+        self.assertIn("earliest light's settings", result)
+        self.assertIn("splitting the plan", result)
+        body = api_post.await_args.args[1]
+
+        def find_takes(node):
+            if isinstance(node, dict):
+                found = [node] if "TakeExposure" in str(node.get("$type", "")) else []
+                return found + [
+                    item for child in node.values() for item in find_takes(child)
+                ]
+            if isinstance(node, list):
+                return [item for child in node for item in find_takes(child)]
+            return []
+
+        (take,) = find_takes(body)
+        self.assertEqual(take["Gain"], 100)
+        self.assertEqual(take["Offset"], 20)
+        self.assertEqual((take["Binning"]["X"], take["Binning"]["Y"]), (1, 1))
+
     async def test_load_sequence_dark_skipped_when_window_closed(self):
         """Darks are reported done when the lights aged past the window.
 
@@ -2635,7 +2767,7 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
         """A bias loads plan-level via the wheel darks builder with bias=True."""
         captured_kwargs = {}
 
-        def fake_darks(plan, equipment, profile, bias=False, variant="wheel"):
+        def fake_darks(plan, equipment, profile, bias=False, variant="wheel", **kwargs):
             captured_kwargs["bias"] = bias
             captured_kwargs["variant"] = variant
             captured_kwargs["profile"] = profile
@@ -3895,7 +4027,7 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
         """
         captured_kwargs = {}
 
-        def fake_darks(plan, equipment, profile, bias=False, variant="wheel"):
+        def fake_darks(plan, equipment, profile, bias=False, variant="wheel", **kwargs):
             captured_kwargs["bias"] = bias
             captured_kwargs["variant"] = variant
             return [{"$type": "darks"}]
@@ -3931,7 +4063,7 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
         """
         captured_kwargs = {}
 
-        def fake_darks(plan, equipment, profile, bias=False, variant="wheel"):
+        def fake_darks(plan, equipment, profile, bias=False, variant="wheel", **kwargs):
             captured_kwargs["bias"] = bias
             captured_kwargs["variant"] = variant
             return [{"$type": "darks"}]

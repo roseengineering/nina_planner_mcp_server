@@ -82,9 +82,11 @@ A calibration frame is creditable when:
 1. its `ImageType` matches the group type;
 2. it has a non-empty recorded `file_path` (pathless rows can never be copied and never credit);
 3. it has a parseable `ExposureStartUTC` (a frame with no timestamp never credits);
-4. it matches the group's constraints (`progress.frame_group_constraints`): FLAT by `filter_name`, DARK by exposure ±0.05 s, BIAS by type alone;
+4. it matches the group's constraints (`progress.frame_group_constraints`): FLAT by `filter_name`, DARK by exposure ±0.05 s plus gain, offset, binning, and temperature derived from this plan's attributed `LIGHT` rows in `ImageMetaData.csv`, BIAS by type alone;
 5. it may carry **any** token or none — own-token, another plan's token, and pool-only frames all credit (the shared pool);
 6. **age is not a gate.** Frames outside every calibration window still credit.
+
+For dark matching, gain, offset, and binning are exact matches. Temperature prefers measured `CameraTemp`, falling back to `CameraTargetTemp`, and uses a `1.0 °C` tolerance. A missing field in the light reference leaves that field unconstrained; if the reference contains it, a dark row missing the field does not match. Camera identity is not matched. These settings are derived from light metadata, not added to the plan schema: `dark_frames` still specifies only exposure and count.
 
 Allocation is first-fit in plan group order over unique canonical source identities. Within one group, **in-window frames are preferred over out-of-window frames**; out-of-window frames are claimed only when in-window matches are insufficient. Surplus in-window frames are left for later groups exactly as `progress.allocate_group_rows` does with `prefer` set. The archive copies the credited set **plus every in-window matching surplus frame**, so pooled frames beyond every group's `total_count` are preserved rather than stranded; out-of-window surplus is not copied.
 
@@ -105,7 +107,7 @@ The window keeps three jobs and loses one.
 | What should I shoot next? (`remaining_count`, `load_sequence --mode remaining`, `audit_plans` `EXPIRED`) | **Window-aware, unchanged.** |
 | Is `get_plan_progress.complete` true? | **Window- and quality-aware, unchanged**; `done_for_archive` is the archive answer. |
 | May `nina-purge` release this plan's claims? | **Archive-done** (age-independent); the `--all` waiver also releases the plan's claims. |
-| May `nina-purge` delete a physical calibration source? | Not from `plan_done()` alone. Purge also requires preservation, all discovered claimants released, and—by default—holds ordinary `DARK/BIAS/FLAT` until opted in with `--purge-calibration` and past the retention age. |
+| May `nina-purge` delete a physical calibration source? | Not from `plan_done()` alone. Purge also requires preservation, all discovered claimants released, and the 365-day calibration retention age by default; `--no-purge-calibration` opts out. |
 
 The anchor itself is unchanged: ±`calibration_window_days` around the **earliest attributed light** for each pointing. For archive-done, calibration is plan-level, so a frame counts as "in-window" if it lies inside **any** pointing's window (union of anchors). The window decides *preference*, never *eligibility*.
 
@@ -128,7 +130,8 @@ Archive-done is **not** about:
 
 - image quality, HFR, HFR σ, star counts, guiding RMS, eccentricity, cloud;
 - presence or absence of junk frames (junk stays diverted and preserved);
-- matching calibration by gain, camera temperature, binning, offset, or camera identity;
+- camera-identity matching (the `CAMERA` folder is organisational only);
+- plan-file fields for dark gain, offset, binning, or temperature (matching derives these from attributed light metadata);
 - calibration age/currency (a 2024 master dark matching a 2026 plan is done);
 - archive copy integrity (`archive_integrity` is a separate receipt);
 - automatic invocation. Nothing in the night loop or `RUN-FINISHED` calls `nina-archive`; archiving stays human/agent-initiated.
@@ -177,6 +180,7 @@ One exposure group's acquisition counts plus attribution diagnostics.
 | `own_token_acquired` / `shared_pool_acquired` / `unknown_source_acquired` | `int` | `progress._calibration_row_source` over the credited rows. |
 | `window_open` / `window_end` | `bool \| None` / `str \| None` | Calibration diagnostics. |
 | `credited` | `list[dict]` | The claimed metadata rows. |
+| `reference` | `dict[str, Any]` | Additive light-derived reference for dark groups (gain, offset, binning, temperature values, tolerance, and preferred acquisition values); empty for light groups and when no dark reference is available. |
 
 ### 3.3 `PointingCompletion`
 
@@ -343,8 +347,8 @@ Written atomically with `plan_utils.write_text_atomic` (relative paths resolve a
 
 | Consumer | Uses | Behaviour change |
 |---|---|---|
-| `archive.py` | gate, counts, `credited` selection, eligibility, warnings, `--report-json` | Out-of-window matching calibration is now archived; previously-skipped plans become done. |
-| `purge.py` | live claimant-release check | A done archive whose calibration is out-of-window releases that plan's claims. Physical-source deletion still requires preservation and all claimant-release checks; ordinary shared calibration is held by a separate retention gate by default. The `--all` waiver (`manifest.complete is False`) and the byte-identical `plan.json` gate are unchanged. |
+| `archive.py` | gate, counts, `credited` selection, eligibility, warnings, `--report-json` | Out-of-window matching calibration is now archived; dark matching also uses the plan's attributed light settings, and previously-skipped plans may become done. |
+| `purge.py` | live claimant-release check | A done archive whose calibration is out-of-window releases that plan's claims. Physical-source deletion still requires preservation and all claimant-release checks; ordinary shared calibration is reclaimed by default after 365 days, with `--no-purge-calibration` as an opt-out. The `--all` waiver (`manifest.complete is False`) and the byte-identical `plan.json` gate are unchanged. |
 | `tools/plans.py` | reporting only | Existing fields untouched; additions are additive. |
 
 - **Manifest v2 → v3.** All v2 fields are retained; the version bump marks the changed meaning of `complete` plus the new eligibility fields. `purge` reads both.

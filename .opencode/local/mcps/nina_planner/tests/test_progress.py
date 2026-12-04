@@ -9,9 +9,11 @@ from pydantic import ValidationError
 from nina_planner.models.plan import ObservationPlan
 from nina_planner.progress import (
     _calibration_source_counts,
+    allocate_group_rows,
     classify_plan_token,
     filter_metadata_rows,
     group_verdict,
+    light_calibration_reference,
     plan_progress,
     plan_with_remaining,
     progress_verdict,
@@ -575,6 +577,268 @@ class PlanProgressTest(unittest.TestCase):
         ]
         lights = plan_progress(plan, rows)["light"][0]
         self.assertEqual(lights["acquired_count"], 0)
+
+
+class LightCalibrationReferenceTest(unittest.TestCase):
+    """Dark calibration settings are derived from attributed light rows."""
+
+    @staticmethod
+    def _light(target: str = "M31 _plan-abc123_", **settings):
+        row = _row(image_type="LIGHT", target=target)
+        row.update(settings)
+        return row
+
+    @staticmethod
+    def _dark(**settings):
+        row = _row(image_type="DARK", target="Calibration pool")
+        row.update(settings)
+        return row
+
+    def test_extracts_settings_from_attributed_lights_without_quality_gating(self):
+        """Only attributed lights contribute, even when their quality is poor."""
+        plan = _plan(quality={"max_hfr": 1.0})
+        light = self._light(
+            gain="100",
+            offset="20",
+            binning="1X1",
+            camera_target_temp="-10.0",
+            hfr="9.0",
+        )
+        unrelated = self._light(
+            target="M31 _other-plan999_",
+            gain="500",
+            offset="99",
+            binning="2x2",
+            camera_target_temp="-30",
+        )
+        other_type = self._dark(
+            gain="900",
+            offset="900",
+            binning="2x2",
+            camera_target_temp="-30",
+        )
+
+        reference = light_calibration_reference(plan, [light, unrelated, other_type])
+
+        self.assertEqual(reference.gains, frozenset({100}))
+        self.assertEqual(reference.offsets, frozenset({20}))
+        self.assertEqual(reference.binnings, frozenset({(1, 1)}))
+        self.assertEqual(reference.temperatures, frozenset({-10.0}))
+        self.assertEqual(reference.preferred_gain, 100)
+        self.assertEqual(reference.preferred_offset, 20)
+        self.assertEqual(reference.preferred_binning, (1, 1))
+        self.assertEqual(reference.preferred_temperature, -10.0)
+        self.assertFalse(reference.is_empty())
+
+    def test_includes_every_mosaic_pointing(self):
+        """A mosaic reference pools settings from each attributed pointing."""
+        plan = _plan(
+            pointings=[
+                {"ra_hours": 0.71, "dec_deg": 41.27},
+                {"ra_hours": 0.72, "dec_deg": 41.28},
+            ]
+        )
+        pane_one = self._light(
+            target="M31 _plan-abc123-1_", gain="100", offset="10", binning="1x1"
+        )
+        pane_two = self._light(
+            target="M31 _plan-abc123-2_", gain="200", offset="20", binning="2X2"
+        )
+
+        reference = light_calibration_reference(plan, [pane_two, pane_one])
+
+        self.assertEqual(reference.gains, frozenset({100, 200}))
+        self.assertEqual(reference.offsets, frozenset({10, 20}))
+        self.assertEqual(reference.binnings, frozenset({(1, 1), (2, 2)}))
+
+    def test_prefers_earliest_light_settings_and_stable_missing_timestamp_order(self):
+        """Preferred values come from the earliest parseable timestamp."""
+        first = self._light(gain="101", offset="11", binning="1x1")
+        first["exposure_start_utc"] = "2026-09-20T20:00:00Z"
+        second = self._light(gain="202", offset="22", binning="2x2")
+        second["exposure_start_utc"] = "2026-09-20T21:00:00Z"
+        missing_stamp = self._light(gain="303", offset="33", binning="3x3")
+        missing_stamp.pop("exposure_start_utc")
+
+        reference = light_calibration_reference(_plan(), [second, first, missing_stamp])
+
+        self.assertEqual(reference.preferred_gain, 101)
+        self.assertEqual(reference.preferred_offset, 11)
+        self.assertEqual(reference.preferred_binning, (1, 1))
+        self.assertEqual(reference.gains, frozenset({101, 202, 303}))
+
+    def test_temperature_falls_back_to_sensor_and_ignores_invalid_values(self):
+        """Measured sensor temperatures are used when no target is present."""
+        light = self._light(
+            camera_target_temp="NaN",
+            camera_temp="-12.5",
+            gain="NaN",
+            offset="",
+            binning="NaN",
+        )
+        ignored = self._light(
+            target="M31 _other-plan999_",
+            camera_temp="inf",
+            gain="",
+            offset="NaN",
+            binning="",
+        )
+
+        reference = light_calibration_reference(_plan(), [light, ignored])
+
+        self.assertEqual(reference.temperatures, frozenset({-12.5}))
+        self.assertEqual(reference.preferred_temperature, -12.5)
+        self.assertFalse(reference.gains)
+        self.assertFalse(reference.offsets)
+        self.assertFalse(reference.binnings)
+
+    def test_measured_temperature_takes_precedence_over_cooler_target(self):
+        """A usable CameraTemp reference wins over CameraTargetTemp."""
+        light = self._light(camera_temp="-11.5", camera_target_temp="-5.0")
+
+        reference = light_calibration_reference(_plan(), [light])
+
+        self.assertEqual(reference.temperatures, frozenset({-11.5}))
+        self.assertEqual(reference.preferred_temperature, -11.5)
+
+    def test_missing_and_nan_settings_produce_an_empty_reference(self):
+        """No parseable attributed light fields leaves matching unconstrained."""
+        light = self._light(
+            gain="NaN",
+            offset="",
+            binning="NaN",
+            camera_temp="inf",
+            camera_target_temp="NaN",
+        )
+
+        reference = light_calibration_reference(_plan(), [light])
+
+        self.assertTrue(reference.is_empty())
+        self.assertIsNone(reference.preferred_gain)
+        self.assertIsNone(reference.preferred_offset)
+        self.assertIsNone(reference.preferred_binning)
+        self.assertIsNone(reference.preferred_temperature)
+
+    def test_dark_matching_is_exact_for_settings_and_tolerant_for_temperature(self):
+        """A dark needs exact gain/offset/binning and close temperature."""
+        plan = _plan(dark_frames=[{"exposure_time_seconds": 60.0, "total_count": 1}])
+        light = self._light(
+            gain="100",
+            offset="20",
+            binning="1x1",
+            camera_target_temp="-10",
+        )
+
+        cases = (
+            (
+                "match",
+                self._dark(
+                    gain="100",
+                    offset="20",
+                    binning="1X1",
+                    camera_temp="-10.9",
+                ),
+                1,
+            ),
+            (
+                "wrong gain",
+                self._dark(gain="101", offset="20", binning="1x1", camera_temp="-10"),
+                0,
+            ),
+            (
+                "wrong offset",
+                self._dark(gain="100", offset="21", binning="1x1", camera_temp="-10"),
+                0,
+            ),
+            (
+                "wrong binning",
+                self._dark(gain="100", offset="20", binning="2x2", camera_temp="-10"),
+                0,
+            ),
+            (
+                "outside temperature tolerance",
+                self._dark(
+                    gain="100", offset="20", binning="1x1", camera_temp="-11.01"
+                ),
+                0,
+            ),
+            (
+                "missing gain",
+                self._dark(offset="20", binning="1x1", camera_temp="-10"),
+                0,
+            ),
+            (
+                "missing offset",
+                self._dark(gain="100", binning="1x1", camera_temp="-10"),
+                0,
+            ),
+            (
+                "missing binning",
+                self._dark(gain="100", offset="20", camera_temp="-10"),
+                0,
+            ),
+            (
+                "missing temperature",
+                self._dark(gain="100", offset="20", binning="1x1"),
+                0,
+            ),
+        )
+        for label, dark, expected in cases:
+            with self.subTest(case=label):
+                item = plan_progress(plan, [light, dark])["dark"][0]
+                self.assertEqual(item["acquired_count"], expected)
+
+    def test_missing_reference_fields_are_unconstrained(self):
+        """A setting not recorded by the lights does not constrain dark rows."""
+        plan = _plan(dark_frames=[{"exposure_time_seconds": 60.0, "total_count": 1}])
+        light = self._light(gain="100")
+        dark = self._dark(gain="100", offset="999", binning="2x2", camera_temp="-30")
+
+        item = plan_progress(plan, [light, dark])["dark"][0]
+
+        self.assertEqual(item["acquired_count"], 1)
+
+    def test_no_attributed_lights_preserves_exposure_only_dark_matching(self):
+        """An empty reference leaves historical type/exposure matching intact."""
+        plan = _plan(dark_frames=[{"exposure_time_seconds": 60.0, "total_count": 1}])
+        dark = self._dark()
+
+        item = plan_progress(plan, [dark])["dark"][0]
+
+        self.assertEqual(item["acquired_count"], 1)
+        self.assertNotIn("reference", item)
+
+    def test_dark_allocation_excludes_nonmatching_rows_before_first_fit(self):
+        """First-fit allocation sees only darks matching the light reference."""
+        plan = _plan(
+            dark_frames=[
+                {"exposure_time_seconds": 60.0, "total_count": 1},
+                {"exposure_time_seconds": 60.0, "total_count": 1},
+            ]
+        )
+        light = self._light(gain="100")
+        mismatched = self._dark(
+            gain="200", file_path="/pool/mismatched.fits", duration="60.0"
+        )
+        matching_one = self._dark(
+            gain="100", file_path="/pool/matching-one.fits", duration="60.0"
+        )
+        matching_two = self._dark(
+            gain="100", file_path="/pool/matching-two.fits", duration="60.0"
+        )
+
+        groups = allocate_group_rows(
+            plan, [light, mismatched, matching_one, matching_two], "DARK"
+        )
+
+        self.assertEqual(
+            [row["file_path"] for row in groups[0]],
+            ["/pool/matching-one.fits", "/pool/matching-two.fits"],
+        )
+        self.assertEqual(
+            [row["file_path"] for row in groups[1]],
+            ["/pool/matching-two.fits"],
+        )
 
 
 class QualityFilterTest(unittest.TestCase):
@@ -1400,6 +1664,32 @@ class FrameGroupConstraintsTest(unittest.TestCase):
                     f"{image_type}: filter_metadata_rows returned {len(filtered)}, "
                     f"plan_progress counted {acquired} — the two no longer agree",
                 )
+
+    def test_both_callers_agree_on_light_constrained_darks(self):
+        """Progress and row selection share light-derived dark constraints."""
+        plan = _plan()
+        light = _row(target="M31 _plan-abc123_")
+        light.update(gain="100", offset="10", binning="1x1", camera_temp="-10")
+        matching = _row(
+            image_type="DARK",
+            target="Calibration pool",
+            duration="60.0",
+        )
+        matching.update(gain="100", offset="10", binning="1X1", camera_temp="-10.5")
+        mismatched = _row(
+            image_type="DARK",
+            target="Calibration pool",
+            duration="60.0",
+        )
+        mismatched.update(gain="200", offset="10", binning="1x1", camera_temp="-10")
+        rows = [light, matching, mismatched]
+
+        selected = filter_metadata_rows(plan, rows, "dark")
+        progress = plan_progress(plan, rows)["dark"]
+
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(progress[0]["acquired_count"], 1)
+        self.assertEqual(selected[0]["file_path"], matching["file_path"])
 
     def test_lights_differ_between_the_two_by_design(self):
         """The two callers intentionally disagree about light attribution."""

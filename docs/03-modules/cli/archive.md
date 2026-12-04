@@ -69,7 +69,8 @@
     quality thresholds passed — a quality-failing or degenerate light still
     counts for acquisition presence.
   - Calibration: every flat/dark/bias group is satisfiable from the shared
-    pool (flats by type+filter, darks by type+exposure ±0.05 s, bias by type),
+    pool (flats by type+filter, darks by type+exposure ±0.05 s and the
+    plan's attributed light gain/offset/binning/temperature, bias by type),
     **independent of calibration age**. Calibration is plan-level: a frame is
     in-window when inside *any* pointing's ±`calibration_window_days` window
     (union of anchors), in-window frames are preferred, and out-of-window
@@ -83,7 +84,12 @@
     create a folder from nothing).
   Calibration rows missing a usable path or an `ExposureStartUTC` stamp never
   credit. Per-pane calibration-window diagnostics remain for mosaics but do
-  not gate.
+  not gate. Dark gain, offset, and binning match exactly; temperature prefers
+  measured `CameraTemp`, falls back to `CameraTargetTemp`, and uses a `1.0 °C`
+  tolerance. Missing light-reference fields are unconstrained, and a missing
+  dark field fails closed when constrained. Camera identity is not matched.
+  The plan still specifies only dark exposure and count; the reference is
+  derived from its attributed `LIGHT` rows in `ImageMetaData.csv`.
 - Progress, selection, shipped/diverted bookkeeping, and disk classifications
   deduplicate by canonical source-file identity. Identical duplicate metadata
   keeps the first stable row; duplicates that disagree on match or attribution
@@ -135,7 +141,9 @@
   destination layout: a matching dark from another target is copied into this
   plan's `darks/` folder when it satisfies the plan, and an out-of-window
   matching dark is copied too (with `eligibility.window.calibration_expired`
-  true and a warning naming the credit). The `archive_integrity` receipt
+  true and a warning naming the credit). Dark group eligibility includes its
+  light-derived match reference, recorded additively in the manifest without
+  a version bump. The `archive_integrity` receipt
   distinguishes that verified copy from `manifest.complete`, which now means
   archive-done.
 - A committed manifest also carries additive `archive_integrity` metadata:

@@ -618,6 +618,48 @@ class AuditTest(AuditBase):
         self.assertEqual(res["orphans"][0]["frames"], 3)
         self.assertTrue(res["all_saved"])  # orphans are informational
 
+    async def test_calibration_pool_dirs_are_not_orphans(self):
+        """Reserved calibration-pool names are excluded from orphan reports."""
+        self.seed_full()
+        names = (
+            "DARK",
+            "DARK_2026-12-03",
+            "FLAT",
+            "FLAT_2026-12-03",
+            "BIAS",
+            "BIAS-2026-12-03",
+            "CAL",
+            "CAL_2026-12-03",
+            "CALIBRATION",
+            "CALIBRATION_2026-12-03",
+        )
+        for name in names:
+            directory = self.root / name / "2026-12-03" / "DARK"
+            directory.mkdir(parents=True)
+            (directory / "pool.fits").write_bytes(b"")
+
+        res = await self.audit(project_dir=str(self.proj))
+
+        self.assertEqual(res["orphans"], [])
+        self.assertTrue(res["all_saved"])
+        self.assertEqual(self.row_by(res, "light")["attributed"], 20)
+
+    async def test_lights_or_arbitrary_top_level_dir_still_orphan(self):
+        """Calibration exemptions do not hide light pools or arbitrary names."""
+        self.seed_full()
+        for name in ("LIGHT_2026-12-03", "SomeRandomFolder", "DARK2026", "DARK\n"):
+            directory = self.root / name / "2026-12-03" / "LIGHT"
+            directory.mkdir(parents=True)
+            (directory / "unclaimed.fits.fz").write_bytes(b"")
+
+        res = await self.audit(project_dir=str(self.proj))
+
+        self.assertEqual(
+            {entry["dir"] for entry in res["orphans"]},
+            {"LIGHT_2026-12-03", "SomeRandomFolder", "DARK2026", "DARK\n"},
+        )
+        self.assertTrue(res["all_saved"])
+
     async def test_frames_in_non_type_dir_still_count(self):
         # Regression: `_count_fits` used to skip any file whose parent
         # directory was not literally LIGHT/DARK/BIAS/FLAT, so frames landing

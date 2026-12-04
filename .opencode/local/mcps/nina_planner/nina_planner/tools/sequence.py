@@ -9,7 +9,12 @@ from ..models.observatory import ObservatoryEquipment
 from ..models.plan import ObservationPlan
 from ..models.profile import ObservatoryProfile
 from ..models.request import SequenceRequest
-from ..progress import group_verdict, plan_progress, plan_with_remaining
+from ..progress import (
+    group_verdict,
+    light_calibration_reference,
+    plan_progress,
+    plan_with_remaining,
+)
 from ..sequence import (
     build_sequence_many,
     target_payload_darks,
@@ -370,6 +375,19 @@ async def _load_many(requests: list[SequenceRequest]) -> str:
                 f"Unsupported mode: {request.mode} (use 'remaining' or 'full')"
             )
 
+        dark_reference = None
+        if action == "dark":
+            try:
+                dark_reference = light_calibration_reference(
+                    plan, await rows(), inventory=inventory
+                )
+            except ValueError:
+                if request.mode != "full":
+                    raise
+                # Full mode does not need metadata for its acquisition count.
+                # A missing/unreadable metadata source should not prevent it
+                # from loading with the camera's default settings.
+
         if action == "light" and "$$TARGETNAME$$" not in (
             site_profile.file_pattern or ""
         ):
@@ -391,9 +409,65 @@ async def _load_many(requests: list[SequenceRequest]) -> str:
                 variant=request.variant or "wheel",
             )
         elif action == "dark":
-            payload = target_payload_darks(
-                plan, eq, site_profile, variant=request.variant or "wheel"
+            reference = dark_reference
+            gain = (
+                reference.preferred_gain
+                if reference and not reference.is_empty()
+                else None
             )
+            offset = (
+                reference.preferred_offset
+                if reference and not reference.is_empty()
+                else None
+            )
+            binning = (
+                reference.preferred_binning[0]
+                if reference
+                and not reference.is_empty()
+                and reference.preferred_binning is not None
+                else None
+            )
+            payload = target_payload_darks(
+                plan,
+                eq,
+                site_profile,
+                variant=request.variant or "wheel",
+                gain=gain,
+                offset=offset,
+                binning=binning,
+            )
+            warnings: list[str] = []
+            if reference and not reference.is_empty():
+                if (
+                    reference.temperatures
+                    and plan.cooler.on
+                    and reference.preferred_temperature is not None
+                    and abs(
+                        reference.preferred_temperature - plan.cooler.setpoint_celsius
+                    )
+                    > reference.temperature_tolerance_c
+                ):
+                    warnings.append(
+                        "light-derived camera temperature "
+                        f"{reference.preferred_temperature:g} °C differs from "
+                        f"the cooler setpoint {plan.cooler.setpoint_celsius:g} °C "
+                        f"by more than {reference.temperature_tolerance_c:g} °C; "
+                        "the sequence still uses the plan's cooler setpoint"
+                    )
+                differing = [
+                    field
+                    for field in ("gain", "offset", "binning")
+                    if len(getattr(reference, f"{field}s")) > 1
+                ]
+                if differing:
+                    warnings.append(
+                        "plan lights use multiple distinct "
+                        f"{', '.join(differing)} values; dark acquisition uses "
+                        "the earliest light's settings. Consider splitting the "
+                        "plan if this is unintended"
+                    )
+            if warnings:
+                note += " ⚠️ " + "; ".join(warnings)
         else:  # flat — validated to carry a dawn/dusk variant
             payload = target_payload_flats(
                 plan, eq, site_profile, dusk=request.variant == "dusk"

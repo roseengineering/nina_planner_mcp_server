@@ -29,12 +29,13 @@ orphans — prunable when preserved, reported and kept otherwise.
 Claims reuse ``archive._select_frames`` verbatim — the same attribution
 ``nina-archive`` ships — so a light is claimed only by the plan whose
 ``_{plan_id}_`` token it carries, while pooled calibration (flats by
-type+filter, darks by type+exposure, bias by type, regardless of age) may be
-claimed by EVERY plan that would credit it. Those archived copies are not
-reused by ``load_sequence``, which reads only the live imaging root, so
-pooled ``DARK``/``BIAS``/``FLAT`` sources stay in that root by default to
-preserve the library for future plans. ``--purge-calibration`` together
-with ``--calibration-retention-days`` is the only path to reclaim them.
+type+filter, darks by type+exposure and the available gain/offset/binning/
+temperature settings of attributed lights, bias by type, regardless of age)
+may be claimed by EVERY plan that would credit it. Those archived copies
+are not reused by ``load_sequence``, which reads only the live imaging root, so
+preserved, released pooled ``DARK``/``BIAS``/``FLAT`` sources older than
+``--calibration-retention-days`` (365 days by default) are reclaimed by
+default. ``--no-purge-calibration`` retains the ordinary calibration library.
 
 Directories are the unit of quarantine and the verdict is an AND over every
 recorded frame in them: one held frame keeps the whole landing directory.
@@ -154,7 +155,11 @@ def _calibration_retention(
     days: int,
     junk_sources: frozenset[str] | set[str],
 ) -> tuple[str, datetime | None]:
-    """Return a calibration source's retention status and naive UTC instant."""
+    """Return retention status and naive UTC instant for one calibration row.
+
+    ``opt_in`` controls whether the age gate is active; it is enabled by
+    default, while ``--no-purge-calibration`` disables it.
+    """
     image_type = str(row.get("image_type") or row.get("frame_type") or "").upper()
     if image_type not in _CALIBRATION_TYPES:
         return "exempt", None
@@ -181,7 +186,7 @@ def _retained_calibration_sources(
     opt_in: bool,
     days: int,
 ) -> set[str]:
-    """Normalized source paths whose retention_ok(F) is False."""
+    """Normalized sources held by the calibration age gate, when enabled."""
     retained: set[str] = set()
     for row in rows:
         file_path = str(row.get("file_path") or "")
@@ -531,8 +536,9 @@ def _classify(
     held frame keeps the whole directory; ``BAD_`` reject twins never
     hold (they are garbage and ride along); a directory with no recorded
     frames is held — unrecorded files are never classified, so nothing
-    about them can be proven preserved. Ordinary pooled calibration also
-    stays live by default; only the opt-in age gate can release it.
+    about them can be proven preserved. Ordinary pooled calibration is
+    reclaimed by default once the enabled age gate expires; disabling
+    reclamation retains it.
     """
     buckets: dict[str, dict[str, list[Any]]] = {}
     outside: list[dict[str, Any]] = []
@@ -656,8 +662,8 @@ def _classify(
             frame_count = sum(type_counts.values())
             if hold_kind == "default":
                 held_reasons.append(
-                    f"pooled {types} retained — calibration library "
-                    f"({frame_count} frame(s)); pass --purge-calibration to reclaim"
+                    f"pooled {types} retained — reclamation disabled with "
+                    f"--no-purge-calibration ({frame_count} frame(s))"
                 )
             elif hold_kind == "within":
                 held_reasons.append(
@@ -1274,11 +1280,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--purge-calibration",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help=(
-            "allow pooled DARK/BIAS/FLAT sources to be pruned only when "
-            "preserved, all claimants are released, and ExposureStartUTC "
-            "meets the retention age; without this flag they are retained"
+            "Reclaim preserved ordinary pooled DARK/BIAS/FLAT sources when "
+            "every claimant is released and ExposureStartUTC is at least "
+            "--calibration-retention-days old (default: enabled; use "
+            "--no-purge-calibration to retain the calibration library)."
         ),
     )
     parser.add_argument(
@@ -1286,7 +1294,7 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=_DEFAULT_RETENTION_DAYS,
         help=(
-            "minimum age in days for --purge-calibration (default: 365), "
+            "minimum age in days for calibration reclamation (default: 365), "
             "measured from ExposureStartUTC; missing or unusable timestamps "
             "never expire"
         ),
@@ -1309,7 +1317,7 @@ async def run(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    purge_calibration = bool(getattr(args, "purge_calibration", False))
+    purge_calibration = bool(getattr(args, "purge_calibration", True))
     project_dir = (
         Path(args.project_dir).expanduser() if args.project_dir else config.PROJECT_DIR
     )

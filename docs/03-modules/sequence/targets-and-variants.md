@@ -89,19 +89,24 @@
    Compiles a plan's `dark_frames` (`bias=False`) or `bias_frames` (`bias=True`) into a 1-element list containing a `sequence_calibration` `DeepSkyObjectContainer` (`"Dark Sequence"` / `"Bias Sequence"`). Implements parked, closed-roof-safe calibration acquisition across the three light-cutting variants (`"wheel"`, `"cover"`, `"shutter"`) and enforces the compile-time sky-gate exemption assertion.
 2. **Signature, Decorators & Inputs:**
    ```python
-   def target_payload_darks(
-       plan: ObservationPlan,
-       equipment: ObservatoryEquipment,
-       profile: ObservatoryProfile,
-       bias: bool = False,
-       variant: str = "wheel",
-   ) -> list[dict[str, Any]]:
+    def target_payload_darks(
+        plan: ObservationPlan,
+        equipment: ObservatoryEquipment,
+        profile: ObservatoryProfile,
+        bias: bool = False,
+        variant: str = "wheel",
+        *,
+        gain: int | None = None,
+        offset: int | None = None,
+        binning: int | None = None,
+    ) -> list[dict[str, Any]]:
    ```
    - `plan: ObservationPlan` — Plan supplying `dark_frames` or `bias_frames`, `cooler`, `calibration_prefix()`, and `plan_token()`.
    - `equipment: ObservatoryEquipment` — Hardware state for `sequence_park_scope` and `sequence_cool_camera`.
    - `profile: ObservatoryProfile` — Profile supplying `profile.filter_position("Dark")` when `variant == "wheel"`.
-   - `bias: bool = False` — When `True`, builds `"Bias Sequence"` (`image_type="BIAS"`, `tag="bias"` from `plan.bias_frames`); when `False`, builds `"Dark Sequence"` (`image_type="DARK"`, `tag="dark"` from `plan.dark_frames`).
-   - `variant: str = "wheel"` — Light-cutting mechanism (`"wheel"`, `"cover"`, or `"shutter"`).
+    - `bias: bool = False` — When `True`, builds `"Bias Sequence"` (`image_type="BIAS"`, `tag="bias"` from `plan.bias_frames`); when `False`, builds `"Dark Sequence"` (`image_type="DARK"`, `tag="dark"` from `plan.dark_frames`).
+    - `variant: str = "wheel"` — Light-cutting mechanism (`"wheel"`, `"cover"`, or `"shutter"`).
+    - `gain`, `offset`, `binning` — Optional keyword-only camera settings passed to each exposure group's `smart_exposure`; omitted values keep camera defaults. `load_sequence(action="dark")` supplies the preferred values from the plan's earliest attributed light metadata and falls back to defaults if no light metadata is available.
    - Inner closure: `def instructions() -> list[dict[str, Any]]` (`lines 135-181`).
 3. **Outputs & Return Semantics:**
    - Returns `list[dict[str, Any]]` — Single-element list `[sequence_calibration(...)]`.
@@ -112,7 +117,7 @@
       - Line `139`: Selects `frames = plan.bias_frames if bias else plan.dark_frames` (in list order, no round-robin batching).
       - Line `143`: Sets `dark_filter = "Dark" if variant == "wheel" else None`.
       - Line `144`: Resolves `dark_position = profile.filter_position(dark_filter) if dark_filter else None`.
-      - Lines `145-162`: Builds `exposures`, wrapping each frame entry `f` in `container_sequential(name=EXPOSURE_GROUP_NAME, instructions=[smart_exposure(count=f.total_count, exposure=getattr(f, "exposure_time_seconds", 0), image_type=image_type, filter_name=dark_filter, filter_position=dark_position)])`. Note that `BiasExposurePlan` has no `exposure_time_seconds` attribute, so `getattr(..., 0)` supplies `0`.
+       - Lines `145-162`: Builds `exposures`, wrapping each frame entry `f` in `container_sequential(name=EXPOSURE_GROUP_NAME, instructions=[smart_exposure(count=f.total_count, exposure=getattr(f, "exposure_time_seconds", 0), image_type=image_type, filter_name=dark_filter, filter_position=dark_position, gain=gain, offset=offset, binning=binning)])`. Note that `BiasExposurePlan` has no `exposure_time_seconds` attribute, so `getattr(..., 0)` supplies `0`.
       - Line `163`: Builds `base = sequence_park_scope(equipment) + sequence_cool_camera(plan, equipment)`.
       - Lines `164-169`: If `variant == "cover"`, sets `built = base + [close_cover()] + exposures + [open_cover()]`; otherwise (`"wheel"` or `"shutter"`), sets `built = base + exposures`.
       - Lines `175-180`: Iterates `for needle in ("UnparkScope", "Platesolving", "StartGuiding"):` and asserts `not _contains_type(built, needle)`, pinning the dark/bias `is_safe` gate exemption invariant.
@@ -121,13 +126,13 @@
 
    ```mermaid
    flowchart TD
-       Start(["target_payload_darks(plan, equipment, profile, bias=False, variant='wheel')"]) --> CheckVar{"variant in DARK_VARIANTS?\n('wheel', 'cover', 'shutter') (line 129)"}
+        Start(["target_payload_darks(plan, equipment, profile, bias=False, variant='wheel', gain=None, offset=None, binning=None)"]) --> CheckVar{"variant in DARK_VARIANTS?\n('wheel', 'cover', 'shutter') (line 129)"}
        CheckVar -- No --> RaiseVal["raise ValueError('Unsupported dark variant...') (lines 130-133)"]
        CheckVar -- Yes --> SelectKind["image_type = 'BIAS' if bias else 'DARK' (line 136)\nframes = plan.bias_frames if bias else plan.dark_frames (line 139)"]
        SelectKind --> FilterChoice{"variant == 'wheel'? (line 143)"}
        FilterChoice -- Yes --> WheelSlot["dark_filter = 'Dark'\ndark_position = profile.filter_position('Dark') (lines 143-144)"]
-       FilterChoice -- "No ('cover' or 'shutter')" --> NoWheel["dark_filter = None\ndark_position = None (lines 143-144)"]
-       WheelSlot & NoWheel --> BuildExposures["Build exposures list (lines 145-162):\nOne 'Exposure Group' SequentialContainer per f in frames\nholding smart_exposure(count=f.total_count,\nexposure=getattr(f, 'exposure_time_seconds', 0), ...)"]
+        FilterChoice -- "No ('cover' or 'shutter')" --> NoWheel["dark_filter = None\ndark_position = None (lines 143-144)"]
+        WheelSlot & NoWheel --> BuildExposures["Build exposures list (lines 145-162):\nOne 'Exposure Group' SequentialContainer per f in frames\nholding smart_exposure(count=f.total_count,\nexposure=getattr(f, 'exposure_time_seconds', 0),\ngain, offset, binning, ...)"]
        BuildExposures --> BuildBase["base = sequence_park_scope(equipment) +\nsequence_cool_camera(plan, equipment) (line 163)"]
        BuildBase --> IsCover{"variant == 'cover'? (line 164)"}
        IsCover -- Yes --> WrapCover["built = base + [close_cover()] + exposures + [open_cover()] (line 165)"]
