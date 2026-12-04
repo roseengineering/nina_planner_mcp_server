@@ -97,8 +97,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import shutil
 import sys
+import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -122,6 +124,7 @@ from .progress import _exposure_instant
 
 _QUARANTINE_DIR = ".quarantine"
 _INDEX_NAME = "purge-index.jsonl"
+_GENERATION_MARKER = ".nina-purge-generation.json"
 _FRAME_TYPES = ("light", "dark", "bias", "flat")
 _CALIBRATION_TYPES = frozenset({"DARK", "BIAS", "FLAT"})
 _DEFAULT_RETENTION_DAYS = 365
@@ -222,6 +225,113 @@ def _tree_size(path: Path) -> tuple[int, int]:
     return files, total
 
 
+def _quarantine_generation(path: Path) -> dict[str, int] | None:
+    """Best-effort inode identity, used only for legacy records.
+
+    New records carry an explicit random token in a marker file instead; an
+    inode can be reused after deletion, so it is not a generation ID on its
+    own. Returns ``None`` when the platform reports no usable inode.
+    """
+    stat = path.stat()
+    inode = int(stat.st_ino)
+    if inode == 0:
+        return None
+    return {"device": int(stat.st_dev), "inode": inode}
+
+
+def _write_quarantine_generation(path: Path) -> dict[str, Any]:
+    """Stamp a fresh random generation token into the quarantined tree.
+
+    The marker lives inside the moved directory, so it is deleted with it and
+    a replacement directory that reuses the basename cannot inherit it. The
+    token is authoritative; device/inode are kept as diagnostics only.
+    """
+    token = uuid.uuid4().hex
+    marker = path / _GENERATION_MARKER
+    # O_EXCL fails if anything (including a symlink) already occupies the
+    # path, and O_NOFOLLOW prevents a last-instant symlink swap from being
+    # followed. Do not pre-check: the check would be racy.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(marker, flags, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps({"generation": token}))
+    generation: dict[str, Any] = {"token": token}
+    try:
+        stat = path.stat()
+    except OSError:
+        return generation
+    generation["device"] = int(stat.st_dev)
+    generation["inode"] = int(stat.st_ino)
+    return generation
+
+
+def _read_generation_token(path: Path) -> str | None:
+    """The token stored in ``path``'s marker, or ``None`` when unreadable."""
+    try:
+        marker = path / _GENERATION_MARKER
+        if marker.is_symlink():
+            return None
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    token = data.get("generation") if isinstance(data, dict) else None
+    return token if isinstance(token, str) and token else None
+
+
+def _generation_issue(path: Path, generation: Any) -> str | None:
+    """Why a recorded generation does not describe ``path``, or ``None``.
+
+    Records written before marker tokens existed may carry only device/inode;
+    those are validated best-effort. Records with no ``generation`` at all
+    keep the legacy basename behavior.
+    """
+    if not isinstance(generation, dict):
+        return "malformed quarantine record — restore and re-classify"
+    token = generation.get("token")
+    if isinstance(token, str) and token:
+        current = _read_generation_token(path)
+        if current is None:
+            return "quarantine generation marker missing — inspect before --purge"
+        if current != token:
+            return "quarantine generation changed — inspect before --purge"
+        # Token + inode together: a copied tree carries the token but not the
+        # original inode, so a replayed marker is rejected. Inode comparison
+        # is skipped when the platform reported no usable value at write time.
+        device = generation.get("device")
+        inode = generation.get("inode")
+        if (
+            isinstance(device, int)
+            and not isinstance(device, bool)
+            and isinstance(inode, int)
+            and not isinstance(inode, bool)
+            and device != 0
+            and inode != 0
+        ):
+            try:
+                stat = path.stat()
+            except OSError:
+                return "quarantine directory vanished — inspect before --purge"
+            if stat.st_dev != device or stat.st_ino != inode:
+                return "quarantine generation changed — inspect before --purge"
+        return None
+    device = generation.get("device")
+    inode = generation.get("inode")
+    if (
+        not isinstance(device, int)
+        or isinstance(device, bool)
+        or not isinstance(inode, int)
+        or isinstance(inode, bool)
+    ):
+        return "malformed quarantine record — restore and re-classify"
+    try:
+        current_inode = _quarantine_generation(path)
+    except OSError:
+        return "quarantine directory vanished — inspect before --purge"
+    if current_inode != {"device": device, "inode": inode}:
+        return "quarantine generation changed — inspect before --purge"
+    return None
+
+
 def _unrecorded_count(path: Path, recorded: int) -> int:
     """Files under ``path`` that are neither frames, rejects nor sidecars.
 
@@ -231,7 +341,11 @@ def _unrecorded_count(path: Path, recorded: int) -> int:
     """
     count = 0
     for child in path.rglob("*"):
-        if child.is_file() and child.name not in _SIDECAR_NAMES:
+        if (
+            child.is_file()
+            and child.name not in _SIDECAR_NAMES
+            and child.name != _GENERATION_MARKER
+        ):
             count += 1
     return max(count - recorded, 0)
 
@@ -516,6 +630,15 @@ def _archive_integrity_issue(folder: Path, manifest: dict[str, Any]) -> str | No
 # --------------------------------------------------------- classification
 
 
+def _directory_identity(path: Path) -> dict[str, int] | None:
+    """Best-effort ``(device, inode)`` snapshot for a classified directory."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return {"device": int(stat.st_dev), "inode": int(stat.st_ino)}
+
+
 def _classify(
     root: Path,
     rows: list[dict[str, Any]],
@@ -700,6 +823,7 @@ def _classify(
                 "dir": name,
                 "verdict": verdict,
                 "reason": reason,
+                "identity": _directory_identity(root / name),
                 "frames": len(entries["frames"]),
                 "rejects": reject_count,
                 "bytes": total_bytes,
@@ -819,19 +943,79 @@ def _quarantine(
                 file=sys.stderr,
             )
             continue
-        quarantine.mkdir(parents=True, exist_ok=True)
-        target = quarantine / name
-        suffix = 0
-        while target.exists():
-            suffix += 1
-            target = quarantine / f"{name}~{suffix}"
         try:
-            shutil.move(str(src), str(target))
-        except OSError as exc:
-            print(f"  ✗ {name}: {exc}", file=sys.stderr)
+            src_stat = src.stat()
+        except OSError:
+            print(
+                f"  ⚠ {name}: vanished before the move — skipped",
+                file=sys.stderr,
+            )
+            continue
+        expected_identity = entry.get("identity")
+        if isinstance(expected_identity, dict):
+            expected_dev = expected_identity.get("device")
+            expected_ino = expected_identity.get("inode")
+            if expected_dev != int(src_stat.st_dev) or expected_ino != int(
+                src_stat.st_ino
+            ):
+                print(
+                    f"  ✗ {name}: directory changed since classification — "
+                    "re-classify before applying",
+                    file=sys.stderr,
+                )
+                continue
+        quarantine.mkdir(parents=True, exist_ok=True)
+        target: Path | None = None
+        for suffix in range(1000):
+            candidate = (
+                quarantine / name if suffix == 0 else quarantine / f"{name}~{suffix}"
+            )
+            if candidate.exists() or candidate.is_symlink():
+                continue
+            try:
+                # os.rename is atomic and never moves src *inside* an existing
+                # directory (unlike shutil.move). On POSIX it may replace an
+                # empty candidate; a non-empty one raises ENOTEMPTY.
+                os.rename(src, candidate)
+            except OSError as exc:
+                if candidate.exists() or isinstance(exc, FileExistsError):
+                    continue
+                print(f"  ✗ {name}: {exc}", file=sys.stderr)
+                break
+            try:
+                moved_stat = candidate.stat()
+            except OSError:
+                print(
+                    f"  ✗ {name}: moved tree vanished before it could be "
+                    "recorded — kept for inspection",
+                    file=sys.stderr,
+                )
+                break
+            if not os.path.samestat(src_stat, moved_stat):
+                # The path no longer names the tree we moved. Never record it.
+                print(
+                    f"  ✗ {name}: moved tree identity changed before it could "
+                    "be recorded — kept for inspection",
+                    file=sys.stderr,
+                )
+                break
+            target = candidate
+            break
+        if target is None:
             continue
         _, total = _tree_size(target)
         unrecorded = _unrecorded_count(target, entry["frames"] + entry["rejects"])
+        try:
+            generation = _write_quarantine_generation(target)
+        except OSError as exc:
+            # The frames are already moved, but without a generation-bound
+            # record the directory is held (no record at all), never purged.
+            print(
+                f"  ✗ {name}: moved but cannot record quarantine generation "
+                f"({exc}) — it will be kept for inspection",
+                file=sys.stderr,
+            )
+            continue
         record = {
             "at": _now().isoformat(timespec="seconds"),
             "action": "quarantine",
@@ -846,6 +1030,8 @@ def _quarantine(
             "pooled_calibration_counts": entry["pooled_calibration_counts"],
             "calibration_retention": entry["calibration_retention"],
         }
+        if generation is not None:
+            record["generation"] = generation
         if any(entry["pooled_calibration_counts"].values()):
             retention = entry["calibration_retention"]
             record["retention_receipt"] = {
@@ -876,20 +1062,32 @@ def _quarantine(
 
 
 def _purge_quarantine(
-    root: Path, purgeable: set[str], skips: dict[str, str]
+    root: Path, purgeable: dict[str, str], skips: dict[str, str]
 ) -> tuple[int, int, int]:
     """Actually delete the quarantine. Returns ``(removed, skipped, failed)``.
 
-    Only children the plan-file gates released (``purgeable``) are unlinked:
-    a kept child is reported with its reason (``skips``), so a gate refusal
-    after ``--apply`` leaves the quarantine — the frames — intact. Loose
-    files have no quarantine record or gate and are always kept.
+    Only children the plan-file gates released (``purgeable``, name → expected
+    generation token) are unlinked. The token is re-read immediately before
+    ``rmtree`` so a directory swapped in after the gate check is kept, and a
+    symlinked/escaped child is refused. A kept child is reported with its
+    reason, so a refusal after ``--apply`` leaves the frames intact.
     """
     quarantine = root / _QUARANTINE_DIR
     if not quarantine.is_dir():
         print(f"nothing to purge — no quarantine at {quarantine}")
         return 0, 0, 0
+    if quarantine.is_symlink():
+        print(
+            "  ✗ quarantine directory is a symlink — refusing to purge",
+            file=sys.stderr,
+        )
+        return 0, 0, 1
     removed = files = total = skipped = failed = 0
+    try:
+        quarantine_resolved = quarantine.resolve()
+    except OSError as exc:
+        print(f"  ✗ quarantine directory is unreadable: {exc}", file=sys.stderr)
+        return 0, 0, 1
     for child in sorted(quarantine.iterdir()):
         if not child.is_dir() or child.name not in purgeable:
             skipped += 1
@@ -898,14 +1096,63 @@ def _purge_quarantine(
                 f"{skips.get(child.name, 'not released')}"
             )
             continue
+        expected = purgeable[child.name]
+        if expected and _read_generation_token(child) != expected:
+            print(
+                f"  ✗ {child.name}: quarantine generation changed during "
+                "purge — kept for inspection",
+                file=sys.stderr,
+            )
+            failed += 1
+            continue
         try:
-            if child.is_dir():
-                count, size = _tree_size(child)
-                shutil.rmtree(child)
+            tombstone: Path | None = None
+            if child.is_symlink() or child.resolve().parent != quarantine_resolved:
+                print(
+                    f"  ✗ {child.name}: quarantine path escapes its parent — kept",
+                    file=sys.stderr,
+                )
+                failed += 1
+                continue
+            before = child.stat()
+            # Atomically claim the validated path under an unguessable name,
+            # then revalidate that exact tombstone before deleting it. A swap
+            # of the original name after the gate cannot redirect rmtree.
+            tombstone = quarantine / f".purging-{uuid.uuid4().hex}"
+            os.rename(child, tombstone)
+            after = tombstone.stat()
+            if not os.path.samestat(before, after):
+                if not child.exists():
+                    os.rename(tombstone, child)
+                print(
+                    f"  ✗ {child.name}: quarantine tree changed during purge "
+                    "— kept for inspection",
+                    file=sys.stderr,
+                )
+                failed += 1
+                continue
+            if expected and _read_generation_token(tombstone) != expected:
+                if not child.exists():
+                    os.rename(tombstone, child)
+                print(
+                    f"  ✗ {child.name}: quarantine generation changed during "
+                    "purge — kept for inspection",
+                    file=sys.stderr,
+                )
+                failed += 1
+                continue
+            if tombstone.is_dir():
+                count, size = _tree_size(tombstone)
+                shutil.rmtree(tombstone)
             else:
-                count, size = 1, child.stat().st_size
-                child.unlink()
+                count, size = 1, tombstone.stat().st_size
+                tombstone.unlink()
         except OSError as exc:
+            if tombstone is not None and tombstone.exists() and not child.exists():
+                try:
+                    os.rename(tombstone, child)
+                except OSError:
+                    pass
             print(f"  ✗ {child.name}: {exc}", file=sys.stderr)
             failed += 1
             continue
@@ -942,13 +1189,16 @@ def _quarantine_gates(
 ) -> tuple[
     Path | None,
     dict[str, set[str]],
-    set[str],
+    dict[str, str],
     dict[str, str],
     set[str],
 ]:
     """Gate the quarantine against the plan-file gates before unlinking.
 
     Returns ``(quarantine, claimants, purgeable, skips, indeterminate)``.
+    ``purgeable`` maps a child name to its expected generation token (empty
+    for legacy records), so deletion can revalidate the tree it is about to
+    remove.
     ``indeterminate`` contains skipped child names whose claimant information
     cannot be trusted: missing or malformed index records, invalid retention
     receipts, or failed claimant gates. Claimants come from the ``quarantine``
@@ -965,7 +1215,7 @@ def _quarantine_gates(
     """
     quarantine = root / _QUARANTINE_DIR
     if not quarantine.is_dir():
-        return None, {}, set(), {}, set()
+        return None, {}, {}, {}, set()
     claimants: dict[str, set[str]] = {}
     quarantine_records: dict[str, dict[str, Any]] = {}
     malformed_records: set[str] = set()
@@ -1043,7 +1293,7 @@ def _quarantine_gates(
         r["plan_id"]: r["gate_reason"] for r in plan_records if not r["archive_ok"]
     }
     file_ids = {r["plan_id"] for r in plan_records}
-    purgeable: set[str] = set()
+    purgeable: dict[str, str] = {}
     skips: dict[str, str] = {}
     indeterminate: set[str] = set()
     for child in sorted(quarantine.iterdir()):
@@ -1091,6 +1341,15 @@ def _quarantine_gates(
                     )
         record = quarantine_records[child.name]
         record_indeterminate = False
+        # Bind the record to the exact moved tree when the writer recorded a
+        # generation. A reused basename (old record, new directory) must not
+        # authorize deleting the new directory's frames.
+        if "generation" in record:
+            generation_issue = _generation_issue(child, record["generation"])
+            if generation_issue:
+                record_indeterminate = True
+                if not bad:
+                    bad = generation_issue
         pooled_counts = record.get("pooled_calibration_counts")
         non_calibration = False
         if isinstance(pooled_counts, dict):
@@ -1122,7 +1381,13 @@ def _quarantine_gates(
             if claimant_indeterminate or record_indeterminate:
                 indeterminate.add(child.name)
         else:
-            purgeable.add(child.name)
+            generation = record.get("generation")
+            token: str = ""
+            if isinstance(generation, dict):
+                token_value = generation.get("token")
+                if isinstance(token_value, str):
+                    token = token_value
+            purgeable[child.name] = token
     return quarantine, claimants, purgeable, skips, indeterminate
 
 
@@ -1662,6 +1927,14 @@ async def run(args: argparse.Namespace) -> int:
                 f"⏭ plan files kept: {len(indeterminate)} quarantined "
                 "director(y|ies) have no trustworthy claimant record — "
                 "restore and re-classify before retiring plan files",
+                file=sys.stderr,
+            )
+        elif failed:
+            # A frame deletion (or its tombstone rollback) failed. Never unlink
+            # a plan file while its frames may still sit in quarantine.
+            print(
+                "⏭ plan files kept: at least one quarantined directory could "
+                "not be deleted — fix the error and re-run --purge",
                 file=sys.stderr,
             )
         else:

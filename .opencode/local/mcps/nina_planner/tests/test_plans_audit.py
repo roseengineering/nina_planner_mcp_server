@@ -904,6 +904,35 @@ class AuditTest(AuditBase):
             "ALSO: Calibration window(s) expired with deficits: bias", warning
         )
 
+    async def test_overlapping_light_groups_are_ok_not_overshot(self):
+        # Two identical 10-frame groups over one 20-frame pool are complete,
+        # not a full-mode re-shoot. `attributed` (the sum of per-group match
+        # counts) exceeds `expected`, so OVERSHOT must key off true surplus.
+        """Duplicate light groups are OK, not falsely OVERSHOT."""
+        plan = _plan(
+            light_frames=[
+                {"filter_name": "LP", "exposure_time_seconds": 60.0, "total_count": 10},
+                {"filter_name": "LP", "exposure_time_seconds": 60.0, "total_count": 10},
+            ]
+        )
+        self.seed_full(plan=plan, light_rows=20, light_files=20)
+
+        res = await self.audit(project_dir=str(self.proj))
+
+        light = next(row for row in res["rows"] if row["type"] == "light")
+        self.assertEqual(light["status"], "OK")
+        self.assertEqual(light["surplus"], 0)
+
+    async def test_single_group_extra_still_reports_overshot(self):
+        """A genuine extras pool still surfaces OVERSHOT."""
+        self.seed_full(light_rows=25, light_files=25)
+
+        res = await self.audit(project_dir=str(self.proj))
+
+        light = next(row for row in res["rows"] if row["type"] == "light")
+        self.assertEqual(light["status"], "OVERSHOT")
+        self.assertEqual(light["surplus"], 5)
+
     async def test_never_shot_plan_reported_not_audited(self):
         # Plan file loads fine but the CSV never mentions it → NOT audited
         # (no rows: expected/attributed means nothing for frames

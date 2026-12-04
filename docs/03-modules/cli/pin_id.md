@@ -147,7 +147,7 @@
    - **Atomic Crash Safety:** Because `write_text_atomic` writes to a temp file in the same directory before `os.replace`, a process kill or disk-full error during serialization never truncates the existing plan file.
 
 7. **Complexity & Risk Notes**
-   - Time and space complexity are $O(S)$ where $S$ is the byte size of the plan JSON file (SHA-256 content hashing in `_base_plan_id()` plus Pydantic serialization).
+   - Time and space complexity are $O(S)$ where $S$ is the byte size of the plan JSON file (SHA-1 content hashing in `_base_plan_id()` plus Pydantic serialization).
 
 ---
 

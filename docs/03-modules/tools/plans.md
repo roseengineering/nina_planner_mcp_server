@@ -1,13 +1,17 @@
 # Observation Plan, Progress & Capture-Audit Tools (`nina_planner/tools/plans.py`)
 
-[⬆️ Up to Atlas Index](../../README.md) · [⬆️ Tools Package](./README.md) · [⬅️ Sequence Tools (`sequence.py`)](./sequence.md) · [⬅️ Sky Tools (`sky.py`)](./sky.md) · [⬅️ Progress Engine (`progress.py`)](../core/progress.md) · [⬅️ Plan Utils (`plan_utils.py`)](../core/plan_utils.md) · [⬅️ Mosaic (`mosaic.py`)](../core/mosaic.md)
+[⬆️ Up to Atlas Index](../../README.md) · [⬆️ Tools Package](./README.md) · [⬅️ Sequence Tools (`sequence.py`)](./sequence.md) · [⬅️ Sky Tools (`sky.py`)](./sky.md) · [⬅️ Progress Engine (`progress.py`)](../core/progress-accounting.md) · [⬅️ Plan Utils (`plan_utils.py`)](../core/plan_utils.md) · [⬅️ Mosaic (`mosaic.py`)](../core/mosaic.md)
 
 ---
 
 ## 1. Module Overview
 
 - **File Path:** `.opencode/local/mcps/nina_planner/nina_planner/tools/plans.py`
-- **Line Count:** 1,238 lines (`1-1238`)
+- **Line Count:** 1,410 lines (`1-1410`)
+
+> **Snapshot note (2026-12-04):** function ranges in this file predate the
+> added `surplus` field and are approximate; use the module source and the
+> tools README for current anchors.
 - **Module Docstring (`line 1`):** `"""Plan MCP tools: write, read, audit and report observation-plan progress."""`
 - **Architectural Layer:** MCP Tool Layer & Project-Wide Capture-Audit / Plan-Management Orchestrator
 - **Purpose:** Implements six `@mcp.tool()` endpoints (`get_frame_stats`, `write_plan_file`, `get_plan_progress`, `audit_plans`, `list_plans`, `get_nina_settings`) and 15 private helpers (plus one nested closure `progress_for` inside `get_plan_progress`) that:
@@ -570,9 +574,9 @@ flowchart TD
     F -- "True" --> R4["Return 'SUSPECT_JUNK' (line 592)"]
     F -- "False" --> G{"5. is_calibration AND\nattributed >= expected AND own_rows < expected?\n(line 593)"}
     G -- "True" --> R5["Return 'POOL_CREDITED' (line 596)"]
-    G -- "False" --> H{"6. not is_calibration AND\nattributed > expected?\n(line 597)"}
-    H -- "True" --> R6["Return 'OVERSHOT' (line 598)"]
-    H -- "False" --> R7["7. Return 'OK' (line 599)"]
+    G -- "False" --> H{"6. not is_calibration AND\nsurplus > 0?\n(line 647)"}
+    H -- "True" --> R6["Return 'OVERSHOT' (line 649)"]
+    H -- "False" --> R7["7. Return 'OK' (line 653)"]
 ```
 
 1. **Line 569:** Sets `is_calibration = image_type != "light"`.
@@ -581,8 +585,8 @@ flowchart TD
 4. **Lines 589–590:** **Rule 3 (`MISSING_FILES`):** If `remaining > 0`, returns `"MISSING_FILES"`.
 5. **Lines 591–592:** **Rule 4 (`SUSPECT_JUNK`):** If `junk > 0`, returns `"SUSPECT_JUNK"` (fires when attribution is otherwise complete, e.g. junk lights counted on token).
 6. **Lines 593–596:** **Rule 5 (`POOL_CREDITED`):** If `is_calibration and attributed >= expected and own_rows < expected`, returns `"POOL_CREDITED"`.
-7. **Lines 597–598:** **Rule 6 (`OVERSHOT`):** If `not is_calibration and attributed > expected`, returns `"OVERSHOT"`.
-8. **Line 599:** **Rule 7 (`OK`):** Otherwise returns `"OK"`.
+7. **Lines 647–650:** **Rule 6 (`OVERSHOT`):** If `not is_calibration and surplus > 0`, returns `"OVERSHOT"`. `surplus` is the plan-wide unique-light excess, already excluding rows an overlapping group can claim.
+8. **Line 653:** **Rule 7 (`OK`):** Otherwise returns `"OK"`.
 
 #### 5. Side Effects & I/O
 - Pure decision function.

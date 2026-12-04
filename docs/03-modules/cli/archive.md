@@ -1,13 +1,13 @@
 # Module Specification: `nina_planner/archive.py` (`nina-archive`)
 
-[⬆️ Up to Atlas Index](../../README.md) · [⬆️ CLI Package](./README.md) · [➡️ `purge.py`](./purge.md) · [➡️ `pin_id.py`](./pin_id.md) · [🔗 `progress.py`](../core/progress.md) · [🔗 `imaging.py`](../core/imaging.md) · [🔗 `metadata.py`](../core/metadata.md) · [🔗 `plan_utils.py`](../core/plan_utils.md)
+[⬆️ Up to Atlas Index](../../README.md) · [⬆️ CLI Package](./README.md) · [➡️ `purge.py`](./purge.md) · [➡️ `pin_id.py`](./pin_id.md) · [🔗 `progress.py`](../core/progress-accounting.md) · [🔗 `imaging.py`](../core/imaging.md) · [🔗 `metadata.py`](../core/metadata.md) · [🔗 `plan_utils.py`](../core/plan_utils.md)
 
 ---
 
 ## 1. Module Overview
 
 - **File Path:** `.opencode/local/mcps/nina_planner/nina_planner/archive.py`
-- **Line Count:** 1,553 lines (`1-1553`)
+- **Line Count:** 2,070 lines (`1-2070`)
 - **Console Script Entrypoint:** `nina-archive = "nina_planner.archive:main"` (`pyproject.toml:60`)
 - **Architectural Layer:** CLI Archival Engine (`nina_planner` CLI layer; also exports shared selection/completeness helpers consumed by `nina_planner/purge.py`)
 - **Purpose & Module Docstring (`archive.py:1-75`):**
@@ -39,7 +39,7 @@
 | `_ARCHIVE_TYPES` | `101` | `tuple[str, ...]` | `("LIGHT", "FLAT", "DARK", "BIAS")` | Canonical uppercase N.I.N.A. `ImageType` names iterated during selection and copy loops. |
 | `_FOLDER_NAMES` | `106-112` | `dict[str, str]` | `{"LIGHT": "lights", "FLAT": "flats", "DARK": "darks", "BIAS": "biases", "JUNK": "junk"}` | Maps uppercase manifest `ImageType` to lowercase plural on-disk directory names required by Siril's case-sensitive preprocessing scripts. |
 | `_INDEX_NAME` | `113` | `str` | `"archive-index.jsonl"` | Filename of the append-only JSON Lines log inside `--dest`. |
-| `_MANIFEST_NAME` | `114` | `str` | `"manifest.json"` | Filename of the per-folder v2 archive manifest (also imported by `purge.py`). |
+| `_MANIFEST_NAME` | `114` | `str` | `"manifest.json"` | Filename of the per-folder v3 archive manifest (also imported by `purge.py`). |
 | `_PLAN_KEYS` | `115` | `tuple[str, ...]` | `("pointings", "light_frames", "plan_id")` | Top-level JSON keys checked by `_looks_like_plan_file` to distinguish broken observation plans from unrelated JSON files (e.g., OpenCode configs). |
 
 ### 1.4 CLI Flags & Arguments (`_build_parser`, `archive.py:842-917`)
@@ -867,7 +867,7 @@ authoritative predicate for both archiving and purging.
        and rows already gone at metadata-read time. It also compares the
        selected and copied canonical identity sets; any mismatch aborts before
        the final folder or index can be committed.
-    9. **Write `manifest.json` v2:** Writes natural eligibility separately
+    9. **Write `manifest.json` v3:** Writes natural eligibility separately
        from `archive_integrity` (`status="verified"`, distinct selected/copied
        counts, zero unverified sources), preserving the existing manifest
        version and top-level fields.
@@ -891,7 +891,7 @@ authoritative predicate for both archiving and purging.
        D -->|No| F{"copied == 0?<br/>(line 709)"}
        E --> F
        F -->|Yes| ERR["rmtree(staging)<br/>raise ArchiveError('none of the selected frames could be copied')<br/>(lines 715-718, 814)"]
-       F -->|No| G["Set counts[type]['archived'] = copied_by_type[type]<br/>copy2(plan_file, staging / 'plan.json')<br/>Assemble warnings[] &amp; write staging / 'manifest.json' (v2)<br/>(lines 722-793)"]
+       F -->|No| G["Set counts[type]['archived'] = copied_by_type[type]<br/>copy2(plan_file, staging / 'plan.json')<br/>Assemble warnings[] &amp; write staging / 'manifest.json' (v3)<br/>(lines 722-793)"]
        G --> H["_recover_replaced(final)<br/>had_previous = final.exists()<br/>If had_previous: final.rename(.replaced) (lines 798-802)"]
        H --> I["staging.rename(final) (line 804)"]
        I -->|BaseException| ROLLBACK["If had_previous: .replaced.rename(final)<br/>rmtree(staging) &amp; raise (lines 805-818)"]

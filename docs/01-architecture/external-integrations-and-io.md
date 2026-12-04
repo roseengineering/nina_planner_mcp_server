@@ -241,7 +241,7 @@ flowchart TB
         P_PROG["PROGRESS.md\n(Append-only controller log with local ISO-8601 ±HH:MM headers)"]
         P_REP["report_<YYYY-MM-DD>.md\n(End-of-night summary report)"]
         P_JSON["<target>_<intent>_<YYYYMMDDTHHMMSS>.json\n(Expanded ObservationPlan files, mode 0644)"]
-        P_ARCH[".archive/ (default --dest)\n├── archive-index.jsonl\n├── <stem>__<plan-id>/\n│   ├── plan.json\n│   ├── manifest.json (v2)\n│   ├── lights/ (frames + ImageMetaData.csv)\n│   ├── flats/  (frames + ImageMetaData.csv)\n│   ├── darks/  (frames + ImageMetaData.csv)\n│   ├── biases/ (frames + ImageMetaData.csv)\n│   └── junk/   (diverted frames + ImageMetaData.csv)\n├── .<folder>.partial/ (transient staging)\n└── .<folder>.replaced/ (transient --force swap backup)"]
+        P_ARCH[".archive/ (default --dest)\n├── archive-index.jsonl\n├── <stem>__<plan-id>/\n│   ├── plan.json\n│   ├── manifest.json (v3; v2 readable)\n│   ├── lights/ (frames + ImageMetaData.csv)\n│   ├── flats/  (frames + ImageMetaData.csv)\n│   ├── darks/  (frames + ImageMetaData.csv)\n│   ├── biases/ (frames + ImageMetaData.csv)\n│   └── junk/   (diverted frames + ImageMetaData.csv)\n├── .<folder>.partial/ (transient staging)\n└── .<folder>.replaced/ (transient --force swap backup)"]
     end
 
     subgraph Imaging["2. N.I.N.A. Imaging Root (ObservatoryProfile.local_image_save_path)"]
