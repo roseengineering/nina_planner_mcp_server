@@ -1,6 +1,6 @@
 # CLI Lifecycle Engines (`nina-archive`, `nina-purge`, `nina-pin-id`)
 
-[⬆️ Up to Atlas Index](../../README.md) · [➡️ `archive.py`](./archive.md) · [➡️ `purge.py`](./purge.md) · [➡️ `pin_id.py`](./pin_id.md) · [🔗 `progress.py`](../core/progress.md) · [🔗 `imaging.py`](../core/imaging.md) · [🔗 `plan_utils.py`](../core/plan_utils.md) · [🔗 `tools/plans.py`](../tools/plans.md)
+[⬆️ Up to Atlas Index](../../README.md) · [➡️ `archive.py`](./archive.md) · [➡️ `purge.py`](./purge.md) · [➡️ `pin_id.py`](./pin_id.md) · [🔗 `progress.py`](../core/progress-accounting.md) · [🔗 `imaging.py`](../core/imaging.md) · [🔗 `plan_utils.py`](../core/plan_utils.md) · [🔗 `tools/plans.py`](../tools/plans.md)
 
 ---
 

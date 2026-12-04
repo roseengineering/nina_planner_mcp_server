@@ -28,6 +28,7 @@ import asyncio
 import contextlib
 import io
 import json
+import os
 import shutil
 import unittest
 from datetime import UTC, datetime, timedelta
@@ -574,6 +575,78 @@ class PurgeApplyTest(PurgeBase):
         self.assertEqual(rec["unrecorded"], 0)
         self.assertGreater(rec["bytes"], 0)
         self.assertIn("plan-abc123", rec["claimants"])
+        self.assertIsInstance(rec["generation"]["token"], str)
+        self.assertEqual(len(rec["generation"]["token"]), 32)
+
+    def test_stale_record_does_not_authorize_a_reused_basename(self):
+        """A new directory with an old basename must not inherit its record."""
+        self.seed_full()
+        self.assertEqual(self.run_archive(), 0)
+        self.assertEqual(self.run_purge("--apply", *_RECLAIM_CALIBRATION)[0], 0)
+
+        # Simulate the quarantine tree being removed out of band, then a
+        # different directory reusing the same name (new inode).
+        shutil.rmtree(self.quarantine / "M31_plan-abc123_")
+        replacement = self.quarantine / "M31_plan-abc123_"
+        replacement.mkdir()
+        (replacement / "new-frame.fits").write_bytes(b"x")
+
+        code, out, err = self.run_purge("--purge")
+
+        self.assertEqual(code, 1)
+        self.assertIn("generation marker missing", out + err)
+        self.assertTrue(replacement.is_dir())
+        self.assertTrue((replacement / "new-frame.fits").exists())
+
+    def test_missing_generation_marker_holds_the_quarantined_tree(self):
+        """A recorded child whose marker vanished is never purged."""
+        self.seed_full()
+        self.assertEqual(self.run_archive(), 0)
+        self.assertEqual(self.run_purge("--apply", *_RECLAIM_CALIBRATION)[0], 0)
+
+        moved = self.quarantine / "M31_plan-abc123_"
+        (moved / ".nina-purge-generation.json").unlink()
+
+        code, out, err = self.run_purge("--purge")
+
+        self.assertEqual(code, 1)
+        self.assertIn("generation marker missing", out + err)
+        self.assertTrue(moved.is_dir())
+
+    def test_changed_generation_token_holds_the_quarantined_tree(self):
+        """A marker token that no longer matches its record is never purged."""
+        self.seed_full()
+        self.assertEqual(self.run_archive(), 0)
+        self.assertEqual(self.run_purge("--apply", *_RECLAIM_CALIBRATION)[0], 0)
+
+        moved = self.quarantine / "M31_plan-abc123_"
+        (moved / ".nina-purge-generation.json").write_text(
+            json.dumps({"generation": "not-the-recorded-token"}), encoding="utf-8"
+        )
+
+        code, out, err = self.run_purge("--purge")
+
+        self.assertEqual(code, 1)
+        self.assertIn("generation changed", out + err)
+        self.assertTrue(moved.is_dir())
+
+    def test_copied_marker_does_not_authorize_a_copied_tree(self):
+        """A copied tree carries the token but not the original inode."""
+        self.seed_full()
+        self.assertEqual(self.run_archive(), 0)
+        self.assertEqual(self.run_purge("--apply", *_RECLAIM_CALIBRATION)[0], 0)
+
+        moved = self.quarantine / "M31_plan-abc123_"
+        clone = self.quarantine / "clone"
+        shutil.copytree(moved, clone)
+        shutil.rmtree(moved)
+        clone.rename(moved)
+
+        code, out, err = self.run_purge("--purge")
+
+        self.assertEqual(code, 1)
+        self.assertIn("generation changed", out + err)
+        self.assertTrue(moved.is_dir())
 
     def test_quarantined_dir_invisible_on_next_run(self):
         """A quarantined directory is invisible to later runs (dot-dir pruned)."""
@@ -2349,7 +2422,7 @@ class PurgePlanFileTest(PurgeBase):
             code, out, err = self.run_purge("--purge", *_RECLAIM_CALIBRATION)
 
         self.assertEqual(code, 1)
-        self.assertIn("kept plan file", out)  # kept so a re-run can finish
+        self.assertIn("plan files kept", err)  # kept so a re-run can finish
         self.assertIn("re-run nina-purge --purge", err)
         self.assertTrue((self.proj / "m31.json").is_file())
         self.assertTrue((self.quarantine / "M31_plan-abc123_").is_dir())
@@ -2361,6 +2434,34 @@ class PurgePlanFileTest(PurgeBase):
         self.assertIn("removed plan file", out)
         self.assertFalse((self.proj / "m31.json").exists())
         self.assertFalse(self.quarantine.exists())
+
+    def test_tombstone_rollback_failure_keeps_plan_file(self):
+        """If deletion and rollback both fail, the plan file is not swept."""
+        self.seed_full()
+        self.assertEqual(self.run_archive(), 0)
+        self.assertEqual(self.run_purge("--apply", *_RECLAIM_CALIBRATION)[0], 0)
+
+        real_rename = os.rename
+        calls = {"n": 0}
+
+        def _flaky_rename(src, dst, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return real_rename(src, dst, *args, **kwargs)
+            raise OSError("rollback denied")
+
+        def _boom(path, *args, **kwargs):
+            raise OSError("disk said no")
+
+        with (
+            mock.patch.object(purge_mod.shutil, "rmtree", side_effect=_boom),
+            mock.patch.object(purge_mod.os, "rename", side_effect=_flaky_rename),
+        ):
+            code, _out, err = self.run_purge("--purge", *_RECLAIM_CALIBRATION)
+
+        self.assertEqual(code, 1)
+        self.assertIn("plan files kept", err)
+        self.assertTrue((self.proj / "m31.json").is_file())
 
     def test_plan_file_removal_failure_fails_the_run(self):
         # The frames are gone and the gates passed, but the original JSON
@@ -2889,6 +2990,26 @@ class PurgeDetailTest(PurgeBase):
         self.assertEqual(moved, [])
         self.assertIn("vanished before the move", err.getvalue())
 
+    def test_quarantine_refuses_a_directory_changed_since_classification(self):
+        """A path swapped after classification is never bound to the old entry."""
+        (self.root / "tok").mkdir()
+        entry = {
+            "dir": "tok",
+            "frames": 1,
+            "rejects": 0,
+            "plan_ids": set(),
+            "image_type_counts": {},
+            "pooled_calibration_counts": {},
+            "calibration_retention": {},
+            "identity": {"device": 0, "inode": 0},
+        }
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            moved = purge_mod._quarantine(self.root, [entry], retained=set())
+        self.assertEqual(moved, [])
+        self.assertIn("changed since classification", err.getvalue())
+        self.assertTrue((self.root / "tok").is_dir())
+
     def test_quarantine_reports_a_failed_move(self):
         """A failed move is reported to stderr and nothing is moved."""
         (self.root / "tok").mkdir()
@@ -2904,7 +3025,7 @@ class PurgeDetailTest(PurgeBase):
         err = io.StringIO()
         with (
             mock.patch(
-                "nina_planner.purge.shutil.move",
+                "nina_planner.purge.os.rename",
                 side_effect=OSError("permission denied"),
             ),
             contextlib.redirect_stderr(err),
@@ -2952,6 +3073,22 @@ class PurgeDetailTest(PurgeBase):
         self.assertTrue(stray.is_file())
         self.assertIn("kept in quarantine", out.getvalue())
         self.assertIn("loose file in quarantine — inspect manually", out.getvalue())
+
+    def test_purge_quarantine_revalidates_generation_token(self):
+        """The delete step rechecks the marker, not just the earlier gate."""
+        child = self.quarantine / "tok"
+        child.mkdir(parents=True)
+        (child / ".nina-purge-generation.json").write_text(
+            json.dumps({"generation": "actual"}), encoding="utf-8"
+        )
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            removed, skipped, failed = purge_mod._purge_quarantine(
+                self.root, {"tok": "expected"}, {}
+            )
+        self.assertEqual((removed, skipped, failed), (0, 0, 1))
+        self.assertTrue(child.is_dir())
+        self.assertIn("generation changed during purge", err.getvalue())
 
     def test_loose_file_in_quarantine_is_kept(self):
         """A loose quarantine file survives the public --purge CLI path."""

@@ -1,6 +1,6 @@
 # Observation Plan Schema & Frame Attribution (`nina_planner/models/plan.py`)
 
-[⬆️ Up to Models Package](./README.md) · [⬅️ Strict & Request Models](./strict-and-request.md) · [➡️ Pointing & Frame Models](./pointing-and-frame.md) · [🔗 `plan_utils.py`](../core/plan_utils.md) · [🔗 `progress.py`](../core/progress.md) · [🔗 `tools/plans.py`](../tools/plans.md)
+[⬆️ Up to Models Package](./README.md) · [⬅️ Strict & Request Models](./strict-and-request.md) · [➡️ Pointing & Frame Models](./pointing-and-frame.md) · [🔗 `plan_utils.py`](../core/plan_utils.md) · [🔗 `progress.py`](../core/progress-accounting.md) · [🔗 `tools/plans.py`](../tools/plans.md)
 
 ---
 

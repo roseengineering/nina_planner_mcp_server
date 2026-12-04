@@ -192,7 +192,7 @@ flowchart TD
 
 #### 5. Side Effects & I/O
 - 1 HTTP GET to `/equipment/info` (`line 97`).
-- Up to 11 sequential HTTP GETs to `/equipment/<device>/connect` (`line 134`) if configured devices are currently disconnected.
+- Up to 11 concurrent HTTP GETs to `/equipment/<device>/connect` (90-second budget each) if configured devices are currently disconnected.
 
 #### 6. Error Handling & Edge Cases
 - **Auto-Connect Gate (`lines 129-141`):** Connecting hardware is asynchronous inside N.I.N.A./ASCOM drivers, so `/equipment/info` fetched *before* `/connect` still carries stale disconnected telemetry. Raising `RuntimeError("Equipment connecting: ...")` forces the caller/agent to wait a few seconds and re-query once the drivers have initialized.

@@ -187,12 +187,15 @@ def plan_mosaic(
             north = dx * math.sin(pa) + dy * math.cos(pa)
 
             ra, dec = _spherical_offset(ra0, dec0, east, north)
+            # Normalize after rounding: 359.9999° must become 0.0°, not 360.0°,
+            # because Pointing constrains the field to [0, 360).
+            pa_out = round(pa_deg, 3) % 360.0
             pointings.append(
                 Pointing(
                     label=f"r{r + 1}_c{c + 1}",
                     ra_hours=round(math.degrees(ra) / 15.0, 6) % 24.0,
                     dec_deg=round(math.degrees(dec), 6),
-                    position_angle_deg=round(pa_deg % 360.0, 3),
+                    position_angle_deg=pa_out,
                     row=r + 1,
                     column=c + 1,
                 )

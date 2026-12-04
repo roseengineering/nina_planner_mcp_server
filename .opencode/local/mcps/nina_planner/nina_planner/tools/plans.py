@@ -482,6 +482,7 @@ def _plan_type_totals(
         "expected": sum(int(g.get("total_count", 0)) for g in groups),
         "attributed": sum(int(g.get("acquired_count", 0)) for g in groups),
         "remaining": sum(int(g.get("remaining_count", 0)) for g in groups),
+        "surplus": sum(int(g.get("surplus_count", 0)) for g in groups),
         "window_open": groups[0].get("window_open") if groups else None,
         "window_end": groups[0].get("window_end") if groups else None,
     }
@@ -604,6 +605,7 @@ def _status_for(
     own_rows: int,
     attributed: int,
     remaining: int,
+    surplus: int,
     window_open: bool | None,
     junk: int,
 ) -> str:
@@ -649,8 +651,11 @@ def _status_for(
         # Enough frames exist plan-wide, but this plan's own recorded frames
         # fall short — shot under a different plan's token.
         return "POOL_CREDITED"
-    if not is_calibration and attributed > expected:
-        return "OVERSHOT"  # full-mode re-acquisition extras; harmless
+    if not is_calibration and surplus > 0:
+        # True plan-wide extras only: ``surplus`` already excludes rows an
+        # overlapping group can still claim, so duplicate light groups with
+        # a shared pool cannot masquerade as a full-mode re-shoot.
+        return "OVERSHOT"
     return "OK"
 
 
@@ -662,6 +667,7 @@ def _audit_row(
     own_rows: int,
     attributed: int,
     remaining: int,
+    surplus: int,
     window_open: bool | None,
     window_end: str | None,
     junk: int,
@@ -674,6 +680,7 @@ def _audit_row(
         own_rows=own_rows,
         attributed=attributed,
         remaining=remaining,
+        surplus=surplus,
         window_open=window_open,
         junk=junk,
     )
@@ -707,6 +714,7 @@ def _audit_row(
         # N.I.N.A.'s BAD_ rejects: the CSV row names the pre-rename file, so
         # a rejected frame never reaches `attributed`; `bad` names the cause.
         row["bad"] = bad
+        row["surplus"] = surplus
     if image_type != "light":
         row["window_open"] = window_open
         row["window_end"] = window_end
@@ -1151,6 +1159,7 @@ async def audit_plans(
                 own_rows=0,
                 attributed=totals["attributed"],
                 remaining=totals["remaining"],
+                surplus=totals["surplus"],
                 window_open=totals["window_open"],
                 window_end=totals["window_end"],
                 junk=junk,
@@ -1204,6 +1213,7 @@ async def audit_plans(
                     own_rows=own_rows,
                     attributed=totals["attributed"],
                     remaining=totals["remaining"],
+                    surplus=totals["surplus"],
                     window_open=totals["window_open"],
                     window_end=totals["window_end"],
                     junk=junk,
