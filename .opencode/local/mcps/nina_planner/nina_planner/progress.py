@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -57,6 +58,44 @@ _LOG = logging.getLogger(__name__)
 # int() so a malformed huge Decimal can never allocate an enormous integer.
 _MAX_METADATA_INT = 2**31 - 1
 
+_DARK_TEMP_TOLERANCE_ENV = "NINA_DARK_TEMP_TOLERANCE_C"
+_DEFAULT_DARK_TEMP_TOLERANCE_C = 1.0
+
+
+def _dark_temperature_tolerance_c() -> float:
+    """Dark-matching temperature tolerance, overridable from the environment.
+
+    ``NINA_DARK_TEMP_TOLERANCE_C`` sets how far a dark frame's sensor
+    temperature may sit from the plan's light reference. A blank, unparseable
+    or negative value warns and falls back to the 1.0 °C default instead of
+    crashing the server at import time.
+    """
+    raw = os.environ.get(_DARK_TEMP_TOLERANCE_ENV, "").strip()
+    if not raw:
+        return _DEFAULT_DARK_TEMP_TOLERANCE_C
+    try:
+        value = float(raw)
+    except ValueError:
+        _LOG.warning(
+            "%s=%r is not a number; using %.1f °C",
+            _DARK_TEMP_TOLERANCE_ENV,
+            raw,
+            _DEFAULT_DARK_TEMP_TOLERANCE_C,
+        )
+        return _DEFAULT_DARK_TEMP_TOLERANCE_C
+    if not math.isfinite(value) or value < 0:
+        _LOG.warning(
+            "%s=%r must be a finite, non-negative number; using %.1f °C",
+            _DARK_TEMP_TOLERANCE_ENV,
+            raw,
+            _DEFAULT_DARK_TEMP_TOLERANCE_C,
+        )
+        return _DEFAULT_DARK_TEMP_TOLERANCE_C
+    return value
+
+
+DARK_TEMPERATURE_TOLERANCE_C = _dark_temperature_tolerance_c()
+
 
 @dataclass(frozen=True)
 class LightCalibrationReference:
@@ -66,7 +105,7 @@ class LightCalibrationReference:
     offsets: frozenset[int] = frozenset()
     binnings: frozenset[tuple[int, int]] = frozenset()
     temperatures: frozenset[float] = frozenset()
-    temperature_tolerance_c: float = 1.0
+    temperature_tolerance_c: float = DARK_TEMPERATURE_TOLERANCE_C
 
     # Preferred acquisition values, taken from the earliest attributed
     # light row that carries each value.
