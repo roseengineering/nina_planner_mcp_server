@@ -1,5 +1,6 @@
 """Tests for plan progress: attribution, filtering, windows, and verdicts."""
 
+import os
 import unittest
 from datetime import UTC, datetime, timedelta
 
@@ -856,6 +857,51 @@ class LightCalibrationReferenceTest(unittest.TestCase):
         reference = light_calibration_reference(_plan(), [light])
         self.assertFalse(reference.gains)
         self.assertFalse(reference.offsets)
+
+
+class DarkTemperatureToleranceEnvTest(unittest.TestCase):
+    """The dark temperature tolerance is overridable via the environment."""
+
+    def _tolerance(self, value: str | None) -> float:
+        from unittest.mock import patch
+
+        from nina_planner.progress import (
+            _DARK_TEMP_TOLERANCE_ENV,
+            _dark_temperature_tolerance_c,
+        )
+
+        env = {} if value is None else {_DARK_TEMP_TOLERANCE_ENV: value}
+        with patch.dict(os.environ, env, clear=False):
+            if value is None:
+                os.environ.pop(_DARK_TEMP_TOLERANCE_ENV, None)
+            return _dark_temperature_tolerance_c()
+
+    def test_defaults_to_one_degree_when_unset(self):
+        """No environment entry keeps the historical 1.0 °C tolerance."""
+        self.assertEqual(self._tolerance(None), 1.0)
+
+    def test_reads_override(self):
+        """NINA_DARK_TEMP_TOLERANCE_C widens the window to the given value."""
+        self.assertEqual(self._tolerance("2"), 2.0)
+        self.assertEqual(self._tolerance(" 2.5 "), 2.5)
+
+    def test_invalid_values_fall_back_instead_of_raising(self):
+        """Malformed or negative values warn and keep the default."""
+        for value in ("", "warm", "nan", "inf", "-1"):
+            with self.subTest(value=value):
+                self.assertEqual(self._tolerance(value), 1.0)
+
+    def test_reference_uses_the_configured_tolerance(self):
+        """The dataclass default carries the configured value, not a literal."""
+        from nina_planner.progress import (
+            DARK_TEMPERATURE_TOLERANCE_C,
+            LightCalibrationReference,
+        )
+
+        self.assertEqual(
+            LightCalibrationReference().temperature_tolerance_c,
+            DARK_TEMPERATURE_TOLERANCE_C,
+        )
 
 
 class QualityFilterTest(unittest.TestCase):

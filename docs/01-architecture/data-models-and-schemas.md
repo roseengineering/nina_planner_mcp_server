@@ -286,7 +286,7 @@ classDiagram
     SequenceRequest ..> ObservationPlan : references via plan path
 ```
 
-Dark matching derives its reference from the plan's attributed `LIGHT` rows in `ImageMetaData.csv`, without changing `DarkExposurePlan` or plan IDs. Gain, offset, and binning match exactly; temperature prefers measured `CameraTemp`, falls back to `CameraTargetTemp`, and uses a `1.0 °C` tolerance. Missing light-reference fields are unconstrained; a missing dark field fails closed when constrained. Camera identity is not matched. For acquisition, `load_sequence(action="dark")` uses the earliest attributed light's available gain/offset/binning, falling back to camera defaults (`-1`, `-1`, `1x1`) when no light metadata is available.
+Dark matching derives its reference from the plan's attributed `LIGHT` rows in `ImageMetaData.csv`, without changing `DarkExposurePlan` or plan IDs. Gain, offset, and binning match exactly; temperature prefers measured `CameraTemp`, falls back to `CameraTargetTemp`, and uses a `1.0 °C` tolerance by default (`NINA_DARK_TEMP_TOLERANCE_C` overrides it). Missing light-reference fields are unconstrained; a missing dark field fails closed when constrained. Camera identity is not matched. For acquisition, `load_sequence(action="dark")` uses the earliest attributed light's available gain/offset/binning, falling back to camera defaults (`-1`, `-1`, `1x1`) when no light metadata is available.
 
 ---
 

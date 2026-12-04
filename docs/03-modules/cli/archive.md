@@ -86,8 +86,9 @@
   credit. Per-pane calibration-window diagnostics remain for mosaics but do
   not gate. Dark gain, offset, and binning match exactly; temperature prefers
   measured `CameraTemp`, falls back to `CameraTargetTemp`, and uses a `1.0 °C`
-  tolerance. Missing light-reference fields are unconstrained, and a missing
-  dark field fails closed when constrained. Camera identity is not matched.
+  tolerance by default (`NINA_DARK_TEMP_TOLERANCE_C` overrides it). Missing
+  light-reference fields are unconstrained, and a missing dark field fails
+  closed when constrained. Camera identity is not matched.
   The plan still specifies only dark exposure and count; the reference is
   derived from its attributed `LIGHT` rows in `ImageMetaData.csv`.
 - Progress, selection, shipped/diverted bookkeeping, and disk classifications
