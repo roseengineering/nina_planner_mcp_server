@@ -7,7 +7,7 @@
 ## 1. Module Overview
 
 - **File Path:** `.opencode/local/mcps/nina_planner/nina_planner/purge.py`
-- **Line Count:** 1,682 lines (`1-1682`)
+- **Line Count:** 2,016 lines (`1-2016`)
 - **Console Script Entrypoint:** `nina-purge = "nina_planner.purge:main"` (`pyproject.toml:62`)
 - **Architectural Layer:** CLI Retirement & Quarantine Engine (`nina_planner` CLI layer)
 - **Purpose & Module Docstring (`purge.py:1-90`):**
@@ -21,10 +21,12 @@ Completes the observation-plan storage lifecycle by retiring archived frames and
   $$\text{prunable}(F) \iff \text{preserved}(F) \land \left(\forall P \in \text{claims}(F),\ \text{released}(P)\right) \land \text{retention\_ok}(F)$$
    where $\text{preserved}(F)$ means $F$'s source path appears in at least one committed `<dest>/*/manifest.json` (`files[].source`, including `junk/` frames), and $\text{released}(P)$ requires that plan $P$'s archive folder passes all 3 plan-file gates **and** either $P$ still reads archive-done on live rows now (`completion.plan_done`, age-independent: every light group satisfied and every calibration group satisfiable from the shared pool regardless of window age) or its `manifest.json` carries the explicit `--all` waiver (`"complete": false`). Dark groups are matched by type and exposure plus gain, offset, binning, and temperature derived from their plan's attributed light metadata: gain/offset/binning match exactly, and temperature uses measured `CameraTemp` only with the unchanged `1.0 °C` tolerance by default (`NINA_DARK_TEMP_TOLERANCE_C` overrides it). `CameraTargetTemp` is recorded but never used for matching or the setpoint warning. Missing reference fields are unconstrained; missing dark fields fail closed when constrained. Camera identity is not matched. Flats still require FLAT type, a usable `file_path`, exact filter, and the applicable calibration window. Flat exposure, gain, offset, and binning remain ignored. This does not change `completion.plan_done`'s age-independent archive gate. `retention_ok(F)` is always true for non-calibration frames; a calibration source is age-exempt as `JUNK` only when a verified `archive_integrity` receipt records it as `JUNK` and no accepted manifest also lists it as ordinary calibration. Ordinary `DARK/BIAS/FLAT` reclamation is enabled by default and requires an age-qualified `ExposureStartUTC`; `--no-purge-calibration` opts out, while the existing `--purge-calibration` flag remains accepted. For new manifests that include `archive_integrity`, purge verifies the receipt counts, unique source identities, archived relative paths, and recorded byte sizes before using any source path as preserved. New archives write manifest v3; legacy v2 manifests remain readable. Top-level directories are the unit of quarantine: a directory is `PRUNE` only if **every** recorded frame inside it is prunable (an `AND` verdict; `BAD_` reject twins ride along and never block, while directories with zero recorded frames are held).
 
+**Generation trust model.** Each moved tree is stamped with a random `.nina-purge-generation.json` marker, and the record carries that token; deletion re-validates it immediately before `rmtree`. This is designed to stop *accidental* basename reuse and stale records across interrupted runs. The marker and `purge-index.jsonl` are not an authentication boundary: a local writer who can modify `.quarantine/` can copy or forge a marker, and such access already permits direct deletion. Run `nina-purge` only on a filesystem/account you trust, and keep `.quarantine/` out of shared or untrusted paths. Legacy records without a token fall back to device/inode (or basename if neither exists) and should be inspected manually before `--purge`.
+
 ### 1.1 Inbound Callers
-- **CLI Entrypoint:** Invoked as `nina-purge` (`pyproject.toml:62`) or `python -m nina_planner.purge` (`purge.py:1681-1682`).
+- **CLI Entrypoint:** Invoked as `nina-purge` (`pyproject.toml:62`) or `python -m nina_planner.purge` (`purge.py:1922-1933`).
 - **Agent Skills:** Invoked by `.agents/skills/archive-lifecycle/` (run via `uv run --project .opencode/local/mcps/nina_planner`).
-- **Automated Test Suite:** `.opencode/local/mcps/nina_planner/tests/test_purge.py` (3,013 lines, 14 test classes).
+- **Automated Test Suite:** `.opencode/local/mcps/nina_planner/tests/test_purge.py` (3342 lines, 14 test classes).
 
 ### 1.2 Outbound Imports
 - **Python Standard Library (`purge.py:92-102`):**
@@ -559,11 +561,11 @@ Completes the observation-plan storage lifecycle by retiring archived frames and
    - **Collision Suffixing (`~1`, `~2`):** If a directory with the same name is quarantined twice across separate sessions before `--purge` is run, the `~<N>` suffix preserves both directories, and `_quarantine_gates` matches `Path(str(record["quarantine"])).name` (`purge.py:912-1067`) so `name~1` is properly tracked in `purge-index.jsonl`.
 
 7. **Complexity & Risk Notes**
-   - `shutil.move` within the same filesystem (`root` to `root/.quarantine`) is an $O(1)$ atomic `os.rename` syscall per directory, followed by $O(F)$ stat walk in `_tree_size` and `_unrecorded_count`.
+   - `os.rename` within the same filesystem (`root` to `root/.quarantine`) is an O(1) atomic rename per directory, verified with `os.path.samestat` against the pre-move source. It is followed by an O(F) stat walk in `_tree_size` and `_unrecorded_count`, and the moved tree is stamped with a random generation marker before its index record is appended.
 
 ---
 
-### 3.13 `_purge_quarantine` (`purge.py:853-909`)
+### 3.13 `_purge_quarantine` (`purge.py:1022-1108`)
 
 1. **Purpose & Architectural Role**
    Executes the frame-deletion step of `--purge`: iterates through `<root>/.quarantine/`, permanently unlinks only the subdirectories present in `purgeable` (plus any loose files), skips and reports any directory held back by `_quarantine_gates`, logs a `"purge"` summary record to `purge-index.jsonl`, and removes the `.quarantine` directory itself if empty.
@@ -571,29 +573,25 @@ Completes the observation-plan storage lifecycle by retiring archived frames and
 2. **Signature, Decorators & Inputs**
    ```python
    def _purge_quarantine(
-       root: Path, purgeable: set[str], skips: dict[str, str]
+       root: Path, purgeable: dict[str, str], skips: dict[str, str]
    ) -> tuple[int, int, int]:
    ```
    - **Decorators:** None.
    - **Parameters:**
      - `root: Path` — N.I.N.A. imaging root.
-     - `purgeable: set[str]` — Child names inside `.quarantine/` cleared for deletion by `_quarantine_gates`.
+     - `purgeable: dict[str, str]` — Child names inside `.quarantine/` cleared for deletion by `_quarantine_gates`, mapped to their expected generation token (empty for legacy records).
      - `skips: dict[str, str]` — Mapping from held child name to its gate refusal reason from `_quarantine_gates`.
 
 3. **Outputs & Return Semantics**
    - **Returns:** `tuple[int, int, int]` — `(removed, skipped, failed)` counts of top-level items inside `.quarantine/`.
 
 4. **Step-by-Step Internal Logic**
-   1. **Lines 863-866:** Sets `quarantine = root / _QUARANTINE_DIR`. If `not quarantine.is_dir():`, prints `nothing to purge — no quarantine at {quarantine}` and returns `0, 0, 0`.
+   1. **Lines 863-866:** Sets `quarantine = root / _QUARANTINE_DIR`. If `not quarantine.is_dir():`, prints `nothing to purge — no quarantine at {quarantine}` and returns `0, 0, 0`. A symlinked quarantine root is refused.
    2. **Lines 867-875:** Initializes `removed = files = total = skipped = failed = 0`. Iterates `for child in sorted(quarantine.iterdir()):`. If `child.is_dir() and child.name not in purgeable:`, increments `skipped += 1`, prints `⏭ {child.name}: kept in quarantine — {skips.get(child.name, 'not released')}`, and continues.
-   3. **Lines 876-889:** Inside `try:`:
-      - If `child.is_dir():`, measures `count, size = _tree_size(child)` and deletes `shutil.rmtree(child)`.
-      - Else (loose file): measures `count, size = 1, child.stat().st_size` and deletes `child.unlink()`.
-      - On `OSError as exc:`, prints `✗ {child.name}: {exc}` to `stderr`, increments `failed += 1`, and continues.
-      - Increments `removed += 1`, `files += count`, `total += size`.
+   3. **Lines 876-889:** Re-reads the generation marker and requires the expected token; refuses a symlinked child or one whose resolved parent is not the quarantine root. It then atomically renames the validated child to an unguessable `.purging-<uuid>` tombstone, re-verifies `os.path.samestat` and the token on that tombstone, and only then calls `shutil.rmtree(tombstone)` (loose files use `unlink`). On `OSError`, it attempts to rename the tombstone back to the original name, prints `✗ {child.name}: {exc}` to `stderr`, increments `failed += 1`, and continues.
    4. **Lines 890-904:** If `removed > 0:`, appends `{"at": ..., "action": "purge", "removed": removed, "files": files, "bytes": total}` to `purge-index.jsonl` and prints `🗑 purged {removed} quarantined item(s), {files} files, {_human_bytes(total)} freed`.
    5. **Lines 905-908:** Attempts `quarantine.rmdir()` to remove the container if now empty, ignoring `OSError` (when kept/failed items remain).
-   6. **Line 909:** Returns `removed, skipped, failed`.
+   6. **Line 909:** Returns `removed, skipped, failed`. A non-zero `failed` also makes `run` skip the plan-file sweep, so a plan is never unlinked while its frames may remain in quarantine.
 
 5. **Side Effects & I/O**
    - **Permanent Deletion:** Calls `shutil.rmtree` / `Path.unlink` on purgeable items under `<root>/.quarantine/` and `quarantine.rmdir()`.
@@ -619,7 +617,9 @@ Completes the observation-plan storage lifecycle by retiring archived frames and
        plan_records: list[dict[str, Any]],
        by_plan: dict[str, dict[str, Any]],
        plan_names: dict[str, str],
-   ) -> tuple[Path | None, dict[str, set[str]], set[str], dict[str, str]]:
+   ) -> tuple[
+       Path | None, dict[str, set[str]], dict[str, str], dict[str, str], set[str]
+   ]:
    ```
    - **Decorators:** None.
    - **Parameters:**
@@ -629,11 +629,12 @@ Completes the observation-plan storage lifecycle by retiring archived frames and
      - `plan_names: dict[str, str]` — Mapping from `plan_id` to `plan_file.name`.
 
 3. **Outputs & Return Semantics**
-   - **Returns:** `tuple[Path | None, dict[str, set[str]], set[str], dict[str, str]]` — `(quarantine, claimants, purgeable, skips)` where:
+   - **Returns:** `tuple[Path | None, dict[str, set[str]], dict[str, str], dict[str, str], set[str]]` — `(quarantine, claimants, purgeable, skips, indeterminate)` where:
      - `quarantine: Path | None` is `root / _QUARANTINE_DIR` if it exists as a directory, else `None`.
      - `claimants: dict[str, set[str]]` maps quarantined child folder name (e.g., `"2026-10-02"` or `"2026-10-02~1"`) to its claiming `plan_id` set from `purge-index.jsonl`.
-     - `purgeable: set[str]` is the set of child names inside `.quarantine/` safe to delete.
+     - `purgeable: dict[str, str]` maps child names inside `.quarantine/` safe to delete to their expected generation token (empty for legacy records).
      - `skips: dict[str, str]` maps held child names to their refusal reason string.
+     - `indeterminate: set[str]` names children whose claimant information could not be trusted.
 
 4. **Step-by-Step Internal Logic**
    1. **Lines 941-943:** Checks `quarantine = root / _QUARANTINE_DIR`; if `not quarantine.is_dir():`, returns `None, {}, set(), {}`.
@@ -860,7 +861,7 @@ Completes the observation-plan storage lifecycle by retiring archived frames and
 ### 3.18 `main` (`purge.py:1671-1678`)
 
 1. **Purpose & Architectural Role**
-   Synchronous CLI entrypoint registered as `nina-purge` in `pyproject.toml:62` and invoked by `if __name__ == "__main__":` (`purge.py:1681-1682`).
+   Synchronous CLI entrypoint registered as `nina-purge` in `pyproject.toml:62` and invoked by `if __name__ == "__main__":` (`purge.py:1922-1933`).
 
 2. **Signature, Decorators & Inputs**
    ```python

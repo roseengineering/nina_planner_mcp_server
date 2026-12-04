@@ -1,6 +1,6 @@
 # Execution Flow: Progress Tracking, Whole-Project Capture Audit & Live Frame Telemetry
 
-[⬆️ Up to Atlas Index](../README.md) · [⬅️ Entrypoints & Lifecycle](./entrypoints-and-lifecycle.md) · [⬅️ Async, State & Error Model](./async-state-and-error-model.md) · **Related Module Specs:** [`tools/plans.py`](../03-modules/tools/plans.md) · [`core/progress.py`](../03-modules/core/progress.md) · [`core/metadata.py`](../03-modules/core/metadata.md) · [`core/imaging.py`](../03-modules/core/imaging.md) · [`core/plan_utils.py`](../03-modules/core/plan_utils.md) · [`core/nina_utils.py`](../03-modules/core/nina_utils.md) · [`models/pointing-and-frame.md`](../03-modules/models/pointing-and-frame.md) · [`models/plan.md`](../03-modules/models/plan.md) · [`tools/equipment.py`](../03-modules/tools/equipment.md) · [`core/client.py`](../03-modules/core/client.md)
+[⬆️ Up to Atlas Index](../README.md) · [⬅️ Entrypoints & Lifecycle](./entrypoints-and-lifecycle.md) · [⬅️ Async, State & Error Model](./async-state-and-error-model.md) · **Related Module Specs:** [`tools/plans.py`](../03-modules/tools/plans.md) · [`core/progress.py`](../03-modules/core/progress-accounting.md) · [`core/metadata.py`](../03-modules/core/metadata.md) · [`core/imaging.py`](../03-modules/core/imaging.md) · [`core/plan_utils.py`](../03-modules/core/plan_utils.md) · [`core/nina_utils.py`](../03-modules/core/nina_utils.md) · [`models/pointing-and-frame.md`](../03-modules/models/pointing-and-frame.md) · [`models/plan.md`](../03-modules/models/plan.md) · [`tools/equipment.py`](../03-modules/tools/equipment.md) · [`core/client.py`](../03-modules/core/client.md)
 
 ---
 
@@ -248,7 +248,7 @@ flowchart TD
 
     MatchedPool --> Claim["First-Fit Unique-Identity Pool Claiming:\nDeduplicate matching rows by canonical source path\nacquired = number of unique matches\nRemove up to total_count claimed identities from unclaimed"]
 
-    Claim --> Counts["Compute Group Counts (progress.py:864-887):\ndeficit_count = max(total_count - acquired, 0)\n• If LIGHT: remaining_count = deficit_count; surplus_count = max(acquired - total_count, 0)\n• If CALIBRATION: attach window_open & window_end;\n  remaining_count = 0 if not window_open else deficit_count"]
+    Claim --> Counts["Compute Group Counts (progress.py:1214-1240):\ndeficit_count = max(total_count - acquired, 0)\n• If LIGHT: remaining_count = deficit_count;\n  surplus_count = plan-wide unique light matches\n  beyond the SUM of light group totals\n• If CALIBRATION: attach window_open & window_end;\n  remaining_count = 0 if not window_open else deficit_count"]
 
     Counts --> VerdictGate{"group_verdict(item)\n(progress.py:899-925)"}
     VerdictGate -- "acquired_count >= total_count" --> VComp["'complete'"]
@@ -326,7 +326,7 @@ Calibration ownership is diagnostic only. `classify_plan_token(path, plan_id, po
   $$\text{\texttt{"expired\_with\_deficit"}} \succ \text{\texttt{"incomplete"}} \succ \text{\texttt{"complete"}}$$
   and returns `{"status": status, "complete": status == "complete", "expired_with_deficit": status == "expired_with_deficit"}`.
 - **`overshot` & `expired_with_deficit` Warnings (`tools/plans.py:267-309`):**
-  - Each light group carries `"surplus_count": max(acquired - total, 0)` (`progress.py:880`). In `get_plan_progress`, if the sum of light `surplus_count` across all pointings is `> 0` (`plans.py:267-272`), `res["overshot"] = True` and `res["warning"]` warns that cumulative frames exceed `total_count` (e.g., after a `mode="full"` re-shoot or multi-night run) so `complete: true` only proves frames exist, not that the latest run delivered (`lines 273-282`).
+  - Light groups carry `"surplus_count"` assigned from the **plan-wide** excess of unique matching light frames over the sum of the light group totals (`progress.py:1214-1240`). In `get_plan_progress`, if the sum of light `surplus_count` across all pointings is `> 0` (`plans.py:284-299`), `res["overshot"] = True` and `res["warning"]` warns that cumulative frames exceed `total_count` (e.g., after a `mode="full"` re-shoot or multi-night run) so `complete: true` only proves frames exist, not that the latest run delivered (`lines 300-310`).
   - If `expired_any` is `True` (`lines 283-309`), `get_plan_progress` identifies the affected calibration types (`flat`, `dark`, `bias`) where `window_open is False and deficit_count > 0` and sets (or appends with `" ALSO: "`) a warning instructing the operator/agent to raise `calibration_window_days` or write a new plan rather than shooting more frames.
 
 ---
@@ -514,7 +514,7 @@ Every row built by `_audit_row` (`tools/plans.py:602-661`) receives a single `st
 | **3** | `"MISSING_FILES"` | `remaining > 0` (`lines 589-590`) | **Yes** | Routed to **`left_to_do`** (`lines 1085-1104`) with `missing = remaining`. Note: a junk *dark* fails the $\pm 0.05\text{ s}$ exposure matcher, leaving `remaining > 0`, so it lands here (scheduling a re-shoot) with `junk > 0` naming the cause. |
 | **4** | `"SUSPECT_JUNK"` | `junk > 0` (`lines 591-592`) | **Yes** | Not routed to `left_to_do` or `blocked`, but **sets `all_saved = False`** (`line 353, 1136`). Fires when `remaining == 0` while degenerate frames exist under the plan's token. |
 | **5** | `"POOL_CREDITED"` | `is_calibration and attributed >= expected and own_rows < expected` (`lines 593-596`) | No | Informational (`all_saved` remains `True`). Calibration was satisfied from the shared pool (`attributed >= expected`), while fewer than `expected` frames sit under this plan's own token (`own_rows < expected`). |
-| **6** | `"OVERSHOT"` | `not is_calibration and attributed > expected` (`lines 597-598`) | No | Informational (`all_saved` remains `True`). Surplus light frames exist from a `mode="full"` re-shoot or multi-night run. |
+| **6** | `"OVERSHOT"` | `not is_calibration and surplus > 0` (`lines 647-650`) | No | Informational (`all_saved` remains `True`). True plan-wide light extras exist from a `mode="full"` re-shoot or multi-night run; rows a later overlapping group can still claim are not counted. |
 | **7** | `"OK"` | Fallback (`line 599`) | No | All expected frames are attributed under this plan's own token with zero deficit and zero junk. |
 
 #### 6. `left_to_do` vs. `blocked` and Top-Level `all_saved` (`tools/plans.py:1083-1165`)

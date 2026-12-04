@@ -8,10 +8,16 @@
 
 In **Wave 4**, four independent code auditor partitions (`Auditor-1` through `Auditor-4`) cross-checked every Markdown document in `docs/01-architecture/`, `docs/02-execution-flows/`, and `docs/03-modules/` against the raw Python AST and source files in `.opencode/local/mcps/nina_planner/nina_planner/`, `.opencode/local/mcps/nina_planner/tests/`, `scripts/`, and `.agents/skills/site-conditions/fetch_conditions.py`.
 
+> **Historical snapshot note (2026-12-04):** this report records the state of the
+> atlas at audit time. Several modules and tests have since grown (for example
+> `purge.py`, `progress.py`, and `test_purge.py`), so the line ranges quoted below
+> are historical. Where they conflict with current source, source wins; the
+> refreshed headline counts live in `docs/README.md`.
+
 | Audit Metric | Result |
 |---|---|
 | **Production Python Modules Audited** | **55 / 55 (100%)** (`13,517` lines across `nina_planner/`, `scripts/`, `.agents/skills/`) |
-| **Test Python Modules Audited** | **36 / 36 (100%)** (`20,099` lines across `conftest.py`, `fake_nina.py`, `sequence_helpers.py`, and 33 `test_*.py` files) |
+| **Test Python Modules Audited** | **36 / 36 (100%)** (`27,201` lines across `conftest.py`, `fake_nina.py`, `sequence_helpers.py`, and 36 `test_*.py` files) |
 | **MCP Tools Verified (`@mcp.tool`)** | **22 / 22 (100%)** |
 | **Console Script Entrypoints Verified** | **4 / 4 (100%)** (`nina-planner`, `nina-archive`, `nina-pin-id`, `nina-purge`) |
 | **Classes / Pydantic Models / Dataclasses / Exceptions Verified** | **51 / 51 (100%)** |
@@ -55,7 +61,7 @@ Audited **15 Markdown files** against `plan_utils.py`, `metadata.py`, `imaging.p
 | `docs/03-modules/core/plan_utils.md` | **Verified Clean** | 100% match across all 11 functions and 2 constants in `plan_utils.py` (`1-309`). |
 | `docs/03-modules/core/metadata.md` | **Fixed (1 edit)** | Corrected N.I.N.A. active profile endpoint query parameter from `/profile/show?isactive=true` to `/profile/show?active=true` (`equipment.py:182`). |
 | `docs/03-modules/core/imaging.md` | **Fixed (1 edit)** | Replaced inline draft note in `windows_to_local` §6 with clean specification of the `not win.drive` (`imaging.py:76-77`) branch. |
-| `docs/03-modules/core/progress.md` | **Fixed (1 edit)** | Cleaned code-span formatting in Inbound Callers table; verified all 17 functions + 4 inner closures in `progress.py` (`1-728`). |
+| `docs/03-modules/core/progress-accounting.md` | **Fixed (1 edit)** | Cleaned code-span formatting in Inbound Callers table; verified all 17 functions + 4 inner closures in `progress.py` (`1-728`). |
 | `docs/03-modules/core/sequence_state.md` | **Verified Clean** | 100% match across all 10 functions in `sequence_state.py` (`1-241`). |
 | `docs/03-modules/cli/README.md` | **Fixed (1 edit)** | Corrected mosaic pane attribution token from `_{plan_id}-p<N>_` to `_{plan_id}-<N>_` (`models/plan.py:391`, `progress.py:44`). |
 | `docs/03-modules/cli/archive.md` | **Fixed (2 edits)** | 1. Corrected pane-suffixed token pattern in `_divert_frames` to `_{base_id}-<N>_` (`progress.py:47-54`).<br>2. Replaced inline draft note in `disk_report` with clean specification of `dropped` $\to$ `rejected` vs. `gone` (`archive.py:485-496`). |

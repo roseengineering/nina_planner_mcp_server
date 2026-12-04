@@ -8,13 +8,18 @@ Welcome to the source-verified architectural and function-by-function specificat
 
 | Metric | Count | Status |
 |---|---:|---|
-| **Production Python Modules Documented & Verified** | **55 / 55** (`13,517` lines) | ✅ **100% Verified** |
-| **Test Suite Modules Documented & Verified** | **36 / 36** (`20,099` lines) | ✅ **100% Verified** |
+| **Production Python Modules Documented & Verified** | **52 / 52** (`15,708` lines) | ⚠️ **Snapshot (2026-12-04)** |
+| **Test Suite Modules Documented & Verified** | **36 / 36** (`27,201` lines across 39 test Python files) | ⚠️ **Snapshot (2026-12-04)** |
 | **Registered `@mcp.tool()` Endpoints** | **22 / 22** | ✅ **100% Verified** |
 | **Console Script Entrypoints (`pyproject.toml`)** | **4 / 4** (`nina-planner`, `nina-archive`, `nina-pin-id`, `nina-purge`) | ✅ **100% Verified** |
 | **Pydantic Models, Dataclasses & Custom Exceptions** | **51 / 51** | ✅ **100% Verified** |
 | **Functions & Methods (`def` / `async def`)** | **268 / 268** | ✅ **100% Verified** |
-| **Atlas Documentation Files (`docs/`)** | **45 Markdown files** | ✅ **Independently Audited** |
+| **Atlas Documentation Files (`docs/`)** | **61 Markdown files** | ⚠️ **Snapshot (2026-12-04)** |
+
+> **Snapshot note:** counts above and per-symbol line ranges throughout the atlas are
+> point-in-time measurements. Several modules grew after the original audit; where a
+> range conflicts with source, source wins. The test and CLI counts were refreshed on
+> 2026-12-04, and `03-modules/core/progress-accounting.md` was restored.
 
 ---
 
@@ -41,7 +46,7 @@ flowchart TD
 ### Layer 1: System Architecture (`docs/01-architecture/`)
 - **[`system-overview.md`](./01-architecture/system-overview.md)** — High-level purpose, declarative sequence orchestration vs. leaf commands, offline resilience (497-object `dso_catalog.csv` + Astropy), safety/park/home invariants, Windows/WSL/SMB topologies, C4 diagrams, and dual-channel `nina-planner` $\leftrightarrow$ `nina_notify` collaboration.
 - **[`module-dependency-graph.md`](./01-architecture/module-dependency-graph.md)** — 5-layer package hierarchy, complete import matrix, Mermaid dependency DAGs, function-scoped import analysis (`tools/equipment.py:85-95`), and topological proof of zero circular imports.
-- **[`data-models-and-schemas.md`](./01-architecture/data-models-and-schemas.md)** — Validation boundaries (`StrictModel` caller inputs vs. tolerant `BaseModel` ASCOM normalizers), `ObservationPlan` & `ATTRIBUTION_RE` grammar, JSON.NET sequence AST schema, `ImageMetaData.csv`/`WeatherData.csv`, and `manifest.json` v2 / `*-index.jsonl` schemas.
+- **[`data-models-and-schemas.md`](./01-architecture/data-models-and-schemas.md)** — Validation boundaries (`StrictModel` caller inputs vs. tolerant `BaseModel` ASCOM normalizers), `ObservationPlan` & `ATTRIBUTION_RE` grammar, JSON.NET sequence AST schema, `ImageMetaData.csv`/`WeatherData.csv`, and `manifest.json` v3 / `*-index.jsonl` schemas.
 - **[`external-integrations-and-io.md`](./01-architecture/external-integrations-and-io.md)** — All 14 N.I.N.A. Advanced API endpoints, required plugins (`Advanced API`, `Sequencer+`, `Session Metadata`), Windows Task Scheduler / `taskkill.exe` interop, SIMBAD/SESAME & ClearOutside endpoints, filesystem layout, and all 12 environment variables.
 
 ### Layer 2: Execution Flows (`docs/02-execution-flows/`)
@@ -67,12 +72,12 @@ flowchart TD
   - **[`core/plan_utils.md`](./03-modules/core/plan_utils.md)** — `plan_utils.py` (atomic writes, plan discovery & pre-flight validators).
   - **[`core/metadata.md`](./03-modules/core/metadata.md)** — `metadata.py` (async imaging root resolution & CSV thread offload).
   - **[`core/imaging.md`](./03-modules/core/imaging.md)** — `imaging.py` (pruned directory walks, drive mapping & CSV readers).
-  - **[`core/progress.md`](./03-modules/core/progress.md)** — `progress.py` (token attribution, quality filtering, calibration windows & verdicts).
+  - **[`core/progress-accounting.md`](./03-modules/core/progress-accounting.md)** — `progress.py` (token attribution, quality filtering, calibration windows & verdicts).
   - **[`core/sequence_state.md`](./03-modules/core/sequence_state.md)** — `sequence_state.py` (`/sequence/state` + `/sequence/json` projection).
 - **CLI Engines (`docs/03-modules/cli/`):**
   - **[`cli/README.md`](./03-modules/cli/README.md)** — CLI suite overview & shared manifest/index contracts.
-  - **[`cli/archive.md`](./03-modules/cli/archive.md)** — `archive.py` (`nina-archive`, 1,204 lines).
-  - **[`cli/purge.md`](./03-modules/cli/purge.md)** — `purge.py` (`nina-purge`, 1,091 lines).
+  - **[`cli/archive.md`](./03-modules/cli/archive.md)** — `archive.py` (`nina-archive`, 2,070 lines).
+  - **[`cli/purge.md`](./03-modules/cli/purge.md)** — `purge.py` (`nina-purge`, 2,016 lines).
   - **[`cli/pin_id.md`](./03-modules/cli/pin_id.md)** — `pin_id.py` (`nina-pin-id`, 166 lines).
 - **MCP Tool Modules (`docs/03-modules/tools/`):**
   - **[`tools/README.md`](./03-modules/tools/README.md)** — Tool registration architecture & 22-tool index.
@@ -100,7 +105,7 @@ flowchart TD
   - **[`scripts-and-skills/scripts.md`](./03-modules/scripts-and-skills/scripts.md)** — `scripts/gen_sequence.py`, `scripts/update_readme.py`, `scripts/refresh_fixtures.py`.
   - **[`scripts-and-skills/fetch_conditions.md`](./03-modules/scripts-and-skills/fetch_conditions.md)** — `.agents/skills/site-conditions/fetch_conditions.py`.
   - **[`tests/README.md`](./03-modules/tests/README.md)** — `tests/conftest.py`, `tests/fake_nina.py`, `tests/sequence_helpers.py` & fixtures.
-  - **[`tests/test-suite-reference.md`](./03-modules/tests/test-suite-reference.md)** — Complete reference for all 33 `tests/test_*.py` suites.
+  - **[`tests/test-suite-reference.md`](./03-modules/tests/test-suite-reference.md)** — Complete reference for all 36 `tests/test_*.py` suites.
 
 ### Layer 4: Independent Verification, Risk Register & Review Guide (`docs/04-review-and-audit/`)
 - **[`verification-audit-report.md`](./04-review-and-audit/verification-audit-report.md)** — Full audit log of all 42 documentation files against the Python AST/source and all 71 refinements applied in Wave 4.
