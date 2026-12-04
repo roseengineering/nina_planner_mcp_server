@@ -99,7 +99,11 @@ DARK_TEMPERATURE_TOLERANCE_C = _dark_temperature_tolerance_c()
 
 @dataclass(frozen=True)
 class LightCalibrationReference:
-    """Calibration settings observed in this plan's attributed light frames."""
+    """Measured calibration settings in this plan's attributed light frames.
+
+    ``temperatures`` contains measured ``CameraTemp`` values only;
+    ``CameraTargetTemp`` is never used for matching or acquisition warnings.
+    """
 
     gains: frozenset[int] = frozenset()
     offsets: frozenset[int] = frozenset()
@@ -344,26 +348,9 @@ def _finite_row_float(row: dict[str, Any], key: str) -> float | None:
     return value if math.isfinite(value) else None
 
 
-def _row_target_temperature(row: dict[str, Any]) -> float | None:
-    """The camera cooler's target temperature, when recorded and finite."""
-    return _finite_row_float(row, "camera_target_temp")
-
-
 def _row_sensor_temperature(row: dict[str, Any]) -> float | None:
     """The measured camera sensor temperature, when recorded and finite."""
     return _finite_row_float(row, "camera_temp")
-
-
-def _row_temperature(
-    row: dict[str, Any], *, prefer_target: bool = False
-) -> float | None:
-    """Return one temperature, preferring sensor or target as requested."""
-    values = (
-        (_row_target_temperature(row), _row_sensor_temperature(row))
-        if prefer_target
-        else (_row_sensor_temperature(row), _row_target_temperature(row))
-    )
-    return next((value for value in values if value is not None), None)
 
 
 def _exposure_matches(row: dict[str, Any], exposure: float | None) -> bool:
@@ -539,6 +526,8 @@ def light_calibration_reference(
     deduplicated by canonical file identity before attribution, and preferred
     settings come from the earliest parseable value in timestamp order (with
     input order retained for rows without a usable exposure timestamp).
+    Temperatures come only from measured ``CameraTemp``; target temperatures
+    are never used.
     """
     unique_rows = _unique_metadata_rows(rows)
     attributed: list[tuple[int, dict[str, Any], datetime | None]] = []
@@ -580,12 +569,6 @@ def light_calibration_reference(
         for row in ordered_rows
         if (sensor_temperature := _row_sensor_temperature(row)) is not None
     ]
-    target_temperatures = [
-        target_temperature
-        for row in ordered_rows
-        if (target_temperature := _row_target_temperature(row)) is not None
-    ]
-    temperatures = sensor_temperatures or target_temperatures
 
     preferred_gain = next(
         (value for row in ordered_rows if (value := _row_int(row, "gain")) is not None),
@@ -607,24 +590,13 @@ def light_calibration_reference(
         ),
         None,
     )
-    preferred_temperature = (
-        sensor_temperatures[0]
-        if sensor_temperatures
-        else next(
-            (
-                target_temperature
-                for row in ordered_rows
-                if (target_temperature := _row_target_temperature(row)) is not None
-            ),
-            None,
-        )
-    )
+    preferred_temperature = sensor_temperatures[0] if sensor_temperatures else None
 
     return LightCalibrationReference(
         gains=gains,
         offsets=offsets,
         binnings=binnings,
-        temperatures=frozenset(temperatures),
+        temperatures=frozenset(sensor_temperatures),
         preferred_gain=preferred_gain,
         preferred_offset=preferred_offset,
         preferred_binning=preferred_binning,
@@ -711,6 +683,11 @@ def _row_matches(
     inventory: PlanTokenInventory | None = None,
     reference: LightCalibrationReference | None = None,
 ) -> bool:
+    """Whether a row matches its plan group and calibration reference.
+
+    Darks use measured ``CameraTemp`` only; ``CameraTargetTemp`` is never a
+    matching input.
+    """
     if (row.get("image_type") or row.get("frame_type") or "").upper() != image_type:
         return False
     # Calibration progress is an acquisition count for files that can be
@@ -746,7 +723,7 @@ def _row_matches(
             if binning is None or binning not in reference.binnings:
                 return False
         if reference.temperatures:
-            temperature = _row_temperature(row)
+            temperature = _row_sensor_temperature(row)
             if temperature is None or not any(
                 abs(temperature - value) <= reference.temperature_tolerance_c
                 for value in reference.temperatures
@@ -764,9 +741,10 @@ def frame_group_constraints(
 
     - ``LIGHT`` — **both**: a light must match its group's filter *and*
       exposure, alongside the attribution token.
-    - ``FLAT`` — ``filter_name`` only. N.I.N.A.'s SkyFlat picks the exposure
-      itself to hit a target signal level, so any flat through the right
-      filter counts, whatever its duration.
+    - ``FLAT`` — ``filter_name`` only in this tuple. N.I.N.A.'s SkyFlat picks
+      the exposure itself to hit a target signal level, so duration is ignored.
+      The shared matcher also requires a usable path and calibration-window
+      match.
     - ``DARK`` — ``exposure_time_seconds`` only: dark current scales with
       exposure time, so duration is part of what makes a dark usable.
     - ``BIAS`` — neither: every bias frame is equivalent.
@@ -868,7 +846,8 @@ def allocate_group_rows(
     ``prefer=None`` leaves order, claims and results byte-for-byte unchanged.
     ``reference_rows`` can provide the full metadata set for dark matching
     when ``rows`` is a narrower candidate set (for example, timestamp-valid
-    calibration rows in archive completion).
+    calibration rows in archive completion). Darks derive temperatures from
+    measured ``CameraTemp`` only; ``CameraTargetTemp`` is never used.
     """
     groups = getattr(plan, f"{image_type.lower()}_frames")
     unclaimed, _diagnostics = deduplicate_imaging_rows(rows)
@@ -1038,11 +1017,10 @@ def filter_metadata_rows(
 
     Lights match by the plan_id embedded in their file path (with the
     pointing_index suffix appended at load time); dark frames match the
-    plan's exposure specs and any gain, offset, binning, or temperature
-    settings supplied by its attributed lights. Bias frames match by type
-    alone (the bias spec has no exposure), and flat frames match by filter
-    alone.
-    Calibration is anchored
+    plan's exposure specs and any gain, offset, binning, or measured
+    ``CameraTemp`` settings supplied by its attributed lights. Bias frames
+    match by type alone (the bias spec has no exposure), and flat frames match
+    by filter alone. Calibration is anchored
     to the plan's light session: a frame counts when it was shot within
     ``max_age_days`` of ``session_start`` on either side, where
     ``session_start`` is the earliest attributed light exposure (falling back
@@ -1132,7 +1110,8 @@ def plan_progress(
     what keeps ``audit_plans`` and the archive free of it — they call this
     with no thresholds and get a pure "what is on disk" count. Calibration
     (flat/dark/bias) is anchored to the earliest attributed light, and is
-    reported in two parts:
+    reported in two parts. Darks use measured ``CameraTemp`` only;
+    ``CameraTargetTemp`` is never used.
 
     * ``acquired_count`` — frames shot inside ``calibration_window_days`` of
       that anchor, on either side of it. Always truthful, whether or not the

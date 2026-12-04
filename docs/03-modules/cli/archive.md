@@ -69,7 +69,8 @@
     quality thresholds passed — a quality-failing or degenerate light still
     counts for acquisition presence.
   - Calibration: every flat/dark/bias group is satisfiable from the shared
-    pool (flats by type+filter, darks by type+exposure ±0.05 s and the
+    pool (flats by exact filter,
+    darks by type+exposure ±0.05 s and the
     plan's attributed light gain/offset/binning/temperature, bias by type),
     **independent of calibration age**. Calibration is plan-level: a frame is
     in-window when inside *any* pointing's ±`calibration_window_days` window
@@ -84,11 +85,15 @@
     create a folder from nothing).
   Calibration rows missing a usable path or an `ExposureStartUTC` stamp never
   credit. Per-pane calibration-window diagnostics remain for mosaics but do
-  not gate. Dark gain, offset, and binning match exactly; temperature prefers
-  measured `CameraTemp`, falls back to `CameraTargetTemp`, and uses a `1.0 °C`
-  tolerance by default (`NINA_DARK_TEMP_TOLERANCE_C` overrides it). Missing
-  light-reference fields are unconstrained, and a missing dark field fails
-  closed when constrained. Camera identity is not matched.
+  not gate. Dark gain, offset, and binning match exactly; temperature uses
+  measured `CameraTemp` only and the unchanged `1.0 °C` tolerance by default
+  (`NINA_DARK_TEMP_TOLERANCE_C` overrides it). `CameraTargetTemp` is recorded
+  but never used for matching or the setpoint warning. Missing light-reference
+  fields are unconstrained, and a missing dark field fails closed when
+  constrained. Camera identity is not matched.
+  Flats still require FLAT type, a usable `file_path`, exact filter, and the
+  applicable calibration window. Flat exposure, gain, offset, and binning remain ignored. Archive-done remains independent of
+  calibration age; this matching rule does not add an age gate.
   The plan still specifies only dark exposure and count; the reference is
   derived from its attributed `LIGHT` rows in `ImageMetaData.csv`.
 - Progress, selection, shipped/diverted bookkeeping, and disk classifications

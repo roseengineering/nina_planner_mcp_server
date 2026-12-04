@@ -71,13 +71,20 @@ no `--force` needed. Originals are copied, never moved. Pass `--imaging-root`
 if N.I.N.A. is down.
 
 **Dark matching uses the plan's attributed `LIGHT` rows in `ImageMetaData.csv`.**
-Gain, offset, and binning must match exactly. Temperature prefers measured
-`CameraTemp`, falls back to `CameraTargetTemp`, and uses a `1.0 °C` tolerance by default (`NINA_DARK_TEMP_TOLERANCE_C` overrides it).
+Gain, offset, and binning must match exactly. Temperature uses measured
+`CameraTemp` only and the unchanged `1.0 °C` tolerance by default
+(`NINA_DARK_TEMP_TOLERANCE_C` overrides it). `CameraTargetTemp` is recorded
+but never used for matching or the setpoint warning.
 If the light reference has no value for a field, that field is unconstrained;
 if a dark row lacks a field the lights provide, it does not match.
 `load_sequence(action="dark")` uses the earliest light's gain, offset, and
 binning, falling back to camera defaults (gain/offset `-1`, binning `1x1`)
 when no light metadata is available.
+
+Flats still require FLAT type, a usable `file_path`, exact filter, and the
+applicable calibration window. Flat exposure, gain, offset, and binning remain ignored. Archive-done remains age-independent;
+the applicable window clause describes progress matching and adds no archive
+age gate.
 
 Before upload, confirm the newly committed manifest has
 `archive_integrity.status: "verified"` and matching distinct selected/copied
