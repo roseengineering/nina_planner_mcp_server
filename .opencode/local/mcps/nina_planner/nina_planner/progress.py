@@ -14,7 +14,9 @@ import logging
 import math
 import re
 from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 from .imaging import (
@@ -31,6 +33,7 @@ __all__ = [
     "filter_metadata_rows",
     "group_verdict",
     "is_junk_row",
+    "light_calibration_reference",
     "path_has_id",
     "plan_progress",
     "plan_token_inventory",
@@ -49,6 +52,32 @@ _PLAN_TOKEN_RE = re.compile(
 )
 PlanTokenInventory = Mapping[str, int]
 _LOG = logging.getLogger(__name__)
+
+# Gain/offset are small ASCOM integer settings. Bound their magnitude before
+# int() so a malformed huge Decimal can never allocate an enormous integer.
+_MAX_METADATA_INT = 2**31 - 1
+
+
+@dataclass(frozen=True)
+class LightCalibrationReference:
+    """Calibration settings observed in this plan's attributed light frames."""
+
+    gains: frozenset[int] = frozenset()
+    offsets: frozenset[int] = frozenset()
+    binnings: frozenset[tuple[int, int]] = frozenset()
+    temperatures: frozenset[float] = frozenset()
+    temperature_tolerance_c: float = 1.0
+
+    # Preferred acquisition values, taken from the earliest attributed
+    # light row that carries each value.
+    preferred_gain: int | None = None
+    preferred_offset: int | None = None
+    preferred_binning: tuple[int, int] | None = None
+    preferred_temperature: float | None = None
+
+    def is_empty(self) -> bool:
+        """Whether no usable calibration setting was found in the lights."""
+        return not (self.gains or self.offsets or self.binnings or self.temperatures)
 
 
 def _unique_metadata_rows(
@@ -219,6 +248,85 @@ def _usable_file_path(row: dict[str, Any]) -> str | None:
     return raw.strip() if isinstance(raw, str) and raw.strip() else None
 
 
+def _row_int(row: dict[str, Any], key: str) -> int | None:
+    """Parse a finite integral metadata value, or return ``None``."""
+    raw = row.get(key)
+    if raw is None:
+        return None
+    try:
+        text = str(raw).strip()
+        if not text:
+            return None
+        value = Decimal(text)
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    if not value.is_finite() or value != value.to_integral_value():
+        return None
+    if value.copy_abs() > _MAX_METADATA_INT:
+        return None
+    try:
+        return int(value)
+    except (OverflowError, ValueError):
+        return None
+
+
+def _row_binning(row: dict[str, Any]) -> tuple[int, int] | None:
+    """Parse supported square ``NxN`` binning or the plain ``1`` spelling."""
+    raw = row.get("binning")
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if text == "1":
+        return (1, 1)
+    match = re.fullmatch(r"([0-9]+)\s*[xX]\s*([0-9]+)", text)
+    if match is None:
+        return None
+    try:
+        x, y = int(match.group(1)), int(match.group(2))
+    except ValueError:
+        return None
+    if x < 1 or x != y:
+        return None
+    return (x, y)
+
+
+def _finite_row_float(row: dict[str, Any], key: str) -> float | None:
+    """Parse one finite numeric metadata field, ignoring blanks and sentinels."""
+    raw = row.get(key)
+    if raw is None:
+        return None
+    try:
+        text = str(raw).strip()
+        if not text:
+            return None
+        value = float(text)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _row_target_temperature(row: dict[str, Any]) -> float | None:
+    """The camera cooler's target temperature, when recorded and finite."""
+    return _finite_row_float(row, "camera_target_temp")
+
+
+def _row_sensor_temperature(row: dict[str, Any]) -> float | None:
+    """The measured camera sensor temperature, when recorded and finite."""
+    return _finite_row_float(row, "camera_temp")
+
+
+def _row_temperature(
+    row: dict[str, Any], *, prefer_target: bool = False
+) -> float | None:
+    """Return one temperature, preferring sensor or target as requested."""
+    values = (
+        (_row_target_temperature(row), _row_sensor_temperature(row))
+        if prefer_target
+        else (_row_sensor_temperature(row), _row_target_temperature(row))
+    )
+    return next((value for value in values if value is not None), None)
+
+
 def _exposure_matches(row: dict[str, Any], exposure: float | None) -> bool:
     if exposure is None:
         return True
@@ -380,6 +488,111 @@ def _exposure_instant(row: dict[str, Any]) -> datetime | None:
     return stamp
 
 
+def light_calibration_reference(
+    plan: ObservationPlan,
+    rows: list[dict[str, Any]],
+    *,
+    inventory: PlanTokenInventory | None = None,
+) -> LightCalibrationReference:
+    """Derive dark-matching and acquisition settings from attributed lights.
+
+    Every plan pointing is considered, regardless of light quality. Rows are
+    deduplicated by canonical file identity before attribution, and preferred
+    settings come from the earliest parseable value in timestamp order (with
+    input order retained for rows without a usable exposure timestamp).
+    """
+    unique_rows = _unique_metadata_rows(rows)
+    attributed: list[tuple[int, dict[str, Any], datetime | None]] = []
+    for input_index, row in enumerate(unique_rows):
+        if (row.get("image_type") or row.get("frame_type") or "").upper() != "LIGHT":
+            continue
+        if not any(
+            _light_target_matches(plan, row, pointing_index=index, inventory=inventory)
+            for index in range(1, len(plan.pointings) + 1)
+        ):
+            continue
+        attributed.append((input_index, row, _exposure_instant(row)))
+
+    attributed.sort(
+        key=lambda item: (
+            item[2] is None,
+            item[2] or datetime.max,
+            item[0],
+        )
+    )
+    ordered_rows = [row for _index, row, _stamp in attributed]
+    if not ordered_rows:
+        return LightCalibrationReference()
+
+    gains = frozenset(
+        value for row in ordered_rows if (value := _row_int(row, "gain")) is not None
+    )
+    offsets = frozenset(
+        value for row in ordered_rows if (value := _row_int(row, "offset")) is not None
+    )
+    binnings = frozenset(
+        binning_value
+        for row in ordered_rows
+        if (binning_value := _row_binning(row)) is not None
+    )
+
+    sensor_temperatures = [
+        sensor_temperature
+        for row in ordered_rows
+        if (sensor_temperature := _row_sensor_temperature(row)) is not None
+    ]
+    target_temperatures = [
+        target_temperature
+        for row in ordered_rows
+        if (target_temperature := _row_target_temperature(row)) is not None
+    ]
+    temperatures = sensor_temperatures or target_temperatures
+
+    preferred_gain = next(
+        (value for row in ordered_rows if (value := _row_int(row, "gain")) is not None),
+        None,
+    )
+    preferred_offset = next(
+        (
+            value
+            for row in ordered_rows
+            if (value := _row_int(row, "offset")) is not None
+        ),
+        None,
+    )
+    preferred_binning = next(
+        (
+            binning_value
+            for row in ordered_rows
+            if (binning_value := _row_binning(row)) is not None
+        ),
+        None,
+    )
+    preferred_temperature = (
+        sensor_temperatures[0]
+        if sensor_temperatures
+        else next(
+            (
+                target_temperature
+                for row in ordered_rows
+                if (target_temperature := _row_target_temperature(row)) is not None
+            ),
+            None,
+        )
+    )
+
+    return LightCalibrationReference(
+        gains=gains,
+        offsets=offsets,
+        binnings=binnings,
+        temperatures=frozenset(temperatures),
+        preferred_gain=preferred_gain,
+        preferred_offset=preferred_offset,
+        preferred_binning=preferred_binning,
+        preferred_temperature=preferred_temperature,
+    )
+
+
 def _session_start(
     plan: ObservationPlan,
     rows: list[dict[str, Any]],
@@ -457,6 +670,7 @@ def _row_matches(
     max_age_days: int | None = None,
     session_start: datetime | None = None,
     inventory: PlanTokenInventory | None = None,
+    reference: LightCalibrationReference | None = None,
 ) -> bool:
     if (row.get("image_type") or row.get("frame_type") or "").upper() != image_type:
         return False
@@ -477,7 +691,29 @@ def _row_matches(
         return _quality_accepted(
             row, max_hfr, min_detected_stars, max_guiding_rms_arcsec, max_hfr_st_dev
         )
-    return _within_age(row, max_age_days, session_start)
+    if not _within_age(row, max_age_days, session_start):
+        return False
+    if image_type == "DARK" and reference is not None:
+        if reference.gains:
+            gain = _row_int(row, "gain")
+            if gain is None or gain not in reference.gains:
+                return False
+        if reference.offsets:
+            offset = _row_int(row, "offset")
+            if offset is None or offset not in reference.offsets:
+                return False
+        if reference.binnings:
+            binning = _row_binning(row)
+            if binning is None or binning not in reference.binnings:
+                return False
+        if reference.temperatures:
+            temperature = _row_temperature(row)
+            if temperature is None or not any(
+                abs(temperature - value) <= reference.temperature_tolerance_c
+                for value in reference.temperatures
+            ):
+                return False
+    return True
 
 
 def frame_group_constraints(
@@ -530,6 +766,7 @@ def _select_matching(
     max_age_days: int | None = None,
     session_start: datetime | None = None,
     inventory: PlanTokenInventory | None = None,
+    reference: LightCalibrationReference | None = None,
 ) -> list[dict[str, Any]]:
     """The rows ``_row_matches`` accepts, in input order — ONE row pass.
 
@@ -556,6 +793,7 @@ def _select_matching(
             max_age_days=max_age_days,
             session_start=session_start,
             inventory=inventory,
+            reference=reference,
         )
     ]
 
@@ -574,6 +812,7 @@ def allocate_group_rows(
     min_detected_stars: int | None = None,
     max_guiding_rms_arcsec: float | None = None,
     max_hfr_st_dev: float | None = None,
+    reference_rows: list[dict[str, Any]] | None = None,
 ) -> list[list[dict[str, Any]]]:
     """Return each group's matches using first-fit claims over unique sources.
 
@@ -588,9 +827,21 @@ def allocate_group_rows(
     rest before claiming, so a required frame is taken from the preferred set
     first while any surplus stays available to later groups. Passing
     ``prefer=None`` leaves order, claims and results byte-for-byte unchanged.
+    ``reference_rows`` can provide the full metadata set for dark matching
+    when ``rows`` is a narrower candidate set (for example, timestamp-valid
+    calibration rows in archive completion).
     """
     groups = getattr(plan, f"{image_type.lower()}_frames")
     unclaimed, _diagnostics = deduplicate_imaging_rows(rows)
+    reference = (
+        light_calibration_reference(
+            plan,
+            rows if reference_rows is None else reference_rows,
+            inventory=inventory,
+        )
+        if image_type.upper() == "DARK"
+        else None
+    )
     matched_groups: list[list[dict[str, Any]]] = []
     for group in groups:
         filter_name, exposure = frame_group_constraints(image_type, group)
@@ -608,6 +859,7 @@ def allocate_group_rows(
             max_age_days=max_age_days,
             session_start=session_start,
             inventory=inventory,
+            reference=reference,
         )
         if prefer is not None and matched:
             # Stable: rows the predicate accepts keep their relative order
@@ -747,8 +999,10 @@ def filter_metadata_rows(
 
     Lights match by the plan_id embedded in their file path (with the
     pointing_index suffix appended at load time); dark frames match the
-    plan's exposure specs, bias frames match by type alone (the bias spec
-    has no exposure), and flat frames match by filter alone.
+    plan's exposure specs and any gain, offset, binning, or temperature
+    settings supplied by its attributed lights. Bias frames match by type
+    alone (the bias spec has no exposure), and flat frames match by filter
+    alone.
     Calibration is anchored
     to the plan's light session: a frame counts when it was shot within
     ``max_age_days`` of ``session_start`` on either side, where
@@ -785,6 +1039,11 @@ def filter_metadata_rows(
         groups = plan.bias_frames
     else:
         return []
+    reference = (
+        light_calibration_reference(plan, rows, inventory=inventory)
+        if image_type_upper == "DARK"
+        else None
+    )
     # Which constraints apply is NOT decided here: see frame_group_constraints.
     specs = [frame_group_constraints(image_type_upper, g) for g in groups]
     session_start = (
@@ -807,6 +1066,7 @@ def filter_metadata_rows(
                 max_age_days=max_age_days,
                 session_start=session_start,
                 inventory=inventory,
+                reference=reference,
             ):
                 out.append(row)
                 break
@@ -891,6 +1151,11 @@ def plan_progress(
     window = timedelta(days=plan.calibration_window_days)
     window_open = session_start - window <= reference_now <= session_start + window
     window_end = session_start + window
+    dark_reference = (
+        light_calibration_reference(plan, rows, inventory=inventory)
+        if plan.dark_frames
+        else LightCalibrationReference()
+    )
 
     def group(image_type: str, groups: list[Any]) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -934,6 +1199,27 @@ def plan_progress(
                 item["window_end"] = to_local_display(window_end.replace(tzinfo=UTC))
                 if not window_open:
                     item["remaining_count"] = 0
+                if image_type == "DARK" and not dark_reference.is_empty():
+                    item["reference"] = {
+                        "gains": sorted(dark_reference.gains),
+                        "offsets": sorted(dark_reference.offsets),
+                        "binnings": [
+                            f"{x}x{y}" for x, y in sorted(dark_reference.binnings)
+                        ],
+                        "temperatures": sorted(dark_reference.temperatures),
+                        "temperature_tolerance_c": (
+                            dark_reference.temperature_tolerance_c
+                        ),
+                        "preferred_gain": dark_reference.preferred_gain,
+                        "preferred_offset": dark_reference.preferred_offset,
+                        "preferred_binning": (
+                            f"{dark_reference.preferred_binning[0]}x"
+                            f"{dark_reference.preferred_binning[1]}"
+                            if dark_reference.preferred_binning
+                            else None
+                        ),
+                        "preferred_temperature": (dark_reference.preferred_temperature),
+                    }
             out.append(item)
         return out
 

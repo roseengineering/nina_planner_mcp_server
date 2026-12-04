@@ -48,6 +48,7 @@ _RECLAIM_CALIBRATION = (
     "--calibration-retention-days",
     "1",
 )
+RETAIN_CALIBRATION = ("--no-purge-calibration",)
 _FIXED_NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 
 
@@ -311,11 +312,11 @@ class PurgeArchiveDoneTest(PurgeBase):
         self.assertTrue(manifest["complete"])
         self.assertTrue(manifest["calibration_expired"])
 
-        code, out, _err = self.run_purge()
+        code, out, _err = self.run_purge(*RETAIN_CALIBRATION)
 
         self.assertEqual(code, 1, out)
         self.assertIn("HOLD", out)
-        self.assertIn("calibration library", out)
+        self.assertIn("reclamation disabled with --no-purge-calibration", out)
         self.assertNotIn("archived, incomplete now", out)
 
         code, out, _err = self.run_purge(*_RECLAIM_CALIBRATION)
@@ -740,7 +741,7 @@ class PurgeReleaseTest(PurgeBase):
         (self.proj / "m31.json").unlink()
         code, out, _err = self.run_purge()
         self.assertEqual(code, 1, out)
-        self.assertIn("calibration library", out)
+        self.assertIn("within 365-day retention", out)
         self.assertIn("HOLD", out)
 
         code, out, _err = self.run_purge(*_RECLAIM_CALIBRATION)
@@ -769,7 +770,7 @@ class PurgeReleaseTest(PurgeBase):
         code, out, _err = self.run_purge()
         self.assertEqual(code, 0, out)
         self.assertIn("1 prunable, 1 held", out)
-        self.assertIn("calibration library", out)
+        self.assertIn("within 365-day retention", out)
 
         code, out, _err = self.run_purge(*_RECLAIM_CALIBRATION)
         self.assertEqual(code, 0, out)
@@ -950,10 +951,13 @@ class PurgeJunkTest(PurgeBase):
 
 
 class PurgeCalibrationPolicyTest(PurgeBase):
-    """Default retention, opt-in age gates, receipts, and D1 plan cleanup."""
+    """Default reclamation, opt-out age gates, receipts, and D1 plan cleanup."""
 
-    def _archive_full(self) -> None:
+    def _archive_full(self, *, old_calibration: bool = True) -> None:
         self.seed_full()
+        if old_calibration:
+            for image_type in ("FLAT", "DARK", "BIAS"):
+                self._set_calibration_timestamp(image_type, "2020-01-01T00:00:00Z")
         self.assertEqual(self.run_archive(), 0)
 
     def _set_calibration_timestamp(self, image_type: str, timestamp: str) -> None:
@@ -1034,33 +1038,183 @@ class PurgeCalibrationPolicyTest(PurgeBase):
         self.assertIn("HOLD", out)
         self.assertIn("not preserved — run nina-archive first", out)
 
-    def test_retention_days_alone_does_not_enable_reclamation(self):
-        """A short age setting has no effect unless the opt-in flag is present."""
+    def test_retention_days_alone_enables_reclamation(self):
+        """A short retention setting applies without an opt-in flag."""
         self._archive_full()
 
         code, out, _err = self.run_purge("--calibration-retention-days", "1")
 
+        self.assertEqual(code, 0, out)
+        self.assertIn("PRUNE", out)
+        self.assertIn("preserved; all claims released", out)
+
+    def test_no_purge_calibration_holds_pool_after_all_claimants_release(self):
+        """The explicit opt-out retains the future calibration pool."""
+        self._archive_full(old_calibration=False)
+
+        code, out, _err = self.run_purge(*RETAIN_CALIBRATION)
+
         self.assertEqual(code, 1, out)
         self.assertIn("HOLD", out)
-        self.assertIn("pooled darks, biases, flats retained", out)
-        self.assertNotIn("PRUNE", out)
-
-    def test_default_holds_dark_bias_flat_after_all_claimants_release(self):
-        """Released archived claims do not release the future calibration pool."""
-        self._archive_full()
-
-        code, out, _err = self.run_purge()
-
-        self.assertEqual(code, 1, out)
-        self.assertIn("HOLD", out)
-        self.assertIn("pooled darks, biases, flats retained", out)
+        self.assertIn("reclamation disabled with --no-purge-calibration", out)
         self.assertIn("dark=10 bias=10 flat=10", out)
         self.assertNotIn("preserved; all claims released", out)
         self.assertFalse(self.quarantine.exists())
         self.assertFalse(self.purge_index.exists())
 
-    def test_opt_in_allows_only_expired_preserved_released_pool_frames(self):
-        """Opt-in makes old, preserved, released pool frames prune-eligible."""
+    def test_default_reclaims_old_preserved_released_calibration(self):
+        """The default reclaims old, preserved, released calibration."""
+        self._archive_full()
+
+        code, out, _err = self.run_purge("--apply")
+
+        self.assertEqual(code, 0, out)
+        self.assertIn("quarantined", out)
+        self.assertTrue((self.quarantine / "M31_plan-abc123_").is_dir())
+        self.assertFalse((self.root / "M31_plan-abc123_").exists())
+        self.assertNotIn("HOLD", out)
+
+    def test_default_reclaims_constrained_dark_pool_without_claiming_mismatch(self):
+        """Only light-matching darks release the plan's old calibration dir."""
+        plan = _plan(
+            light_frames=[
+                {"filter_name": "L", "exposure_time_seconds": 60.0, "total_count": 1}
+            ],
+            flat_frames=[{"filter_name": "L", "total_count": 1}],
+            dark_frames=[{"exposure_time_seconds": 60.0, "total_count": 1}],
+            bias_frames=[{"total_count": 1}],
+        )
+        self.seed_full(
+            plan=plan, light_count=1, flat_count=1, dark_count=1, bias_count=1
+        )
+        light_rows = self.csv_rows()["LIGHT"]
+        light_rows[0].update(
+            {
+                "Gain": "100",
+                "Offset": "20",
+                "Binning": "1x1",
+                "CameraTemp": "-10",
+            }
+        )
+        self.write_metadata("LIGHT", light_rows)
+
+        dark_rows = self.csv_rows()["DARK"]
+        dark_rows[0].update(
+            {
+                "Gain": "100",
+                "Offset": "20",
+                "Binning": "1x1",
+                "CameraTemp": "-10",
+                "ExposureStartUTC": "2020-01-01T00:00:00Z",
+            }
+        )
+        mismatch_path = (
+            self.root
+            / "POOL_plan-shared999_"
+            / "2026-09-20"
+            / "DARK"
+            / "mismatched-dark.fits"
+        )
+        mismatch_path.parent.mkdir(parents=True, exist_ok=True)
+        mismatch_path.write_bytes(b"mismatch")
+        dark_rows.append(
+            {
+                **dark_rows[0],
+                "FilePath": str(mismatch_path),
+                "Gain": "200",
+            }
+        )
+        self.write_metadata("DARK", dark_rows)
+        for image_type in ("FLAT", "BIAS"):
+            self._set_calibration_timestamp(image_type, "2020-01-01T00:00:00Z")
+
+        self.assertEqual(self.run_archive(), 0)
+
+        code, out, _err = self.run_purge()
+
+        self.assertEqual(code, 0, out)
+        target_line = next(
+            line for line in out.splitlines() if "M31_plan-abc123_" in line
+        )
+        self.assertIn("PRUNE", target_line)
+        pool_line = next(
+            line for line in out.splitlines() if "POOL_plan-shared999_" in line
+        )
+        self.assertIn("HOLD", pool_line)
+        self.assertIn("not preserved", pool_line)
+
+    def test_timestampless_light_reference_survives_archive_to_purge(self):
+        """A light with no ExposureStartUTC still supplies the dark reference."""
+        plan = _plan(
+            light_frames=[
+                {"filter_name": "L", "exposure_time_seconds": 60.0, "total_count": 1}
+            ],
+            flat_frames=[{"filter_name": "L", "total_count": 1}],
+            dark_frames=[{"exposure_time_seconds": 60.0, "total_count": 1}],
+            bias_frames=[{"total_count": 1}],
+        )
+        self.seed_full(
+            plan=plan, light_count=1, flat_count=1, dark_count=1, bias_count=1
+        )
+        light_rows = self.csv_rows()["LIGHT"]
+        light_rows[0].pop("ExposureStartUTC", None)
+        light_rows[0].update(
+            {
+                "Gain": "100",
+                "Offset": "20",
+                "Binning": "1x1",
+                "CameraTemp": "-10",
+            }
+        )
+        self.write_metadata("LIGHT", light_rows)
+
+        dark_rows = self.csv_rows()["DARK"]
+        dark_rows[0].update(
+            {
+                "Gain": "100",
+                "Offset": "20",
+                "Binning": "1X1",
+                "CameraTemp": "-10.5",
+                "ExposureStartUTC": "2020-01-01T00:00:00Z",
+            }
+        )
+        self.write_metadata("DARK", dark_rows)
+        for image_type in ("FLAT", "BIAS"):
+            self._set_calibration_timestamp(image_type, "2020-01-01T00:00:00Z")
+
+        self.assertEqual(self.run_archive(), 0)
+        base = self.dest / self.folders()[0]
+        self.assertEqual(len(list((base / "darks").glob("*.fits"))), 1)
+
+        code, out, _err = self.run_purge("--apply")
+
+        self.assertEqual(code, 0, out)
+        self.assertTrue((self.quarantine / "M31_plan-abc123_").is_dir())
+
+    def test_no_purge_calibration_retains_old_calibration(self):
+        """The opt-out holds the same old preserved calibration in place."""
+        self._archive_full()
+
+        code, out, _err = self.run_purge("--apply", *RETAIN_CALIBRATION)
+
+        self.assertEqual(code, 1, out)
+        self.assertIn("reclamation disabled with --no-purge-calibration", out)
+        self.assertTrue((self.root / "M31_plan-abc123_").is_dir())
+        self.assertFalse(self.quarantine.exists())
+
+    def test_default_holds_calibration_within_retention(self):
+        """Recent preserved calibration remains held under the 365-day gate."""
+        self._archive_full(old_calibration=False)
+
+        code, out, _err = self.run_purge()
+
+        self.assertEqual(code, 1, out)
+        self.assertIn("within 365-day retention", out)
+        self.assertIn("HOLD", out)
+        self.assertNotIn("PRUNE", out)
+
+    def test_explicit_purge_calibration_still_works(self):
+        """The legacy explicit positive flag remains accepted."""
         self._archive_full()
 
         code, out, _err = self.run_purge(*_RECLAIM_CALIBRATION)
@@ -1068,7 +1222,6 @@ class PurgeCalibrationPolicyTest(PurgeBase):
         self.assertEqual(code, 0, out)
         self.assertIn("PRUNE", out)
         self.assertIn("preserved; all claims released", out)
-        self.assertNotIn("HOLD", out)
 
     def test_unpreserved_pool_frames_stay_held_with_opt_in(self):
         """The retention opt-in never substitutes for an archive copy."""
@@ -1184,14 +1337,14 @@ class PurgeCalibrationPolicyTest(PurgeBase):
 
     def test_mixed_light_and_calibration_holds_whole_directory(self):
         """One held pooled source holds its mixed top-level directory."""
-        self._archive_full()
+        self._archive_full(old_calibration=False)
 
         code, out, _err = self.run_purge()
 
         self.assertEqual(code, 1, out)
         self.assertIn("M31_plan-abc123_", out)
         self.assertIn("HOLD", out)
-        self.assertIn("pooled darks, biases, flats retained", out)
+        self.assertIn("within 365-day retention", out)
 
     def test_lights_only_directory_still_prunes(self):
         """A separate light-only top-level directory remains prune-eligible."""
@@ -1210,21 +1363,21 @@ class PurgeCalibrationPolicyTest(PurgeBase):
         self.assertIn("HOLD", out)  # the separate pool directory is retained
 
     def test_report_only_writes_nothing(self):
-        """The report-only policy check creates neither index nor quarantine."""
+        """Report-only predicts old calibration reclamation but writes nothing."""
         self._archive_full()
 
         code, out, _err = self.run_purge()
 
-        self.assertEqual(code, 1, out)
-        self.assertIn("HOLD", out)
+        self.assertEqual(code, 0, out)
+        self.assertIn("PRUNE", out)
         self.assertFalse(self.quarantine.exists())
         self.assertFalse(self.purge_index.exists())
 
-    def test_apply_writes_retention_receipt(self):
-        """Apply records the opt-in age decision needed by the purge gate."""
+    def test_default_apply_writes_retention_receipt_opt_in_true(self):
+        """Default apply records its enabled age decision in the receipt."""
         self._archive_full()
 
-        code, out, _err = self.run_purge("--apply", *_RECLAIM_CALIBRATION)
+        code, out, _err = self.run_purge("--apply")
 
         self.assertEqual(code, 0, out)
         [record] = self.index_records()
@@ -1239,11 +1392,25 @@ class PurgeCalibrationPolicyTest(PurgeBase):
         self.assertTrue(record["calibration_retention"]["opt_in"])
         receipt = record["retention_receipt"]
         self.assertTrue(receipt["opt_in"])
-        self.assertEqual(receipt["days"], 1)
+        self.assertEqual(receipt["days"], 365)
         self.assertEqual(receipt["expired"], 30)
         self.assertEqual(receipt["within_retention"], 0)
         self.assertEqual(receipt["timestamp_unknown"], 0)
         self.assertEqual(receipt["junk_exempt"], 0)
+
+    def test_no_purge_records_opt_in_false_for_non_calibration_quarantine(self):
+        """The opt-out is recorded even when only the light directory moves."""
+        self.seed_full()
+        self._move_calibration_to_pool()
+        self.assertEqual(self.run_archive(), 0)
+
+        code, out, _err = self.run_purge("--apply", *RETAIN_CALIBRATION)
+
+        self.assertEqual(code, 0, out)
+        records = self.index_records()
+        self.assertEqual(len(records), 1)
+        self.assertFalse(records[0]["calibration_retention"]["opt_in"])
+        self.assertNotIn("retention_receipt", records[0])
 
     def test_legacy_quarantine_without_receipt_is_kept(self):
         """A calibration-bearing legacy quarantine fails closed without proof."""
@@ -1280,11 +1447,11 @@ class PurgeCalibrationPolicyTest(PurgeBase):
         self.assertTrue(child.is_dir())
         self.assertTrue(dark.is_file())
 
-    def test_combined_apply_purge_with_opt_in(self):
-        """Combined flags quarantine then purge under the same retention receipt."""
+    def test_combined_apply_purge_uses_default_reclamation(self):
+        """Combined flags quarantine then purge under the default age gate."""
         self._archive_full()
 
-        code, out, _err = self.run_purge("--apply", "--purge", *_RECLAIM_CALIBRATION)
+        code, out, _err = self.run_purge("--apply", "--purge")
 
         self.assertEqual(code, 0, out)
         self.assertIn("purged 1 quarantined item(s)", out)
@@ -1568,11 +1735,11 @@ class PurgeManifestTrustTest(PurgeBase):
             image_type="JUNK",
         )
 
-        code, out, _err = self.run_purge()
+        code, out, _err = self.run_purge("--calibration-retention-days", "3650")
 
         self.assertEqual(code, 1, out)
         self.assertIn("HOLD", out)
-        self.assertIn("pooled darks retained", out)
+        self.assertIn("pooled darks within 3650-day retention", out)
         self.assertNotIn("PRUNE", out)
 
     def test_verified_manifest_junk_grants_age_exemption(self):
@@ -1620,11 +1787,11 @@ class PurgeManifestTrustTest(PurgeBase):
         self.assertEqual(by_plan["plan-duplicate"]["files"][0]["type"], "JUNK")
         self.assertEqual(warnings, [])
 
-        code, out, _err = self.run_purge()
+        code, out, _err = self.run_purge("--calibration-retention-days", "3650")
 
         self.assertEqual(code, 1, out)
         self.assertIn("HOLD", out)
-        self.assertIn("pooled darks retained", out)
+        self.assertIn("pooled darks within 3650-day retention", out)
         self.assertNotIn("PRUNE", out)
 
 
@@ -1733,6 +1900,31 @@ class PurgeReceiptTest(PurgeBase):
         issue = purge_mod._receipt_issue(record)
 
         self.assertEqual(issue, "calibration retained by policy")
+
+    def test_opt_out_receipt_keeps_calibration_quarantine_child(self):
+        """A legacy opt-out receipt remains held under default-on reclamation."""
+        self.seed_full()
+        child = self.quarantine / "opt-out-receipt"
+        child.mkdir(parents=True)
+        dark = child / "dark.fits"
+        dark.write_bytes(b"dark calibration")
+        record = {
+            "action": "quarantine",
+            "dir": child.name,
+            "quarantine": ".quarantine/opt-out-receipt",
+            "claimants": [],
+            **self._record(),
+        }
+        record["retention_receipt"]["opt_in"] = False
+        self.purge_index.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+        code, out, _err = self.run_purge("--purge")
+
+        self.assertEqual(code, 1, out)
+        self.assertIn("calibration retained by policy", out)
+        self.assertIn("kept in quarantine", out)
+        self.assertTrue(child.is_dir())
+        self.assertTrue(dark.is_file())
 
     def test_receipt_rejects_non_dict_pooled_counts(self):
         """Pooled frame counts must be an image-type mapping."""

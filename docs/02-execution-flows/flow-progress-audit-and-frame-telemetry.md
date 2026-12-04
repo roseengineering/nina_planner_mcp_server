@@ -282,8 +282,10 @@ When `sequence_deepsky` builds a N.I.N.A. target container (`sequence/builders.p
 |---|---|---|---|
 | `"LIGHT"` | `group.filter_name` | `group.exposure_time_seconds` ($\pm 0.05\text{ s}$) | Light frames must match the pointing's token, filter, and sub-exposure duration (`line 514`). |
 | `"FLAT"` | `group.filter_name` | `None` (unconstrained) | N.I.N.A.'s `SkyFlat` dynamically adapts exposure time to hit target histogram ADU (`lines 508-509`). |
-| `"DARK"` | `None` (unconstrained) | `group.exposure_time_seconds` ($\pm 0.05\text{ s}$) | Dark current scales with integration time, independent of filter wheel position (`lines 510-511`). |
+| `"DARK"` | `None` (unconstrained) | `group.exposure_time_seconds` ($\pm 0.05\text{ s}$) plus light-derived calibration fields | Gain, offset, binning, and temperature are derived from this plan's attributed light rows in `ImageMetaData.csv`; camera identity is not matched. |
 | `"BIAS"` | `None` (unconstrained) | `None` (unconstrained) | Bias exposures have `0s` duration and no filter dependency (`lines 512-513`). |
+
+For dark matching, gain, offset, and binning must match exactly. Temperature prefers measured `CameraTemp`, falls back to `CameraTargetTemp`, and uses a `1.0 °C` tolerance. If a light-reference field is missing, it is unconstrained; if the reference has a value and a dark row lacks that field, that row does not match. The plan schema remains unchanged: each `dark_frames` entry still contains only exposure and count. `load_sequence(action="dark")` uses the earliest attributed light's available gain/offset/binning when acquiring darks, falling back to camera defaults (`-1`, `-1`, `1x1`) when no light metadata is available.
 
 #### 5. Fail-Closed Quality Filtering (`_quality_accepted`, `progress.py:312-357`)
 In `ImageMetaData.csv`, N.I.N.A.'s Session Metadata plugin serializes unmeasured ASCOM metrics as `0` (or `0.0`). `_quality_accepted` enforces **fail-closed sentinel semantics** on `LIGHT` rows:
@@ -389,7 +391,7 @@ sequenceDiagram
         end
 
         Audit->>Img: Scan root.iterdir() (skipping _prunable_dir) against tokens_longest_first (plans.py:976-1018)
-        Note over Audit,Img: • Unmatched dirs with .fits/.fits.fz -> unclaimed[] (for orphans)<br/>• Matched dirs -> bad_files[matched_key] += _count_fits(entry).get("bad_light", 0)
+        Note over Audit,Img: • Matched dirs -> bad_files[matched_key] += _count_fits(entry).get("bad_light", 0)<br/>• Unmatched reserved calibration-pool names -> skip orphan check<br/>• Other unmatched dirs with .fits/.fits.fz -> unclaimed[] (for orphans)
 
         loop For each (_path, plan) in audited (plans.py:1024-1079)
             loop For each pointing i in 1..len(plan.pointings) (plans.py:1027-1049)
@@ -436,9 +438,11 @@ flowchart TD
 
     DiskScan --> TokenMatch{"entry.name.endswith(token)\nfor token in tokens_longest_first?"}
     TokenMatch -- "Matched" --> CountBad["bad_files[matched_key] += _count_fits(entry).get('bad_light', 0)\n(counts BAD_*.fits / BAD_*.fits.fz under light/)\n(plans.py:444-472, 1016-1018)"]
-    TokenMatch -- "Unmatched" --> HasFits{"Contains any .fits / .fits.fz\nin _walk_visible(entry)?\n(plans.py:1004-1009)"}
+    TokenMatch -- "Unmatched" --> CalibrationName{"Top-level calibration-pool name?\nDARK|FLAT|BIAS|CAL|CALIBRATION\n(exact or followed by _ / -; case-insensitive)"}
+    CalibrationName -- "Yes" --> NextDir["Skip orphan reporting"]
+    CalibrationName -- "No" --> HasFits{"Contains any .fits / .fits.fz\nin _walk_visible(entry)?\n(plans.py:1004-1009)"}
     HasFits -- "Yes" --> AddOrphan["unclaimed.append(entry)\n-> summarized in orphans[] if include_orphans"]
-    HasFits -- "No" --> NextDir["Ignore directory"]
+    HasFits -- "No" --> NextDir
 
     CountBad & AddOrphan & NextDir --> BuildRows["Build rows_out for each plan in audited (plans.py:1024-1081):\n• Lights: per-pointing plan_progress (no quality filter), _junk_count, bad_light\n• Calibration: plan-level plan_progress (pointing 1 anchor), own_rows (_own_token_rows), _junk_count\n• Classify each row via 7-state _status_for (plans.py:545-599)"]
 
@@ -481,7 +485,7 @@ Because `read_imaging_csv` drops rows whose files were renamed to `BAD_<name>`, 
      counts[bucket] = counts.get(bucket, 0) + 1
      ```
    - `audit_plans` accumulates `_count_fits(entry).get("bad_light", 0)` into `bad_files[matched_key]` (`lines 1016-1018`), which is reported as `"bad"` on each light row (`line 654`).
-3. **Orphan Detection (`lines 1001-1010, 1123-1134`):** Any visible directory in `root.iterdir()` that matches **no** token in `all_loaded` (even unshot plans claim their tokens, so an unshot plan's folders are never orphans) and contains at least one `.fits` / `.fits.fz` file is appended to `unclaimed`. When `include_orphans=True`, each `unclaimed` directory is summarized via `_count_fits(entry)` into `orphans`:
+3. **Orphan Detection (`lines 1001-1010, 1123-1134`):** A visible directory that matches a known token is handled as a claimed landing directory. For an unmatched top-level directory, names `DARK`, `FLAT`, `BIAS`, `CAL`, or `CALIBRATION`, optionally followed by `_` or `-` and any suffix (case-insensitive), are reserved calibration-pool names and are skipped for orphan reporting. Other unmatched directories with at least one `.fits` / `.fits.fz` file—including tokenless light pools and arbitrary folders—are appended to `unclaimed`. A name such as `DARK2026` is not exempt. When `include_orphans=True`, each `unclaimed` directory is summarized via `_count_fits(entry)` into `orphans`:
    ```python
    {"dir": entry.name, "frames": sum(counts.values()), "types": counts, "note": "no plan file with this plan_id"}
    ```

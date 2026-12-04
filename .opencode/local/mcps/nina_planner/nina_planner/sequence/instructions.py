@@ -396,18 +396,28 @@ def dither_after_exposures(exposures: int) -> dict[str, Any]:
     ) | {"AfterExposures": exposures}
 
 
-def take_exposure(exposure: float, image_type: str) -> dict[str, Any]:
-    """Single exposure: ``exposure`` seconds, camera-default gain/offset, 1×1 binning."""
+def take_exposure(
+    exposure: float,
+    image_type: str,
+    *,
+    gain: int | None = None,
+    offset: int | None = None,
+    binning: int | None = None,
+) -> dict[str, Any]:
+    """Single exposure with optional gain, offset and square binning overrides."""
     return _child(
         "NINA.Sequencer.SequenceItem.Imaging.TakeExposure, NINA.Sequencer"
     ) | {
         "ImageType": image_type,
         "ExposureTime": exposure,
-        "Gain": -1,
-        "Offset": -1,
+        "Gain": -1 if gain is None else gain,
+        "Offset": -1 if offset is None else offset,
         "ExposureCount": 0,
         "Binning": _child("NINA.Core.Model.Equipment.BinningMode, NINA.Core")
-        | {"X": 1, "Y": 1},
+        | {
+            "X": 1 if binning is None else binning,
+            "Y": 1 if binning is None else binning,
+        },
     }
 
 
@@ -418,6 +428,10 @@ def smart_exposure(
     filter_name: str | None = None,
     filter_position: int | None = None,
     dither: int = 0,
+    *,
+    gain: int | None = None,
+    offset: int | None = None,
+    binning: int | None = None,
 ) -> dict[str, Any]:
     """Container of ``count`` exposures, with optional filter switch and dither.
 
@@ -445,7 +459,13 @@ def smart_exposure(
         triggers=[dither_after_exposures(dither)],
         instructions=[
             switch_filter(filter_name, filter_position),
-            take_exposure(exposure, image_type),
+            take_exposure(
+                exposure,
+                image_type,
+                gain=gain,
+                offset=offset,
+                binning=binning,
+            ),
         ],
     )
 

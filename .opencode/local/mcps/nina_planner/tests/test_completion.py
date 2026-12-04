@@ -316,6 +316,165 @@ class CalibrationAgeCompletionTest(unittest.TestCase):
         self.assertFalse(report.done)
         self.assertFalse(report.calibration_complete)
 
+    def test_dark_credit_requires_the_attributed_lights_reference(self):
+        """Only matching dark settings count toward archive completion."""
+        plan = _plan()
+        lights = _lights(2)
+        for row in lights:
+            row.update(
+                gain="100",
+                offset="20",
+                binning="1x1",
+                camera_target_temp="-10",
+            )
+        matching = _row(
+            image_type="DARK",
+            target="Calibration pool",
+            duration="60.0",
+            file_path="/pool/matching-dark.fits",
+        )
+        matching.update(
+            gain="100",
+            offset="20",
+            binning="1X1",
+            camera_temp="-10.5",
+        )
+        mismatched = _row(
+            image_type="DARK",
+            target="Calibration pool",
+            duration="60.0",
+            file_path="/pool/mismatched-dark.fits",
+        )
+        mismatched.update(
+            gain="200",
+            offset="20",
+            binning="1x1",
+            camera_temp="-10",
+        )
+        rows = [
+            *lights,
+            *_calibration(2, "FLAT"),
+            matching,
+            mismatched,
+            *_calibration(2, "BIAS"),
+        ]
+
+        report = plan_done(plan, rows, now=_now())
+
+        dark = next(group for group in report.calibration if group.frame_type == "dark")
+        self.assertEqual(dark.acquired, 1)
+        self.assertEqual(
+            [row["file_path"] for row in report.credited["dark"]],
+            ["/pool/matching-dark.fits"],
+        )
+        self.assertEqual(report.calibration[1].reference["gains"], [100])
+        diagnostic_dark = next(
+            group
+            for group in report.pointings[0].calibration_diagnostic_groups
+            if group.frame_type == "dark"
+        )
+        self.assertEqual(diagnostic_dark.reference["gains"], [100])
+        self.assertFalse(report.done)
+
+    def test_out_of_window_dark_still_credits_when_reference_matches(self):
+        """Settings matching does not age-gate archive calibration credit."""
+        plan = _plan()
+        lights = _lights(2)
+        for row in lights:
+            row.update(gain="100", offset="20", binning="1x1")
+        late = _SESSION + timedelta(days=30)
+        dark = _row(
+            image_type="DARK",
+            target="Calibration pool",
+            duration="60.0",
+            file_path="/pool/late-dark.fits",
+            exposure_start=(late).strftime(_STAMP),
+        )
+        dark.update(gain="100", offset="20", binning="1x1")
+        rows = [
+            *lights,
+            *_calibration(2, "FLAT", at=late),
+            dark,
+            *_calibration(2, "BIAS", at=late),
+        ]
+
+        report = plan_done(plan, rows, now=_now(days=31))
+
+        dark_group = next(
+            group for group in report.calibration if group.frame_type == "dark"
+        )
+        self.assertEqual(dark_group.acquired, 1)
+        self.assertEqual(dark_group.out_of_window_acquired, 1)
+
+    def test_timestamp_less_light_contributes_dark_reference(self):
+        """A timestamp-less light still constrains age-independent dark credit."""
+        plan = _plan(
+            light_frames=[
+                {"filter_name": "LP", "exposure_time_seconds": 60.0, "total_count": 2}
+            ],
+            flat_frames=[{"filter_name": "LP", "total_count": 1}],
+            dark_frames=[{"exposure_time_seconds": 60.0, "total_count": 1}],
+            bias_frames=[{"total_count": 1}],
+        )
+        lights = _lights(2)
+        lights[1].pop("exposure_start_utc")
+        lights[1].update(
+            gain="100",
+            offset="20",
+            binning="1x1",
+            camera_temp="-12.0",
+            camera_target_temp="-10.0",
+        )
+        late = _SESSION + timedelta(days=30)
+        mismatched = _row(
+            image_type="DARK",
+            target="Calibration pool",
+            duration="60.0",
+            file_path="/pool/mismatched-dark.fits",
+            exposure_start=(late + timedelta(minutes=1)).strftime(_STAMP),
+        )
+        mismatched.update(
+            gain="200",
+            offset="20",
+            binning="1x1",
+            camera_temp="-12.0",
+        )
+        matching = _row(
+            image_type="DARK",
+            target="Calibration pool",
+            duration="60.0",
+            file_path="/pool/matching-dark.fits",
+            exposure_start=late.strftime(_STAMP),
+        )
+        matching.update(
+            gain="100",
+            offset="20",
+            binning="1X1",
+            camera_temp="-12.5",
+        )
+        rows = [
+            *lights,
+            mismatched,
+            matching,
+            *_calibration(1, "FLAT"),
+            *_calibration(1, "BIAS"),
+        ]
+
+        report = plan_done(plan, rows, now=_now(days=31))
+
+        dark = next(group for group in report.calibration if group.frame_type == "dark")
+        self.assertEqual(dark.acquired, 1)
+        self.assertEqual(dark.out_of_window_acquired, 1)
+        self.assertEqual(
+            [row["file_path"] for row in report.credited["dark"]],
+            ["/pool/matching-dark.fits"],
+        )
+        self.assertEqual(dark.reference["gains"], [100])
+        self.assertEqual(dark.reference["offsets"], [20])
+        self.assertEqual(dark.reference["binnings"], ["1x1"])
+        self.assertEqual(dark.reference["temperatures"], [-12.0])
+        self.assertTrue(report.done)
+
     def test_window_report_marks_calibration_expired(self):
         """A done plan leaning on old frames reports the expired window."""
         plan = _plan()

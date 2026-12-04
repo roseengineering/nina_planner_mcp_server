@@ -111,6 +111,10 @@ def target_payload_darks(
     profile: ObservatoryProfile,
     bias: bool = False,
     variant: str = "wheel",
+    *,
+    gain: int | None = None,
+    offset: int | None = None,
+    binning: int | None = None,
 ) -> list[dict[str, Any]]:
     """The Target-area content of a darks/bias step.
 
@@ -155,6 +159,9 @@ def target_payload_darks(
                         image_type=image_type,
                         filter_name=dark_filter,
                         filter_position=dark_position,
+                        gain=gain,
+                        offset=offset,
+                        binning=binning,
                     )
                 ],
             )

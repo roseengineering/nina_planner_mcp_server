@@ -11,7 +11,7 @@ The `nina-archive` / `nina-purge` CLIs are **not on PATH** — run every one of 
 
 ```bash
 uv run --project .opencode/local/mcps/nina_planner nina-archive --dest "$DEST" --dry-run --explain-progress
-uv run --project .opencode/local/mcps/nina_planner nina-purge --dest "$DEST"
+uv run --project .opencode/local/mcps/nina_planner nina-purge --dest "$DEST" --purge-calibration --calibration-retention-days 365
 ```
 
 Every bare `nina-archive …` / `nina-purge …` command in the steps below means `uv run --project .opencode/local/mcps/nina_planner <command>`. If `uv` is missing, stop and tell the user (`brew install uv`).
@@ -70,6 +70,15 @@ never bypasses the not-done gate. A folder an earlier `--all` run left with
 no `--force` needed. Originals are copied, never moved. Pass `--imaging-root`
 if N.I.N.A. is down.
 
+**Dark matching uses the plan's attributed `LIGHT` rows in `ImageMetaData.csv`.**
+Gain, offset, and binning must match exactly. Temperature prefers measured
+`CameraTemp`, falls back to `CameraTargetTemp`, and uses a `1.0 °C` tolerance.
+If the light reference has no value for a field, that field is unconstrained;
+if a dark row lacks a field the lights provide, it does not match.
+`load_sequence(action="dark")` uses the earliest light's gain, offset, and
+binning, falling back to camera defaults (gain/offset `-1`, binning `1x1`)
+when no light metadata is available.
+
 Before upload, confirm the newly committed manifest has
 `archive_integrity.status: "verified"` and matching distinct selected/copied
 source counts. `manifest.complete` is the archive-done verdict, not the
@@ -93,12 +102,12 @@ Run `NINA_VERIFY_CMD`. If it reports anything pending or different, stop: do not
 
 `nina-purge` reads the `manifest.json` files under `DEST` and never modifies `DEST`.
 
-1. `nina-purge --dest "$DEST"` (report only). Show the verdict table.
-2. **Ask the user** before `nina-purge --dest "$DEST" --apply`. This moves folders into `.quarantine/`; nothing is deleted. It refuses while a sequence is running. The quarantined plans' JSON files now read as `NEVER_SHOT` — do **not** move them by hand: the next step's `--purge` removes them after its gates pass (their verbatim `plan.json` is in the archive; `purge.py` prints the names after `--apply`).
+1. `nina-purge --dest "$DEST" --purge-calibration --calibration-retention-days 365` (report only). Show the verdict table.
+2. **Ask the user** before `nina-purge --dest "$DEST" --apply --purge-calibration --calibration-retention-days 365`. This moves folders into `.quarantine/`; nothing is deleted. It refuses while a sequence is running. The quarantined plans' JSON files now read as `NEVER_SHOT` — do **not** move them by hand: the next step's `--purge` removes them after its gates pass (their verbatim `plan.json` is in the archive; `purge.py` prints the names after `--apply`).
 
-> **Calibration-retention warning:** Ordinary pooled `DARK/BIAS/FLAT` sources are retained by default, even after every current claimant releases. Deleting them requires `--purge-calibration` and an age-qualified `ExposureStartUTC`; the threshold is 365 days by default and can be set with `--calibration-retention-days N`. A top-level directory mixing lights and calibration is held as a unit. A legacy `.quarantine/` child without a complete, consistent retention receipt is kept with a `restore and re-classify` diagnostic. Archived copies under `DEST` are not reused by `load_sequence`. The CLI has no `--yes` prompt and does not verify a cloud copy; the confirmations in this skill and `NINA_VERIFY_CMD` provide those human and cloud-verification gates.
+> **Calibration-retention warning:** Ordinary pooled `DARK/BIAS/FLAT` sources are reclaimed by default after 365 days when every discovered claimant is released and the source is preserved. `--no-purge-calibration` opts out and retains ordinary calibration; `--calibration-retention-days N` changes the age threshold (default `365`). This skill explicitly passes `--purge-calibration --calibration-retention-days 365` to keep the policy visible. Top-level directories remain all-or-nothing: a directory mixing lights and calibration is held as a unit if any recorded frame is held. A legacy `.quarantine/` child without a complete, consistent retention receipt is kept with a `restore and re-classify` diagnostic. Archived copies under `DEST` are not reused by `load_sequence`. The CLI has no `--yes` prompt and does not verify a cloud copy; the confirmations in this skill and `NINA_VERIFY_CMD` provide those human and cloud-verification gates.
 
-3. **Ask again** before `nina-purge --dest "$DEST" --purge`. This deletes for real and is irreversible — and it also removes each purged plan's original plan JSON, the step that clears the `NEVER_SHOT` leftover.
+3. **Ask again** before `nina-purge --dest "$DEST" --purge --purge-calibration --calibration-retention-days 365`. This deletes for real and is irreversible — and it also removes each purged plan's original plan JSON, the step that clears the `NEVER_SHOT` leftover.
 
 ## 5. Clean up the local archive
 

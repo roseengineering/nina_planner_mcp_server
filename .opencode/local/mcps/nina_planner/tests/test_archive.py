@@ -996,6 +996,76 @@ class ArchiveGateTest(ArchiveBase):
 class ArchiveEligibilityExplanationTest(ArchiveBase):
     """The CLI report exposes the same detailed progress used for the gate."""
 
+    def test_archive_matches_and_records_light_derived_dark_reference(self):
+        """Only matching darks ship, and eligibility explains their settings."""
+        plan = _plan(
+            light_frames=[
+                {"filter_name": "L", "exposure_time_seconds": 60.0, "total_count": 1}
+            ],
+            flat_frames=[{"filter_name": "L", "total_count": 1}],
+            dark_frames=[{"exposure_time_seconds": 60.0, "total_count": 1}],
+            bias_frames=[{"total_count": 1}],
+        )
+        self.seed_full(
+            plan=plan, light_count=1, flat_count=1, dark_count=1, bias_count=1
+        )
+        light_rows = self.csv_rows()["LIGHT"]
+        light_rows[0].update(
+            {"Gain": "100", "Offset": "20", "Binning": "1X1", "CameraTargetTemp": "-10"}
+        )
+        self.write_metadata("LIGHT", light_rows)
+
+        dark_rows = self.csv_rows()["DARK"]
+        dark_rows[0].update(
+            {"Gain": "100", "Offset": "20", "Binning": "1x1", "CameraTemp": "-10.5"}
+        )
+        mismatch = (
+            self.root / "POOL_plan-shared999_" / "2026-09-20" / "DARK" / "wrong.fits"
+        )
+        mismatch.parent.mkdir(parents=True, exist_ok=True)
+        mismatch.write_bytes(b"mismatched dark")
+        dark_rows.append(
+            {
+                **dark_rows[0],
+                "FilePath": str(mismatch),
+                "Gain": "200",
+            }
+        )
+        self.write_metadata("DARK", dark_rows)
+
+        code, _out, err = self.run_cli()
+
+        self.assertEqual(code, 0, err)
+        base = self.dest / self.folders()[0]
+        archived_darks = list((base / "darks").glob("*.fits"))
+        self.assertEqual(len(archived_darks), 1)
+        self.assertNotEqual(archived_darks[0].name, mismatch.name)
+        manifest = json.loads((base / archive_mod._MANIFEST_NAME).read_text())
+        eligibility = manifest["eligibility"]
+        dark_group = next(
+            group
+            for group in eligibility["calibration"]
+            if group["frame_type"] == "DARK"
+        )
+        expected_reference = {
+            "gains": [100],
+            "offsets": [20],
+            "binnings": ["1x1"],
+            "temperatures": [-10.0],
+            "temperature_tolerance_c": 1.0,
+            "preferred_gain": 100,
+            "preferred_offset": 20,
+            "preferred_binning": "1x1",
+            "preferred_temperature": -10.0,
+        }
+        self.assertEqual(dark_group["reference"], expected_reference)
+        pointing_dark = next(
+            group
+            for group in eligibility["pointings"][0]["groups"]
+            if group["frame_type"] == "dark"
+        )
+        self.assertEqual(pointing_dark["reference"], expected_reference)
+
     def test_shared_pool_credit_is_explained_and_stages_by_default(self):
         """Matching pool rows satisfy calibration groups with zero owned rows."""
         plan = _plan(

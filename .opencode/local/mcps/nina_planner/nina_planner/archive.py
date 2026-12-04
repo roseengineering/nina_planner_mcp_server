@@ -456,6 +456,7 @@ def _eligibility_facts(
                     "blocks_gate": False,
                     "window_open": diagnostic.window_open,
                     "window_end": diagnostic.window_end,
+                    "reference": diagnostic.reference,
                 }
                 if group_index <= len(source_counts):
                     group.update(source_counts[group_index - 1])
@@ -495,6 +496,7 @@ def _eligibility_facts(
             "unknown_source_acquired": group.unknown_source_acquired,
             "window_open": group.window_open,
             "window_end": group.window_end,
+            "reference": group.reference,
             # A never-shot plan's blocker is its lights: its calibration groups
             # are empty only because nothing was acquired, so they must not
             # read as the reason the gate is closed.

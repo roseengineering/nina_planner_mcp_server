@@ -668,6 +668,21 @@ class JsonTemplateBuildersTest(unittest.TestCase):
         self._assert_clr_type(result, "TakeExposure")
         self.assertEqual(result["ImageType"], "LIGHT")
         self.assertEqual(result["ExposureTime"], 60.0)
+        self.assertEqual(result["Gain"], -1)
+        self.assertEqual(result["Offset"], -1)
+        self.assertEqual(result["Binning"]["X"], 1)
+        self.assertEqual(result["Binning"]["Y"], 1)
+
+    def test_take_exposure_accepts_custom_calibration_settings(self):
+        """A dark exposure carries its supplied gain, offset and binning."""
+        from nina_planner.sequence import take_exposure
+
+        result = take_exposure(60.0, "DARK", gain=120, offset=35, binning=2)
+
+        self.assertEqual(result["Gain"], 120)
+        self.assertEqual(result["Offset"], 35)
+        self.assertEqual(result["Binning"]["X"], 2)
+        self.assertEqual(result["Binning"]["Y"], 2)
 
 
 class SequenceBuildersTest(unittest.TestCase):
@@ -975,6 +990,26 @@ class DitherTriggerTest(unittest.TestCase):
             "Guider.DitherAfterExposures, NINA.Sequencer",
         )
         self.assertEqual(dither["AfterExposures"], 0)
+
+    def test_smart_exposure_passes_custom_camera_settings(self):
+        """SmartExposure forwards settings to its positional TakeExposure child."""
+        from nina_planner.sequence import smart_exposure
+
+        take = _find_items(
+            smart_exposure(
+                count=2,
+                exposure=60.0,
+                image_type="DARK",
+                gain=100,
+                offset=25,
+                binning=2,
+            ),
+            "Imaging.TakeExposure, NINA.Sequencer",
+        )[0]
+
+        self.assertEqual(take["Gain"], 100)
+        self.assertEqual(take["Offset"], 25)
+        self.assertEqual((take["Binning"]["X"], take["Binning"]["Y"]), (2, 2))
 
     def test_smart_exposure_emits_the_trigger_when_asked(self):
         """With dither=4 SmartExposure's trigger carries AfterExposures=4."""
@@ -1905,6 +1940,33 @@ class SequenceBehaviorTest(unittest.TestCase):
         # SmartExposure stores ImageType inside its instructions
         takes = _find_items(smart[0], "Imaging.TakeExposure, NINA.Sequencer")
         self.assertTrue(all(t["ImageType"] == "DARK" for t in takes))
+
+    def test_dark_payload_passes_calibration_settings_to_every_group(self):
+        """Every dark group carries the reference settings in its exposure."""
+        from nina_planner.sequence import target_payload_darks
+
+        plan = self._plan(
+            dark_frames=[
+                {"exposure_time_seconds": 60.0, "total_count": 1},
+                {"exposure_time_seconds": 120.0, "total_count": 2},
+            ]
+        )
+        result = target_payload_darks(
+            plan,
+            equipment=ObservatoryEquipment(),
+            profile=_profile(),
+            gain=100,
+            offset=25,
+            binning=2,
+        )
+
+        takes = _find_items(result, "Imaging.TakeExposure, NINA.Sequencer")
+        self.assertEqual(len(takes), 2)
+        self.assertTrue(all(take["Gain"] == 100 for take in takes))
+        self.assertTrue(all(take["Offset"] == 25 for take in takes))
+        self.assertTrue(
+            all(take["Binning"]["X"] == take["Binning"]["Y"] == 2 for take in takes)
+        )
 
     def test_darks_announce_no_exposing_events(self):
         """Darks emit no EXPOSING-* bracket — only the step stays bracketed.

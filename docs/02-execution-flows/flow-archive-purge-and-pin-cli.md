@@ -10,7 +10,7 @@ The observatory's capture-to-cloud lifecycle is orchestrated across one MCP diag
 1. Content-derived plan IDs are pinned before any plan JSON edit so existing frames on disk never lose attribution (`nina-pin-id`).
 2. Completed plans (and their attributed lights, pooled calibration frames, joined weather CSVs, and own-token `junk/` frames) are atomically staged and committed into `<dest>/<stem>__<plan_id>/` (`nina-archive`).
 3. Every live own-token frame is recorded in `manifest.json` (either under its type folder or under `junk/`), guaranteeing `preserved(F)` can be satisfied for `nina-purge`.
-4. `nina-purge` offers report-only, `--apply`, and `--purge` CLI phases but prompts for nothing; the archive-lifecycle skill asks for two confirmations. `--apply --purge` can be combined in one invocation, so use separate approvals in the skill flow. Shared calibration is held by default even after every claimant releases.
+4. `nina-purge` offers report-only, `--apply`, and `--purge` CLI phases but prompts for nothing; the archive-lifecycle skill asks for two confirmations. `--apply --purge` can be combined in one invocation, so use separate approvals in the skill flow. Preserved, released ordinary shared calibration is reclaimed by default after 365 days; `--no-purge-calibration` opts out.
 
 ```mermaid
 stateDiagram-v2
@@ -177,9 +177,11 @@ sequenceDiagram
 
 ## 5. Flow 3: Manifest-Verified Quarantine & Permanent Purge (`nina-purge`)
 
-Implemented in `nina_planner/purge.py:1-1682`. `nina-purge` frees space in the N.I.N.A. imaging root only when every frame in a top-level directory is **preserved** (listed by source `file_path` in a committed `<dest>/*/manifest.json`), all of its claimants are released, and its retention gate passes. Ordinary shared calibration additionally requires `--purge-calibration` and an age-qualified `ExposureStartUTC`.
+Implemented in `nina_planner/purge.py:1-1682`. `nina-purge` frees space in the N.I.N.A. imaging root only when every frame in a top-level directory is **preserved** (listed by source `file_path` in a committed `<dest>/*/manifest.json`), all of its claimants are released, and its retention gate passes. Ordinary shared calibration is reclaimed by default when its `ExposureStartUTC` meets the retention age (365 days); `--no-purge-calibration` opts out, and `--calibration-retention-days N` changes the age.
 
 Purge builds the same project-wide token inventory with `--dest` excluded, then scopes it around archive `_select_frames` and `completion.plan_done` without changing those helper signatures or return values. A `finally`-reset context restores any previous inventory even when selection or progress raises. Ambiguous tokens remain unclaimed, and the separate calibration-retention gate applies in addition to the existing deletion/manifest gates.
+
+Dark claims and archive eligibility use the plan's attributed light metadata: darks must match exposure plus gain, offset, binning, and temperature from `ImageMetaData.csv`. Gain/offset/binning match exactly; measured `CameraTemp` is preferred, with `CameraTargetTemp` as fallback and a `1.0 °C` tolerance. Missing light-reference fields are unconstrained; missing dark fields fail closed when constrained. Camera identity is not matched.
 
 When a manifest includes the additive `archive_integrity` receipt, purge validates its counts and unique source identities and confirms every listed archive-relative file exists at the recorded size before trusting its `files[].source` paths as preserved. Legacy v2 manifests without that field remain readable; an invalid new receipt is ignored with a warning, so its sources stay held.
 
@@ -195,7 +197,7 @@ sequenceDiagram
     participant Mut as _quarantine / _purge_quarantine / _sweep_plan_files<br/>(purge.py:760-1163)
     participant FS as Filesystem (<imaging_root>, <dest>, <project_dir>)
 
-    CLI->>Run: nina-purge [--dest .archive] [--apply] [--purge] [--purge-calibration] [--calibration-retention-days N]
+    CLI->>Run: nina-purge [--dest .archive] [--apply] [--purge] [--purge-calibration | --no-purge-calibration] [--calibration-retention-days N]
     Run->>Run: Resolve imaging root & verify not _inside(dest, root) (1271-1286)
     Run->>FS: Read ImageMetaData.csv (report_dropped=True) (1288-1296)
     Run->>PUtil: load_plan_token_inventory(project_dir, exclude_paths=[dest])
@@ -239,5 +241,5 @@ sequenceDiagram
    - **Gate 1 (`lines 263-272`):** The plan's committed archive directory `<dest>/<folder>/` and `<dest>/<folder>/plan.json` must exist on disk (`archive_ok=True`).
    - **Gate 2 (`lines 273-283`):** `<dest>/<folder>/plan.json` must be **byte-identical** (`read_bytes()`) to the live project plan JSON. Any post-archive edit marks the archive `stale=True`, refuses to release or delete that plan's frames/file (`lines 1372-1373, 1430-1432`), and exits `1` (`lines 1659-1660`) until `nina-archive --force` refreshes it.
    - **Gate 3 (`lines 263-264`):** The plan file must not reside inside `--dest` (checked first in `_plan_file_gate` and excluded during discovery at `lines 1348-1350`).
-3. **Shared Calibration Pool Hold (`_classify` at `495-694`):** Claimant release is no longer sufficient to prune ordinary shared calibration. A frame `F` must be preserved, every claimant must be released, and its retention gate must pass. By default, calibration retention holds the directory even after all claimants release; only `--purge-calibration` plus an age-qualified `ExposureStartUTC` can make ordinary `DARK/BIAS/FLAT` eligible.
+3. **Shared Calibration Reclamation (`_classify` at `495-694`):** Claimant release is not sufficient by itself to prune ordinary shared calibration. A frame `F` must be preserved, every claimant must be released, and its retention age must pass. By default, preserved ordinary `DARK/BIAS/FLAT` is eligible after 365 days; `--no-purge-calibration` retains it, and `--calibration-retention-days N` changes the threshold. `--purge-calibration` remains accepted to explicitly request the default policy.
 4. **Unrecorded Files & Empty-CSV Directory Hold (`_classify` at `495-694`, `_unrecorded_count` at `218-229`, `_quarantine` at `760-850`):** A directory with zero recorded CSV frames and zero `BAD_` rejects is held (`"no recorded frames (unrecorded files are never classified)"`, `lines 670-672`). When a directory *does* contain prunable recorded frames (and zero held frames), any non-sidecar files not in `ImageMetaData.csv` ride along into `.quarantine/`, where `_unrecorded_count` tallies them into the `purge-index.jsonl` record (`"unrecorded"`) and prints `"⚠ <dir>: <N> unrecorded file(s) rode along — inspect before --purge"`.
