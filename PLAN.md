@@ -25,8 +25,8 @@ _None — catalog only._
 - Lights: `L`, 10.0 s, 90 frames. Calibration: 20 × `L` flats, 20 × 10.0 s
   darks, 20 bias.
 - `cooler.on: false`, `batch_size: 10`, `calibration_window_days: 7`,
-  `constraints` from Rules below, `autofocus`/`guiding` as in
-  `plans/m15_..._20261003T112008.json`.
+  `constraints` from Rules below, and the standard `autofocus`/`guiding`
+  settings.
 - `large_for_field` → framing/mosaic care, not a single blind pointing.
 
 ## Rules
