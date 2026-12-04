@@ -28,10 +28,12 @@ orphans — prunable when preserved, reported and kept otherwise.
 
 Claims reuse ``archive._select_frames`` verbatim — the same attribution
 ``nina-archive`` ships — so a light is claimed only by the plan whose
-``_{plan_id}_`` token it carries, while pooled calibration (flats by
-type+filter, darks by type+exposure and the available gain/offset/binning/
-temperature settings of attributed lights, bias by type, regardless of age)
-may be claimed by EVERY plan that would credit it. Those archived copies
+``_{plan_id}_`` token it carries, while pooled calibration (flats by type,
+usable path, exact filter and calibration window; darks by type+exposure and
+the available gain/offset/binning/temperature settings of attributed lights;
+biases by type, regardless of age) may be
+claimed by EVERY plan that would credit it. Darks use measured
+``CameraTemp`` only; ``CameraTargetTemp`` is never used. Those archived copies
 are not reused by ``load_sequence``, which reads only the live imaging root, so
 preserved, released pooled ``DARK``/``BIAS``/``FLAT`` sources older than
 ``--calibration-retention-days`` (365 days by default) are reclaimed by

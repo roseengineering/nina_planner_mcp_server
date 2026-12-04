@@ -1011,7 +1011,7 @@ class ArchiveEligibilityExplanationTest(ArchiveBase):
         )
         light_rows = self.csv_rows()["LIGHT"]
         light_rows[0].update(
-            {"Gain": "100", "Offset": "20", "Binning": "1X1", "CameraTargetTemp": "-10"}
+            {"Gain": "100", "Offset": "20", "Binning": "1X1", "CameraTemp": "-10"}
         )
         self.write_metadata("LIGHT", light_rows)
 

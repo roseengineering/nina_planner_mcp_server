@@ -29,10 +29,13 @@ Frame selection: lights reuse the attribution matchers behind
 so "archived" means "attributed to this plan" — a deliberate superset of what
 progress *credits* for lights (attribution is token-only: every pointing of a
 mosaic, any filter/exposure, surplus included). Calibration copies the rows
-``completion.plan_done`` credits (plan-level and shared-pool, matched by
-type+filter / type+exposure / type alone, with in-window frames preferred but
-age never a gate) PLUS any in-window matching pool frame, so surplus beyond
-every group's total is still preserved rather than stranded. Out-of-window
+``completion.plan_done`` credits (plan-level and shared-pool) PLUS any
+in-window matching pool frame, so surplus beyond every group's total is still
+preserved rather than stranded. Flats match FLAT type, usable path, exact
+filter, and the calibration window. Darks match type+exposure and available
+light-derived settings; biases match by type. Temperatures use measured
+``CameraTemp`` only for darks; ``CameraTargetTemp`` is never used. In-window
+frames are preferred, but age never gates archive-done credits; out-of-window
 surplus is not copied.
 
 Decisions: originals are always COPIED, never moved; a plan is archivable
