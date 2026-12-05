@@ -582,11 +582,11 @@ class PlanProgressTest(unittest.TestCase):
         self.assertEqual(progress["dark"][0]["acquired_count"], 0)
 
     def test_flat_progress_ignores_exposure_mismatch(self):
-        """Flat exposure is ignored; the optional temperature gate is disabled."""
+        """Flat exposure and temperature are ignored; only filter and window apply."""
         # Flat specs carry no exposure at all now (N.I.N.A. picks it), and
-        # this fixture has no light temperature reference, so even an enabled
-        # temperature gate is inert; a flat shot at any duration still
-        # satisfies the group by filter.
+        # flat matching has no temperature rule either: a flat shot at any
+        # duration or sensor temperature still satisfies the group by filter
+        # (plus a usable path and the calibration window).
         plan = _plan()
         rows = [
             _row(
@@ -943,7 +943,7 @@ class DarkTemperatureToleranceEnvTest(unittest.TestCase):
 
 
 class MeasuredTemperatureSourceTest(unittest.TestCase):
-    """Darks and flats use measured CameraTemp only, never cooler targets."""
+    """Darks use measured CameraTemp only; flats have no temperature rule."""
 
     @staticmethod
     def _light(**settings):
@@ -1738,11 +1738,11 @@ class FrameGroupConstraintsTest(unittest.TestCase):
         return datetime.now(UTC)
 
     def test_constraints_stated_per_type(self):
-        """Each type's tuple constraints are explicit; flats add a separate gate."""
+        """Each type's tuple constraints are explicit; flats have no extra gate."""
         from nina_planner.progress import frame_group_constraints
 
         plan = _plan()
-        # Flat: filter in the tuple; the matcher may separately gate temperature.
+        # Flat: filter in the tuple; no temperature or exposure constraint.
         self.assertEqual(
             frame_group_constraints("FLAT", plan.flat_frames[0]), ("LP", None)
         )
