@@ -1,5 +1,5 @@
 
-The server is an MCP facade over N.I.N.A.’s REST API, with planning and sequence construction layered on top. I’m now following the registered tools into those layers to distinguish API passthrough from local validation and orchestration.
+The server is an MCP facade over N.I.N.A.’s REST API, with planning and sequence construction layered on top.
 
 ## 1. High-Level Summary
 
