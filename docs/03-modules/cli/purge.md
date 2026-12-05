@@ -23,6 +23,8 @@ Completes the observation-plan storage lifecycle by retiring archived frames and
 
 **Generation trust model.** Each moved tree is stamped with a random `.nina-purge-generation.json` marker, and the record carries that token; deletion re-validates it immediately before `rmtree`. This is designed to stop *accidental* basename reuse and stale records across interrupted runs. The marker and `purge-index.jsonl` are not an authentication boundary: a local writer who can modify `.quarantine/` can copy or forge a marker, and such access already permits direct deletion. Run `nina-purge` only on a filesystem/account you trust, and keep `.quarantine/` out of shared or untrusted paths. Legacy records without a token fall back to device/inode (or basename if neither exists) and should be inspected manually before `--purge`.
 
+The same trust boundary covers the two path-swap races in `--apply`/`--purge`: a local writer can replace `.quarantine/` with a symlink after the root check, or swap a moved tree between the post-rename check and the marker write, and no amount of `os.rename`/`O_NOFOLLOW` avoids that without a directory-descriptor traversal. Those races are **accepted**: `nina-purge` is a housekeeping tool, not a security boundary, and a writer with that access can already move or delete the frames directly. The guards exist to stop accidents (basename reuse, stale records, interrupted runs), not a hostile local actor.
+
 ### 1.1 Inbound Callers
 - **CLI Entrypoint:** Invoked as `nina-purge` (`pyproject.toml:62`) or `python -m nina_planner.purge` (`purge.py:1922-1933`).
 - **Agent Skills:** Invoked by `.agents/skills/archive-lifecycle/` (run via `uv run --project .opencode/local/mcps/nina_planner`).
