@@ -3220,6 +3220,53 @@ class PurgeDetailTest(PurgeBase):
         self.assertTrue(child.is_dir())
         self.assertTrue((child / "light.fits").is_file())
 
+    def test_generation_stat_failure_is_not_token_only(self):
+        """An I/O error aborts instead of degrading identity to token-only."""
+        child = self.quarantine / "tok"
+        child.mkdir(parents=True)
+        with mock.patch.object(Path, "stat", side_effect=OSError("permission denied")):
+            with self.assertRaises(OSError):
+                purge_mod._write_quarantine_generation(child)
+
+    def test_quarantine_leaves_a_tree_unrecorded_when_identity_capture_fails(self):
+        """A stat failure leaves the moved tree unrecorded, never purgeable."""
+        (self.root / "tok").mkdir()
+        entry = {
+            "dir": "tok",
+            "frames": 1,
+            "rejects": 0,
+            "plan_ids": set(),
+            "image_type_counts": {},
+            "pooled_calibration_counts": {},
+            "calibration_retention": {},
+            "identity": purge_mod._directory_identity(self.root / "tok"),
+        }
+        err = io.StringIO()
+        with (
+            mock.patch.object(
+                purge_mod,
+                "_write_quarantine_generation",
+                side_effect=OSError("identity unavailable"),
+            ),
+            contextlib.redirect_stderr(err),
+        ):
+            moved = purge_mod._quarantine(self.root, [entry], retained=set())
+        self.assertEqual(moved, [])
+        self.assertIn("cannot record quarantine generation", err.getvalue())
+        self.assertTrue((self.quarantine / "tok").is_dir())
+        self.assertFalse(self.purge_index.exists())
+
+    def test_purge_quarantine_rejects_an_empty_generation_record(self):
+        """An empty record must not skip identity validation."""
+        child = self.quarantine / "tok"
+        child.mkdir(parents=True)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            result = purge_mod._purge_quarantine(self.root, {"tok": {}}, {})
+        self.assertEqual(result, (0, 0, 1))
+        self.assertTrue(child.is_dir())
+        self.assertIn("malformed quarantine record", err.getvalue())
+
     def test_purge_quarantine_revalidates_generation_identity(self):
         """The delete step rechecks the marker and the recorded inode."""
         child = self.quarantine / "tok"

@@ -7,7 +7,7 @@
 ## 1. Package Overview
 
 - **Directory:** `.opencode/local/mcps/nina_planner/tests/`
-- **Total Files:** 39 Python files (3 shared harness modules + 36 `test_*.py` suites) totaling **27,483 lines** (`194` harness lines + `27,289` test-suite lines), plus JSON/CSV fixtures in `tests/fixtures/`. Counts measured 2026-12-05; per-file ranges below are historical and should be re-checked against source.
+- **Total Files:** 39 Python files (3 shared harness modules + 36 `test_*.py` suites) totaling **27,537 lines** (`194` harness lines + `27,343` test-suite lines), plus JSON/CSV fixtures in `tests/fixtures/`. Counts measured 2026-12-05; per-file ranges below are historical and should be re-checked against source.
 - **Execution Configuration (`.opencode/local/mcps/nina_planner/pyproject.toml:104-119`):**
   - `testpaths = ["tests"]`
   - `pythonpath = ["."]"`
