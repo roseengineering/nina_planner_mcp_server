@@ -915,8 +915,12 @@ class DarkTemperatureToleranceEnvTest(unittest.TestCase):
             return _dark_temperature_tolerance_c()
 
     def test_defaults_to_one_degree_when_unset(self):
-        """No environment entry keeps the historical 1.0 °C tolerance."""
-        self.assertEqual(self._tolerance(None), 1.0)
+        """No environment entry keeps the historical 1.0 °C tolerance, silently."""
+        from nina_planner import progress
+
+        with patch.object(progress._LOG, "warning") as warn:
+            self.assertEqual(self._tolerance(None), 1.0)
+        warn.assert_not_called()
 
     def test_reads_override(self):
         """NINA_DARK_TEMP_TOLERANCE_C widens the window to the given value."""
@@ -925,9 +929,18 @@ class DarkTemperatureToleranceEnvTest(unittest.TestCase):
 
     def test_invalid_values_fall_back_instead_of_raising(self):
         """Malformed or negative values warn and keep the default."""
-        for value in ("", "warm", "nan", "inf", "-1"):
+        for value in ("warm", "nan", "inf", "-1"):
             with self.subTest(value=value):
-                self.assertEqual(self._tolerance(value), 1.0)
+                with self.assertLogs("nina_planner.progress", level="WARNING"):
+                    self.assertEqual(self._tolerance(value), 1.0)
+
+    def test_blank_value_warns_and_keeps_default(self):
+        """An explicitly blank value warns; only an unset variable is quiet."""
+        for value in ("", "   "):
+            with self.subTest(value=value):
+                with self.assertLogs("nina_planner.progress", level="WARNING") as logs:
+                    self.assertEqual(self._tolerance(value), 1.0)
+                self.assertIn("is blank", logs.output[0])
 
     def test_reference_uses_the_configured_tolerance(self):
         """The dataclass default carries the configured value, not a literal."""

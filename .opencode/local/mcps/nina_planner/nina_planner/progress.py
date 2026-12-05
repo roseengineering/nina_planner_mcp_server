@@ -66,12 +66,21 @@ def _dark_temperature_tolerance_c() -> float:
     """Dark-matching temperature tolerance, overridable from the environment.
 
     ``NINA_DARK_TEMP_TOLERANCE_C`` sets how far a dark frame's sensor
-    temperature may sit from the plan's light reference. A blank, unparseable
-    or negative value warns and falls back to the 1.0 °C default instead of
-    crashing the server at import time.
+    temperature may sit from the plan's light reference. An unset variable
+    keeps the 1.0 °C default silently; a present but blank, unparseable or
+    negative value warns and falls back to that default instead of crashing
+    the server at import time.
     """
-    raw = os.environ.get(_DARK_TEMP_TOLERANCE_ENV, "").strip()
+    if _DARK_TEMP_TOLERANCE_ENV not in os.environ:
+        return _DEFAULT_DARK_TEMP_TOLERANCE_C
+    raw = os.environ[_DARK_TEMP_TOLERANCE_ENV].strip()
     if not raw:
+        _LOG.warning(
+            "%s=%r is blank; using %.1f °C",
+            _DARK_TEMP_TOLERANCE_ENV,
+            os.environ[_DARK_TEMP_TOLERANCE_ENV],
+            _DEFAULT_DARK_TEMP_TOLERANCE_C,
+        )
         return _DEFAULT_DARK_TEMP_TOLERANCE_C
     try:
         value = float(raw)
