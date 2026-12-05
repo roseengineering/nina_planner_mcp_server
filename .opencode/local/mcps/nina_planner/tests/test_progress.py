@@ -940,7 +940,14 @@ class DarkTemperatureToleranceEnvTest(unittest.TestCase):
             with self.subTest(value=value):
                 with self.assertLogs("nina_planner.progress", level="WARNING") as logs:
                     self.assertEqual(self._tolerance(value), 1.0)
-                self.assertIn("is blank", logs.output[0])
+                self.assertEqual(
+                    logs.output,
+                    [
+                        "WARNING:nina_planner.progress:"
+                        f"NINA_DARK_TEMP_TOLERANCE_C={value!r} is blank; "
+                        "using 1.0 °C"
+                    ],
+                )
 
     def test_reference_uses_the_configured_tolerance(self):
         """The dataclass default carries the configured value, not a literal."""

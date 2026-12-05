@@ -103,7 +103,7 @@ import sys
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, cast
 
 from . import archive, config, imaging, metadata, plan_utils
 from .archive import (
@@ -259,11 +259,10 @@ def _write_quarantine_generation(path: Path) -> dict[str, Any]:
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(json.dumps({"generation": token}))
     generation: dict[str, Any] = {"token": token}
-    try:
-        stat = path.stat()
-    except OSError:
-        generation["identity"] = "token-only"
-        return generation
+    # An I/O or permission failure must abort: marking it token-only would
+    # silently drop the directory identity and let the tree be purged on the
+    # token alone. The caller then leaves the moved tree unrecorded.
+    stat = path.stat()
     if int(stat.st_ino) == 0:
         # No usable inode (some network/virtual filesystems): record the
         # degradation explicitly so the reader can tell it apart from a
@@ -1150,12 +1149,11 @@ def _purge_quarantine(
             )
             continue
         expected = purgeable[child.name]
-        if expected:
-            issue = _generation_issue(child, expected)
-            if issue:
-                print(f"  ✗ {child.name}: {issue}", file=sys.stderr)
-                failed += 1
-                continue
+        issue = _generation_issue(child, expected)
+        if issue:
+            print(f"  ✗ {child.name}: {issue}", file=sys.stderr)
+            failed += 1
+            continue
         try:
             tombstone: Path | None = None
             if child.is_symlink() or child.resolve().parent != quarantine_resolved:
@@ -1182,16 +1180,15 @@ def _purge_quarantine(
                 )
                 failed += 1
                 continue
-            if expected:
-                # Re-read token *and* recorded device/inode: a copied tree
-                # can carry the marker token, but not the original inode.
-                issue = _generation_issue(tombstone, expected)
-                if issue:
-                    if not child.exists():
-                        os.rename(tombstone, child)
-                    print(f"  ✗ {child.name}: {issue}", file=sys.stderr)
-                    failed += 1
-                    continue
+            # Re-read token *and* recorded device/inode: a copied tree can
+            # carry the marker token, but not the original inode.
+            issue = _generation_issue(tombstone, expected)
+            if issue:
+                if not child.exists():
+                    os.rename(tombstone, child)
+                print(f"  ✗ {child.name}: {issue}", file=sys.stderr)
+                failed += 1
+                continue
             if tombstone.is_symlink() or not tombstone.is_dir():
                 if not child.exists():
                     os.rename(tombstone, child)
@@ -1253,9 +1250,12 @@ def _quarantine_gates(
     """Gate the quarantine against the plan-file gates before unlinking.
 
     Returns ``(quarantine, claimants, purgeable, skips, indeterminate)``.
-    ``purgeable`` maps a child name to the generation record the gates
-    validated (marker token plus recorded device/inode; empty for legacy
-    records), so deletion can re-check the exact tree it is about to remove.
+    ``purgeable`` maps a child name to the validated generation record — a
+    marker token plus recorded device/inode, or a tokenless legacy
+    device/inode record. Records with no ``generation`` field are never
+    included: they carry no identity to bind to the tree, so they stay in
+    ``skips``/``indeterminate``. Deletion can therefore re-check the exact
+    tree it is about to remove.
     ``indeterminate`` contains skipped child names whose claimant information
     cannot be trusted: missing or malformed index records, records without a
     generation identity, invalid retention receipts, or failed claimant gates.
@@ -1445,7 +1445,8 @@ def _quarantine_gates(
             if claimant_indeterminate or record_indeterminate:
                 indeterminate.add(child.name)
         else:
-            purgeable[child.name] = generation if isinstance(generation, dict) else {}
+            # _generation_issue returned None, so this is a validated dict.
+            purgeable[child.name] = cast(dict[str, Any], generation)
     return quarantine, claimants, purgeable, skips, indeterminate
 
 
