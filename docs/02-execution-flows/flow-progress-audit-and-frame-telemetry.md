@@ -281,7 +281,7 @@ When `sequence_deepsky` builds a N.I.N.A. target container (`sequence/builders.p
 | `image_type` | `filter_name` Constraint | `exposure` Constraint (`_exposure_matches`) | Rationale |
 |---|---|---|---|
 | `"LIGHT"` | `group.filter_name` | `group.exposure_time_seconds` ($\pm 0.05\text{ s}$) | Light frames must match the pointing's token, filter, and sub-exposure duration (`line 514`). |
-| `"FLAT"` | `group.filter_name` | `None` (unconstrained) | N.I.N.A.'s `SkyFlat` dynamically adapts exposure time to hit target histogram ADU (`lines 508-509`); optional temperature matching is a separate predicate. |
+| `"FLAT"` | `group.filter_name` | `None` (unconstrained) | N.I.N.A.'s `SkyFlat` dynamically adapts exposure time to hit target histogram ADU (`lines 508-509`); flat matching has no temperature rule. |
 | `"DARK"` | `None` (unconstrained) | `group.exposure_time_seconds` ($\pm 0.05\text{ s}$) plus light-derived calibration fields | Gain, offset, binning, and temperature are derived from this plan's attributed light rows in `ImageMetaData.csv`; camera identity is not matched. |
 | `"BIAS"` | `None` (unconstrained) | `None` (unconstrained) | Bias exposures have `0s` duration and no filter dependency (`lines 512-513`). |
 
