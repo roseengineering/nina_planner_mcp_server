@@ -6,7 +6,7 @@
 
 ## 1. Test Suite Architecture & Coverage Matrix
 
-The test suite comprises **36 `test_*.py` modules** (`27,190` lines; `27,384` lines across all 39 Python files in `tests/` including `conftest.py`, `fake_nina.py`, and `sequence_helpers.py`) organized around `unittest.TestCase` and `unittest.IsolatedAsyncioTestCase`. Every production module in `nina_planner` and `scripts/gen_sequence.py` has dedicated unit and contract coverage. Counts measured 2026-12-05; the per-module line ranges below are historical and should be re-checked against source.
+The test suite comprises **36 `test_*.py` modules** (`27,276` lines; `27,470` lines across all 39 Python files in `tests/` including `conftest.py`, `fake_nina.py`, and `sequence_helpers.py`) organized around `unittest.TestCase` and `unittest.IsolatedAsyncioTestCase`. Every production module in `nina_planner` and `scripts/gen_sequence.py` has dedicated unit and contract coverage. Counts measured 2026-12-05; the per-module line ranges below are historical and should be re-checked against source.
 
 | Test Module | Lines | Target Production Module(s) | Top-Level Helpers (`start-end`) | Test Classes (`start-end`, method count) | Key Invariants Verified |
 |---|---:|---|---|---|---|

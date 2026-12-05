@@ -2001,6 +2001,7 @@ class PurgeReceiptTest(PurgeBase):
             "dir": child.name,
             "quarantine": ".quarantine/opt-out-receipt",
             "claimants": [],
+            "generation": purge_mod._write_quarantine_generation(child),
             **self._record(),
         }
         record["retention_receipt"]["opt_in"] = False
@@ -2042,6 +2043,7 @@ class PurgeReceiptTest(PurgeBase):
                     "quarantine": ".quarantine/light-only",
                     "claimants": [],
                     "pooled_calibration_counts": {},
+                    "generation": purge_mod._write_quarantine_generation(child),
                 }
             )
             + "\n",
@@ -2060,6 +2062,7 @@ class PurgeReceiptTest(PurgeBase):
         child = self.quarantine / "receipt-child"
         child.mkdir(parents=True)
         (child / "dark.fits").write_bytes(b"dark calibration")
+        generation = purge_mod._write_quarantine_generation(child)
         base = self._record()
         invalid: list[tuple[str, dict]] = []
 
@@ -2087,6 +2090,7 @@ class PurgeReceiptTest(PurgeBase):
                     "dir": child.name,
                     "quarantine": ".quarantine/receipt-child",
                     "claimants": [],
+                    "generation": generation,
                     **receipt_data,
                 }
                 self.purge_index.write_text(json.dumps(record) + "\n", encoding="utf-8")
@@ -2103,6 +2107,7 @@ class PurgeReceiptTest(PurgeBase):
             "dir": child.name,
             "quarantine": ".quarantine/receipt-child",
             "claimants": [],
+            "generation": generation,
             **self._record(),
         }
         self.purge_index.write_text(json.dumps(valid_record) + "\n", encoding="utf-8")
@@ -2144,6 +2149,7 @@ class PurgeReceiptTest(PurgeBase):
                 "quarantine": f".quarantine/{name}",
                 "claimants": [],
                 "pooled_calibration_counts": {},
+                "generation": purge_mod._write_quarantine_generation(child),
                 **changes,
             }
 
@@ -2291,6 +2297,7 @@ class PurgePlanFileTest(PurgeBase):
                     "quarantine": ".quarantine/M33_plan-bbb456_",
                     "claimants": ["plan-bbb456"],
                     "pooled_calibration_counts": {},
+                    "generation": purge_mod._write_quarantine_generation(child),
                 }
             )
             + "\n",
@@ -3133,6 +3140,85 @@ class PurgeDetailTest(PurgeBase):
         self.assertTrue(stray.is_file())
         self.assertIn("kept in quarantine", out.getvalue())
         self.assertIn("loose file in quarantine — inspect manually", out.getvalue())
+
+    def test_quarantine_refuses_a_symlinked_source(self):
+        """A top-level symlink is never moved or stamped through."""
+        outside = self.root.parent / "outside-source"
+        outside.mkdir()
+        (outside / "frame.fits").write_bytes(b"outside")
+        link = self.root / "tok"
+        link.symlink_to(outside, target_is_directory=True)
+        entry = {
+            "dir": "tok",
+            "frames": 1,
+            "rejects": 0,
+            "plan_ids": set(),
+            "image_type_counts": {},
+            "pooled_calibration_counts": {},
+            "calibration_retention": {},
+            # The identity follows the link, so it would match the target.
+            "identity": purge_mod._directory_identity(outside),
+        }
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            moved = purge_mod._quarantine(self.root, [entry], retained=set())
+        self.assertEqual(moved, [])
+        self.assertIn("source is a symlink", err.getvalue())
+        self.assertTrue(link.is_symlink())
+        self.assertFalse((outside / ".nina-purge-generation.json").exists())
+
+    def test_purge_quarantine_refuses_a_symlinked_root(self):
+        """A symlink at .quarantine is a failure even when it targets a file."""
+        target = self.root.parent / "not-a-directory"
+        target.write_bytes(b"x")
+        self.quarantine.symlink_to(target)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            result = purge_mod._purge_quarantine(self.root, {}, {})
+        self.assertEqual(result, (0, 0, 1))
+        self.assertIn("quarantine directory is a symlink", err.getvalue())
+
+    def test_purge_quarantine_rejects_a_token_without_a_recorded_inode(self):
+        """A token with no device/inode fails closed, not token-only."""
+        child = self.quarantine / "tok"
+        child.mkdir(parents=True)
+        (child / ".nina-purge-generation.json").write_text(
+            json.dumps({"generation": "expected"}), encoding="utf-8"
+        )
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            result = purge_mod._purge_quarantine(
+                self.root, {"tok": {"token": "expected"}}, {}
+            )
+        self.assertEqual(result, (0, 0, 1))
+        self.assertTrue(child.is_dir())
+        self.assertIn("malformed quarantine record", err.getvalue())
+
+    def test_record_without_a_generation_is_kept(self):
+        """A legacy basename-only record cannot authorize deletion."""
+        child = self.quarantine / "legacy"
+        child.mkdir(parents=True)
+        (child / "light.fits").write_bytes(b"light")
+        self.purge_index.write_text(
+            json.dumps(
+                {
+                    "action": "quarantine",
+                    "dir": child.name,
+                    "quarantine": ".quarantine/legacy",
+                    "claimants": [],
+                    "pooled_calibration_counts": {},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        code, out, _err = self.run_purge("--purge")
+
+        self.assertEqual(code, 1, out)
+        self.assertIn("no quarantine generation", out)
+        self.assertTrue(child.is_dir())
+        self.assertTrue((child / "light.fits").is_file())
 
     def test_purge_quarantine_revalidates_generation_identity(self):
         """The delete step rechecks the marker and the recorded inode."""

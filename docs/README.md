@@ -9,7 +9,7 @@ Welcome to the source-verified architectural and function-by-function specificat
 | Metric | Count | Status |
 |---|---:|---|
 | **Production Python Modules Documented & Verified** | **52 / 52** (`15,708` lines) | ⚠️ **Snapshot (2026-12-04)** |
-| **Test Suite Modules Documented & Verified** | **36 / 36** (`27,384` lines across 39 test Python files) | ⚠️ **Snapshot (2026-12-05)** |
+| **Test Suite Modules Documented & Verified** | **36 / 36** (`27,470` lines across 39 test Python files) | ⚠️ **Snapshot (2026-12-05)** |
 | **Registered `@mcp.tool()` Endpoints** | **22 / 22** | ✅ **100% Verified** |
 | **Console Script Entrypoints (`pyproject.toml`)** | **4 / 4** (`nina-planner`, `nina-archive`, `nina-pin-id`, `nina-purge`) | ✅ **100% Verified** |
 | **Pydantic Models, Dataclasses & Custom Exceptions** | **51 / 51** | ✅ **100% Verified** |

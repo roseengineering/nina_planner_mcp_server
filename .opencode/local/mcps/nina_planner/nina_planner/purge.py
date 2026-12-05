@@ -244,7 +244,10 @@ def _write_quarantine_generation(path: Path) -> dict[str, Any]:
 
     The marker lives inside the moved directory, so it is deleted with it and
     a replacement directory that reuses the basename cannot inherit it. The
-    token is authoritative; device/inode are kept as diagnostics only.
+    random token is the primary identity; the recorded device/inode bind the
+    marker to that exact directory, so a copied marker is rejected. Where the
+    platform reports no usable inode, the record is explicitly marked
+    ``identity: token-only``.
     """
     token = uuid.uuid4().hex
     marker = path / _GENERATION_MARKER
@@ -259,6 +262,13 @@ def _write_quarantine_generation(path: Path) -> dict[str, Any]:
     try:
         stat = path.stat()
     except OSError:
+        generation["identity"] = "token-only"
+        return generation
+    if int(stat.st_ino) == 0:
+        # No usable inode (some network/virtual filesystems): record the
+        # degradation explicitly so the reader can tell it apart from a
+        # record whose identity fields were lost.
+        generation["identity"] = "token-only"
         return generation
     generation["device"] = int(stat.st_dev)
     generation["inode"] = int(stat.st_ino)
@@ -282,8 +292,11 @@ def _generation_issue(path: Path, generation: Any) -> str | None:
     """Why a recorded generation does not describe ``path``, or ``None``.
 
     Records written before marker tokens existed may carry only device/inode;
-    those are validated best-effort. Records with no ``generation`` at all
-    keep the legacy basename behavior.
+    those are validated best-effort. Records with no ``generation`` at all are
+    treated as indeterminate by ``_quarantine_gates`` before they reach here.
+    A token-bearing record must also carry its recorded device/inode, unless
+    the writer explicitly marked it ``identity: token-only`` because the
+    platform reported no usable inode.
     """
     if not isinstance(generation, dict):
         return "malformed quarantine record — restore and re-classify"
@@ -295,24 +308,25 @@ def _generation_issue(path: Path, generation: Any) -> str | None:
         if current != token:
             return "quarantine generation changed — inspect before --purge"
         # Token + inode together: a copied tree carries the token but not the
-        # original inode, so a replayed marker is rejected. Inode comparison
-        # is skipped when the platform reported no usable value at write time.
+        # original inode, so a replayed marker is rejected. An incomplete
+        # identity record fails closed rather than silently trusting the token.
+        if generation.get("identity") == "token-only":
+            return None
         device = generation.get("device")
         inode = generation.get("inode")
         if (
-            isinstance(device, int)
-            and not isinstance(device, bool)
-            and isinstance(inode, int)
-            and not isinstance(inode, bool)
-            and device != 0
-            and inode != 0
+            not isinstance(device, int)
+            or isinstance(device, bool)
+            or not isinstance(inode, int)
+            or isinstance(inode, bool)
         ):
-            try:
-                stat = path.stat()
-            except OSError:
-                return "quarantine directory vanished — inspect before --purge"
-            if stat.st_dev != device or stat.st_ino != inode:
-                return "quarantine generation changed — inspect before --purge"
+            return "malformed quarantine record — restore and re-classify"
+        try:
+            stat = path.stat()
+        except OSError:
+            return "quarantine directory vanished — inspect before --purge"
+        if stat.st_dev != device or stat.st_ino != inode:
+            return "quarantine generation changed — inspect before --purge"
         return None
     device = generation.get("device")
     inode = generation.get("inode")
@@ -947,6 +961,12 @@ def _quarantine(
             )
             continue
         src = root / name
+        if src.is_symlink():
+            print(
+                f"  ✗ {name}: source is a symlink — kept for inspection",
+                file=sys.stderr,
+            )
+            continue
         if not src.is_dir():
             print(
                 f"  ⚠ {name}: vanished before the move — skipped",
@@ -998,6 +1018,19 @@ def _quarantine(
                 if candidate.exists() or isinstance(exc, FileExistsError):
                     continue
                 print(f"  ✗ {name}: {exc}", file=sys.stderr)
+                break
+            if candidate.is_symlink():
+                # A last-instant swap could replace the checked directory with
+                # a link; never record (or write a marker through) that link.
+                try:
+                    os.rename(candidate, src)
+                except OSError:
+                    pass
+                print(
+                    f"  ✗ {name}: source became a symlink before it could be "
+                    "recorded — kept for inspection",
+                    file=sys.stderr,
+                )
                 break
             try:
                 moved_stat = candidate.stat()
@@ -1093,15 +1126,15 @@ def _purge_quarantine(
     frames intact.
     """
     quarantine = root / _QUARANTINE_DIR
-    if not quarantine.is_dir():
-        print(f"nothing to purge — no quarantine at {quarantine}")
-        return 0, 0, 0
     if quarantine.is_symlink():
         print(
             "  ✗ quarantine directory is a symlink — refusing to purge",
             file=sys.stderr,
         )
         return 0, 0, 1
+    if not quarantine.is_dir():
+        print(f"nothing to purge — no quarantine at {quarantine}")
+        return 0, 0, 0
     removed = files = total = skipped = failed = 0
     try:
         quarantine_resolved = quarantine.resolve()
@@ -1224,9 +1257,10 @@ def _quarantine_gates(
     validated (marker token plus recorded device/inode; empty for legacy
     records), so deletion can re-check the exact tree it is about to remove.
     ``indeterminate`` contains skipped child names whose claimant information
-    cannot be trusted: missing or malformed index records, invalid retention
-    receipts, or failed claimant gates. Claimants come from the ``quarantine``
-    records this tool itself appended to ``<root>/purge-index.jsonl`` (each
+    cannot be trusted: missing or malformed index records, records without a
+    generation identity, invalid retention receipts, or failed claimant gates.
+    Claimants come from the ``quarantine`` records this tool itself appended
+    to ``<root>/purge-index.jsonl`` (each
     carries the moved path and the claiming plan ids). A quarantined directory
     is purgable only when EVERY plan whose frames it carries still passes its
     gates — a stale archive (gate 2) or a vanished archive folder (gate 1)
@@ -1365,11 +1399,17 @@ def _quarantine_gates(
                     )
         record = quarantine_records[child.name]
         record_indeterminate = False
-        # Bind the record to the exact moved tree when the writer recorded a
-        # generation. A reused basename (old record, new directory) must not
-        # authorize deleting the new directory's frames.
-        if "generation" in record:
-            generation_issue = _generation_issue(child, record["generation"])
+        generation = record.get("generation")
+        # Bind the record to the exact moved tree. A reused basename (old
+        # record, new directory) must not authorize deleting the new
+        # directory's frames; a record with no generation at all carries no
+        # identity to bind, so it is kept.
+        if "generation" not in record:
+            record_indeterminate = True
+            if not bad:
+                bad = "no quarantine generation — restore and re-classify"
+        else:
+            generation_issue = _generation_issue(child, generation)
             if generation_issue:
                 record_indeterminate = True
                 if not bad:
@@ -1405,7 +1445,6 @@ def _quarantine_gates(
             if claimant_indeterminate or record_indeterminate:
                 indeterminate.add(child.name)
         else:
-            generation = record.get("generation")
             purgeable[child.name] = generation if isinstance(generation, dict) else {}
     return quarantine, claimants, purgeable, skips, indeterminate
 
