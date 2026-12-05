@@ -78,9 +78,9 @@ flowchart TB
 
 ---
 
-## 3. Core Module Specifications Index (`docs/03-modules/core/*.md`)
+## 3. Core Module Specifications Index (`.opencode/local/mcps/nina_planner/docs/03-modules/core/*.md`)
 
-Every module in the root `nina_planner/` package (excluding the CLI engines documented under [`docs/03-modules/cli/`](../cli/archive.md)) is specified in detail across the following module documents:
+Every module in the root `nina_planner/` package (excluding the CLI engines documented under [`.opencode/local/mcps/nina_planner/docs/03-modules/cli/`](../cli/archive.md)) is specified in detail across the following module documents:
 
 | Specification Document | Covered Source File(s) | Lines | Primary Symbols & Responsibilities |
 |---|---|---:|---|

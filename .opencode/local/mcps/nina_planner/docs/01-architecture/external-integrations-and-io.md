@@ -1,6 +1,6 @@
 # External Integrations, OS Interop, Filesystem Layout & Environment Reference
 
-[⬆️ Up to Atlas Index](../README.md) · [⬅️ Data Models & Schemas](./data-models-and-schemas.md) · [➡️ Runtime Flows & Lifecycles](../02-flows/README.md) · [🔗 HTTP Client Spec (`client.py`)](../03-modules/core/client.md) · [🔗 Windows Interop Spec (`system_time.py`)](../03-modules/core/system_time.md) · [🔗 Imaging & CSV Spec (`imaging.py`)](../03-modules/core/imaging.md)
+[⬆️ Up to Atlas Index](../README.md) · [⬅️ Data Models & Schemas](./data-models-and-schemas.md) · [➡️ Runtime Flows & Lifecycles](../02-execution-flows/entrypoints-and-lifecycle.md) · [🔗 HTTP Client Spec (`client.py`)](../03-modules/core/client.md) · [🔗 Windows Interop Spec (`system_time.py`)](../03-modules/core/system_time.md) · [🔗 Imaging & CSV Spec (`imaging.py`)](../03-modules/core/imaging.md)
 
 ---
 

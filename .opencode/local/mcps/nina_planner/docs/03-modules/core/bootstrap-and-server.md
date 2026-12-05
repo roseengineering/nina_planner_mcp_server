@@ -178,7 +178,7 @@ if __name__ == "__main__":
 None.
 
 ### Function & Method Reference
-None defined directly in `server.py` (all 22 imported tool functions are documented in [`docs/03-modules/tools/`](../tools/README.md)).
+None defined directly in `server.py` (all 22 imported tool functions are documented in [`.opencode/local/mcps/nina_planner/docs/03-modules/tools/`](../tools/README.md)).
 
 ---
 
