@@ -528,10 +528,10 @@ def _junk_count(
 
 ---
 
-### 2.13 `_status_for` (`nina_planner/tools/plans.py:545-599`)
+### 2.13 `_status_for` (`nina_planner/tools/plans.py:601-659`)
 
 #### 1. Purpose & Architectural Role
-Determines the single audit verdict string (`"EXPIRED"`, `"NEVER_SHOT"`, `"MISSING_FILES"`, `"SUSPECT_JUNK"`, `"POOL_CREDITED"`, `"OVERSHOT"`, or `"OK"`) for a `(plan, pointing, image_type)` audit row using strict first-match-wins precedence. Called by `_audit_row` (`line 616`).
+Determines the single audit verdict string (`"EXPIRED"`, `"NEVER_SHOT"`, `"MISSING_FILES"`, `"SUSPECT_JUNK"`, `"POOL_CREDITED"`, `"OVERSHOT"`, or `"OK"`) for a `(plan, pointing, image_type)` audit row using strict first-match-wins precedence. Called by `_audit_row` (`line 662`).
 
 #### 2. Signature, Decorators & Inputs
 ```python
@@ -542,6 +542,7 @@ def _status_for(
     own_rows: int,
     attributed: int,
     remaining: int,
+    surplus: int,
     window_open: bool | None,
     junk: int,
 ) -> str:
@@ -553,6 +554,7 @@ def _status_for(
   - `own_rows: int` — Frames in `ImageMetaData.csv` under this plan's own token (consulted only for calibration).
   - `attributed: int` — Valid frames credited to this plan/pointing by `plan_progress`.
   - `remaining: int` — Remaining frames to shoot (`0` when complete or when a calibration window is closed).
+  - `surplus: int` — Plan-wide unique-light excess for this row's pointing, already excluding rows an overlapping group can still claim (consulted only for lights).
   - `window_open: bool | None` — Whether the calibration window is currently open (`None` for lights).
   - `junk: int` — Degenerate frame count from `_junk_count`.
 
@@ -563,30 +565,30 @@ def _status_for(
 
 ```mermaid
 flowchart TD
-    A["_status_for(image_type, expected, own_rows, attributed, remaining, window_open, junk)"] --> B["is_calibration = (image_type != 'light') (line 569)"]
-    B --> C{"1. is_calibration AND\ngroup_verdict({acquired_count: attributed,\ntotal_count: expected, window_open}) == 'expired_with_deficit'?\n(lines 572-583)"}
-    C -- "True" --> R1["Return 'EXPIRED' (line 583)"]
-    C -- "False" --> D{"2. not is_calibration AND\nexpected > 0 AND attributed == 0?\n(line 584)"}
-    D -- "True" --> R2["Return 'NEVER_SHOT' (line 588)"]
-    D -- "False" --> E{"3. remaining > 0?\n(line 589)"}
-    E -- "True" --> R3["Return 'MISSING_FILES' (line 590)"]
-    E -- "False" --> F{"4. junk > 0?\n(line 591)"}
-    F -- "True" --> R4["Return 'SUSPECT_JUNK' (line 592)"]
-    F -- "False" --> G{"5. is_calibration AND\nattributed >= expected AND own_rows < expected?\n(line 593)"}
-    G -- "True" --> R5["Return 'POOL_CREDITED' (line 596)"]
-    G -- "False" --> H{"6. not is_calibration AND\nsurplus > 0?\n(line 647)"}
-    H -- "True" --> R6["Return 'OVERSHOT' (line 649)"]
-    H -- "False" --> R7["7. Return 'OK' (line 653)"]
+    A["_status_for(image_type, expected, own_rows, attributed, remaining, surplus, window_open, junk)"] --> B["is_calibration = (image_type != 'light') (line 626)"]
+    B --> C{"1. is_calibration AND\ngroup_verdict({acquired_count: attributed,\ntotal_count: expected, window_open}) == 'expired_with_deficit'?\n(lines 629-640)"}
+    C -- "True" --> R1["Return 'EXPIRED' (line 640)"]
+    C -- "False" --> D{"2. not is_calibration AND\nexpected > 0 AND attributed == 0?\n(line 641)"}
+    D -- "True" --> R2["Return 'NEVER_SHOT' (line 645)"]
+    D -- "False" --> E{"3. remaining > 0?\n(line 646)"}
+    E -- "True" --> R3["Return 'MISSING_FILES' (line 647)"]
+    E -- "False" --> F{"4. junk > 0?\n(line 648)"}
+    F -- "True" --> R4["Return 'SUSPECT_JUNK' (line 649)"]
+    F -- "False" --> G{"5. is_calibration AND\nattributed >= expected AND own_rows < expected?\n(line 650)"}
+    G -- "True" --> R5["Return 'POOL_CREDITED' (line 653)"]
+    G -- "False" --> H{"6. not is_calibration AND\nsurplus > 0?\n(line 654)"}
+    H -- "True" --> R6["Return 'OVERSHOT' (line 658)"]
+    H -- "False" --> R7["7. Return 'OK' (line 659)"]
 ```
 
-1. **Line 569:** Sets `is_calibration = image_type != "light"`.
-2. **Lines 572–583:** **Rule 1 (`EXPIRED`):** If `is_calibration` and `group_verdict({"acquired_count": attributed, "total_count": expected, "window_open": window_open}) == "expired_with_deficit"`, returns `"EXPIRED"`. Must precede `remaining > 0` because closed windows report `remaining == 0`.
-3. **Lines 584–588:** **Rule 2 (`NEVER_SHOT`):** If `not is_calibration and expected > 0 and attributed == 0`, returns `"NEVER_SHOT"`. Must precede `remaining > 0` so an unattempted light pointing is distinguished from a partially completed one.
-4. **Lines 589–590:** **Rule 3 (`MISSING_FILES`):** If `remaining > 0`, returns `"MISSING_FILES"`.
-5. **Lines 591–592:** **Rule 4 (`SUSPECT_JUNK`):** If `junk > 0`, returns `"SUSPECT_JUNK"` (fires when attribution is otherwise complete, e.g. junk lights counted on token).
-6. **Lines 593–596:** **Rule 5 (`POOL_CREDITED`):** If `is_calibration and attributed >= expected and own_rows < expected`, returns `"POOL_CREDITED"`.
-7. **Lines 647–650:** **Rule 6 (`OVERSHOT`):** If `not is_calibration and surplus > 0`, returns `"OVERSHOT"`. `surplus` is the plan-wide unique-light excess, already excluding rows an overlapping group can claim.
-8. **Line 653:** **Rule 7 (`OK`):** Otherwise returns `"OK"`.
+1. **Line 626:** Sets `is_calibration = image_type != "light"`.
+2. **Lines 629–640:** **Rule 1 (`EXPIRED`):** If `is_calibration` and `group_verdict({"acquired_count": attributed, "total_count": expected, "window_open": window_open}) == "expired_with_deficit"`, returns `"EXPIRED"`. Must precede `remaining > 0` because closed windows report `remaining == 0`.
+3. **Lines 641–645:** **Rule 2 (`NEVER_SHOT`):** If `not is_calibration and expected > 0 and attributed == 0`, returns `"NEVER_SHOT"`. Must precede `remaining > 0` so an unattempted light pointing is distinguished from a partially completed one.
+4. **Lines 646–647:** **Rule 3 (`MISSING_FILES`):** If `remaining > 0`, returns `"MISSING_FILES"`.
+5. **Lines 648–649:** **Rule 4 (`SUSPECT_JUNK`):** If `junk > 0`, returns `"SUSPECT_JUNK"` (fires when attribution is otherwise complete, e.g. junk lights counted on token).
+6. **Lines 650–653:** **Rule 5 (`POOL_CREDITED`):** If `is_calibration and attributed >= expected and own_rows < expected`, returns `"POOL_CREDITED"`.
+7. **Lines 654–658:** **Rule 6 (`OVERSHOT`):** If `not is_calibration and surplus > 0`, returns `"OVERSHOT"`. `surplus` is the plan-wide unique-light excess, already excluding rows an overlapping group can claim.
+8. **Line 659:** **Rule 7 (`OK`):** Otherwise returns `"OK"`.
 
 #### 5. Side Effects & I/O
 - Pure decision function.

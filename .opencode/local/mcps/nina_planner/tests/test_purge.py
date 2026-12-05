@@ -549,6 +549,21 @@ class PurgeDryRunTest(PurgeBase):
 class PurgeApplyTest(PurgeBase):
     """The apply leg: quarantine moves, index records, and its gates."""
 
+    def test_symlinked_quarantine_root_refuses_to_move_frames(self):
+        """A pre-existing .quarantine symlink must not carry frames out of root."""
+        self.seed_full()
+        self.assertEqual(self.run_archive(), 0)
+        outside = self.root.parent / "outside-quarantine"
+        outside.mkdir()
+        self.quarantine.symlink_to(outside, target_is_directory=True)
+
+        code, _out, err = self.run_purge("--apply", *_RECLAIM_CALIBRATION)
+
+        self.assertEqual(code, 1)
+        self.assertIn("quarantine root is not a real directory", err)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(self.root_dirs(), ["M31_plan-abc123_"])
+
     def test_apply_quarantines_moves_and_indexes(self):
         """The apply leg moves the prunable dir to quarantine and indexes it."""
         self.seed_full()
@@ -3010,6 +3025,49 @@ class PurgeDetailTest(PurgeBase):
         self.assertIn("changed since classification", err.getvalue())
         self.assertTrue((self.root / "tok").is_dir())
 
+    def test_quarantine_refuses_a_symlinked_quarantine_root(self):
+        """A symlinked container is refused before any frame is moved."""
+        (self.root / "tok").mkdir()
+        outside = self.root.parent / "outside-quarantine"
+        outside.mkdir()
+        self.quarantine.symlink_to(outside, target_is_directory=True)
+        entry = {
+            "dir": "tok",
+            "frames": 1,
+            "rejects": 0,
+            "plan_ids": set(),
+            "image_type_counts": {},
+            "pooled_calibration_counts": {},
+            "calibration_retention": {},
+            "identity": purge_mod._directory_identity(self.root / "tok"),
+        }
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            moved = purge_mod._quarantine(self.root, [entry], retained=set())
+        self.assertIsNone(moved)
+        self.assertIn("quarantine root is not a real directory", err.getvalue())
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertTrue((self.root / "tok").is_dir())
+
+    def test_quarantine_refuses_an_unrecorded_identity(self):
+        """Without a classification identity the old verdict cannot be bound."""
+        (self.root / "tok").mkdir()
+        entry = {
+            "dir": "tok",
+            "frames": 1,
+            "rejects": 0,
+            "plan_ids": set(),
+            "image_type_counts": {},
+            "pooled_calibration_counts": {},
+            "calibration_retention": {},
+        }
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            moved = purge_mod._quarantine(self.root, [entry], retained=set())
+        self.assertEqual(moved, [])
+        self.assertIn("no recorded directory identity", err.getvalue())
+        self.assertTrue((self.root / "tok").is_dir())
+
     def test_quarantine_reports_a_failed_move(self):
         """A failed move is reported to stderr and nothing is moved."""
         (self.root / "tok").mkdir()
@@ -3021,6 +3079,7 @@ class PurgeDetailTest(PurgeBase):
             "image_type_counts": {},
             "pooled_calibration_counts": {},
             "calibration_retention": {},
+            "identity": purge_mod._directory_identity(self.root / "tok"),
         }
         err = io.StringIO()
         with (
@@ -3048,6 +3107,7 @@ class PurgeDetailTest(PurgeBase):
             "image_type_counts": {},
             "pooled_calibration_counts": {},
             "calibration_retention": {},
+            "identity": purge_mod._directory_identity(token),
         }
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -3074,8 +3134,8 @@ class PurgeDetailTest(PurgeBase):
         self.assertIn("kept in quarantine", out.getvalue())
         self.assertIn("loose file in quarantine — inspect manually", out.getvalue())
 
-    def test_purge_quarantine_revalidates_generation_token(self):
-        """The delete step rechecks the marker, not just the earlier gate."""
+    def test_purge_quarantine_revalidates_generation_identity(self):
+        """The delete step rechecks the marker and the recorded inode."""
         child = self.quarantine / "tok"
         child.mkdir(parents=True)
         (child / ".nina-purge-generation.json").write_text(
@@ -3084,11 +3144,34 @@ class PurgeDetailTest(PurgeBase):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             removed, skipped, failed = purge_mod._purge_quarantine(
-                self.root, {"tok": "expected"}, {}
+                self.root, {"tok": {"token": "expected"}}, {}
             )
         self.assertEqual((removed, skipped, failed), (0, 0, 1))
         self.assertTrue(child.is_dir())
-        self.assertIn("generation changed during purge", err.getvalue())
+        self.assertIn("quarantine generation changed", err.getvalue())
+
+    def test_purge_quarantine_rejects_a_replayed_token_with_a_new_inode(self):
+        """A swapped tree can copy the marker token but not the recorded inode."""
+        child = self.quarantine / "tok"
+        child.mkdir(parents=True)
+        (child / ".nina-purge-generation.json").write_text(
+            json.dumps({"generation": "copied"}), encoding="utf-8"
+        )
+        stat = child.stat()
+        recorded = {
+            "token": "copied",
+            "device": stat.st_dev,
+            "inode": stat.st_ino + 1,  # a different directory
+        }
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            removed, skipped, failed = purge_mod._purge_quarantine(
+                self.root, {"tok": recorded}, {}
+            )
+        self.assertEqual((removed, skipped, failed), (0, 0, 1))
+        self.assertTrue(child.is_dir())
+        self.assertTrue((child / ".nina-purge-generation.json").is_file())
+        self.assertIn("quarantine generation changed", err.getvalue())
 
     def test_loose_file_in_quarantine_is_kept(self):
         """A loose quarantine file survives the public --purge CLI path."""
