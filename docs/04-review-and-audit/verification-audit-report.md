@@ -17,7 +17,7 @@ In **Wave 4**, four independent code auditor partitions (`Auditor-1` through `Au
 | Audit Metric | Result |
 |---|---|
 | **Production Python Modules Audited** | **55 / 55 (100%)** (`13,517` lines across `nina_planner/`, `scripts/`, `.agents/skills/`) |
-| **Test Python Modules Audited** | **36 / 36 (100%)** (`27,201` lines across `conftest.py`, `fake_nina.py`, `sequence_helpers.py`, and 36 `test_*.py` files) |
+| **Test Python Modules Audited** | **36 / 36 (100%)** (`27,470` lines across `conftest.py`, `fake_nina.py`, `sequence_helpers.py`, and 36 `test_*.py` files) |
 | **MCP Tools Verified (`@mcp.tool`)** | **22 / 22 (100%)** |
 | **Console Script Entrypoints Verified** | **4 / 4 (100%)** (`nina-planner`, `nina-archive`, `nina-pin-id`, `nina-purge`) |
 | **Classes / Pydantic Models / Dataclasses / Exceptions Verified** | **51 / 51 (100%)** |

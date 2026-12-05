@@ -524,88 +524,99 @@ Completes the observation-plan storage lifecycle by retiring archived frames and
 
 ---
 
-### 3.12 `_quarantine` (`purge.py:760-850`)
+### 3.12 `_quarantine` (`purge.py:923-1111`)
 
 1. **Purpose & Architectural Role**
-   Executes the `--apply` phase: moves each `prunable` top-level directory `root / name` into `root / ".quarantine" / name` (appending `~1`, `~2`, ... if a directory of that name already exists in `.quarantine/`), measures total bytes and unrecorded files, and appends a `"quarantine"` record to `<root>/purge-index.jsonl`.
+   Executes the `--apply` phase: moves each `prunable` top-level directory `root / name` into `root / ".quarantine" / name` (appending `~1`, `~2`, ... if a directory of that name already exists in `.quarantine/`), measures total bytes and unrecorded files, stamps a random generation marker into the moved tree, and appends a `"quarantine"` record to `<root>/purge-index.jsonl`.
 
 2. **Signature, Decorators & Inputs**
    ```python
    def _quarantine(
        root: Path,
        entries: list[dict[str, Any]],
-   ) -> list[dict[str, Any]]:
+       *,
+       retained: set[str],
+   ) -> list[dict[str, Any]] | None:
    ```
    - **Decorators:** None.
    - **Parameters:**
      - `root: Path` — N.I.N.A. imaging root.
-     - `entries: list[dict[str, Any]]` — List of `prunable` directory dicts from `_classify`.
+     - `entries: list[dict[str, Any]]` — List of `prunable` directory dicts from `_classify`, each carrying the `identity` snapshot (`device`/`inode`) taken at classification.
+     - `retained: set[str]` — Frame paths the caller decided to retain; any directory containing one is skipped.
 
 3. **Outputs & Return Semantics**
-   - **Returns:** `list[dict[str, Any]]` — Subset of `entries` that were actually moved into `.quarantine/`.
+   - **Returns:** `list[dict[str, Any]] | None` — Subset of `entries` that were actually moved into `.quarantine/`, or `None` when the quarantine root is unusable (a symlink or an existing non-directory). `None` is a hard failure: nothing is moved, so the frames stay in the imaging root and `run` exits non-zero.
 
 4. **Step-by-Step Internal Logic**
-   1. **Lines 772-773:** Sets `quarantine = root / _QUARANTINE_DIR` and initializes `moved: list[dict[str, Any]] = []`.
-   2. **Lines 781-796:** Iterates `for entry in entries:`. Checks `src = root / entry["dir"]`; if `not src.is_dir():`, prints `⚠ {name}: vanished before the move — skipped` to `stderr` and continues.
-   3. **Lines 797-802:** Ensures `quarantine.mkdir(parents=True, exist_ok=True)`. Computes collision-free target path: starts at `target = quarantine / name` and increments `suffix += 1` (`target = quarantine / f"{name}~{suffix}"`) while `target.exists()`.
-   4. **Lines 803-807:** Moves `shutil.move(str(src), str(target))`; on `OSError as exc`, prints `✗ {name}: {exc}` to `stderr` and continues.
-   5. **Lines 808-838:** Calls `_, total = _tree_size(target)` and `unrecorded = _unrecorded_count(target, entry["frames"] + entry["rejects"])`. Constructs `record` (`"action": "quarantine"`, `"dir": name`, `"quarantine": str(target.relative_to(root))`, `"claimants": entry["plan_ids"]`, etc.) and calls `_append_index(root, record)`.
-   6. **Lines 839-849:** Prints `📦 {name} → {record['quarantine']}/ ...` and, if `unrecorded > 0`, prints `⚠ {name}: {unrecorded} unrecorded file(s) rode along — inspect before --purge`. Appends `entry` to `moved`.
-   7. **Line 850:** Returns `moved`.
+   1. **Lines 939-946:** Sets `quarantine = root / _QUARANTINE_DIR`. If `quarantine` is a symlink, or exists but is not a directory, prints `✗ {quarantine}: quarantine root is not a real directory — refusing to move anything` to `stderr` and returns `None`. This runs before any `os.rename`, so a symlinked container can never carry frames outside the imaging root.
+   2. **Lines 947-954:** Builds `retained_dirs` by resolving each retained frame path relative to `root.resolve()` and keeping its first path segment.
+   3. **Lines 955-983:** Iterates `for entry in entries:`. Skips a directory named in `retained_dirs` with a `⚠ retained calibration source detected` note; refuses a symlinked source with `✗ source is a symlink — kept for inspection` (the link is never renamed, and `_write_quarantine_generation` is never reached); then skips a directory that is no longer on disk (`src.is_dir()` false or `src.stat()` raising `OSError`) with a `⚠ vanished before the move` note.
+   4. **Lines 984-1003:** Requires the classification identity: a non-dict `identity` is refused with `✗ no recorded directory identity — re-classify before applying`; a recorded `device`/`inode` that differs from `src.stat()` is refused with `✗ directory changed since classification`. Either refusal leaves the directory in place.
+   5. **Lines 1004-1055:** Ensures `quarantine.mkdir(parents=True, exist_ok=True)`, finds a collision-free candidate (`name`, then `name~1` … `name~999`), and moves it with `os.rename`. `os.rename` is atomic and never moves `src` *inside* an existing directory. A last-instant symlink swap is detected right after the rename (`candidate.is_symlink()`) and renamed back. The moved tree is re-`stat`ed and checked with `os.path.samestat` against the pre-move source; a mismatch is reported as `moved tree identity changed` and the moved tree is never recorded.
+   6. **Lines 1056-1098:** Calls `_tree_size(target)` and `_unrecorded_count(...)`, writes the generation marker with `_write_quarantine_generation(target)` (a failure keeps the moved tree unrecorded, never purgeable), and constructs the index `record` (`"action": "quarantine"`, `"dir"`, `"quarantine"`, `"frames"`, `"rejects"`, `"unrecorded"`, `"bytes"`, `"claimants"`, `"image_type_counts"`, `"pooled_calibration_counts"`, `"calibration_retention"`, the optional `"retention_receipt"`, and `"generation"` when the marker was written), then `_append_index(root, record)`.
+   7. **Lines 1099-1110:** Prints `📦 {name} → {record['quarantine']}/ ...` and, if `unrecorded > 0`, prints `⚠ {name}: {unrecorded} unrecorded file(s) rode along — inspect before --purge`. Appends `entry` to `moved`.
+   8. **Line 1111:** Returns `moved`.
 
 5. **Side Effects & I/O**
-   - **Filesystem Move:** Creates `<root>/.quarantine/` and moves top-level frame directories into it.
+   - **Filesystem Move:** Creates `<root>/.quarantine/` only when the first directory moves, and moves top-level frame directories into it.
+   - **Marker Write:** Writes `.nina-purge-generation.json` inside each moved tree.
    - **Audit Log Write:** Appends one `"action": "quarantine"` JSON line per moved directory to `<root>/purge-index.jsonl`.
 
 6. **Error Handling & Edge Cases**
-   - **Collision Suffixing (`~1`, `~2`):** If a directory with the same name is quarantined twice across separate sessions before `--purge` is run, the `~<N>` suffix preserves both directories, and `_quarantine_gates` matches `Path(str(record["quarantine"])).name` (`purge.py:912-1067`) so `name~1` is properly tracked in `purge-index.jsonl`.
+   - **Unusable Container:** A pre-existing `.quarantine` symlink (or file) aborts the whole move with `None`; no frames leave the imaging root. `_purge_quarantine` independently refuses a symlinked container.
+   - **Missing/Stale Identity:** A directory whose classification `stat` failed, or whose device/inode changed before the move, is not quarantined under the old PRUNE verdict; a source that is (or becomes) a symlink is refused before any marker is written.
+   - **Collision Suffixing (`~1`, `~2`):** If a directory with the same name is quarantined twice across separate sessions before `--purge` is run, the `~<N>` suffix preserves both directories, and `_quarantine_gates` matches `Path(str(record["quarantine"])).name` so `name~1` is properly tracked in `purge-index.jsonl`.
 
 7. **Complexity & Risk Notes**
    - `os.rename` within the same filesystem (`root` to `root/.quarantine`) is an O(1) atomic rename per directory, verified with `os.path.samestat` against the pre-move source. It is followed by an O(F) stat walk in `_tree_size` and `_unrecorded_count`, and the moved tree is stamped with a random generation marker before its index record is appended.
 
 ---
 
-### 3.13 `_purge_quarantine` (`purge.py:1022-1108`)
+### 3.13 `_purge_quarantine` (`purge.py:1114-1238`)
 
 1. **Purpose & Architectural Role**
-   Executes the frame-deletion step of `--purge`: iterates through `<root>/.quarantine/`, permanently unlinks only the subdirectories present in `purgeable` (plus any loose files), skips and reports any directory held back by `_quarantine_gates`, logs a `"purge"` summary record to `purge-index.jsonl`, and removes the `.quarantine` directory itself if empty.
+   Executes the frame-deletion step of `--purge`: iterates through `<root>/.quarantine/`, permanently deletes **only the directories** present in `purgeable`, skips and reports everything else (held directories and loose files) with its reason, logs a `"purge"` summary record to `purge-index.jsonl`, and removes the `.quarantine` directory itself if empty.
 
 2. **Signature, Decorators & Inputs**
    ```python
    def _purge_quarantine(
-       root: Path, purgeable: dict[str, str], skips: dict[str, str]
+       root: Path, purgeable: dict[str, dict[str, Any]], skips: dict[str, str]
    ) -> tuple[int, int, int]:
    ```
    - **Decorators:** None.
    - **Parameters:**
      - `root: Path` — N.I.N.A. imaging root.
-     - `purgeable: dict[str, str]` — Child names inside `.quarantine/` cleared for deletion by `_quarantine_gates`, mapped to their expected generation token (empty for legacy records).
+     - `purgeable: dict[str, dict[str, Any]]` — Child names inside `.quarantine/` cleared for deletion by `_quarantine_gates`, mapped to the generation record the gates validated (marker `token` plus recorded `device`/`inode`, or an explicit `identity: token-only` record). Records with no generation are never in this mapping.
      - `skips: dict[str, str]` — Mapping from held child name to its gate refusal reason from `_quarantine_gates`.
 
 3. **Outputs & Return Semantics**
    - **Returns:** `tuple[int, int, int]` — `(removed, skipped, failed)` counts of top-level items inside `.quarantine/`.
 
 4. **Step-by-Step Internal Logic**
-   1. **Lines 863-866:** Sets `quarantine = root / _QUARANTINE_DIR`. If `not quarantine.is_dir():`, prints `nothing to purge — no quarantine at {quarantine}` and returns `0, 0, 0`. A symlinked quarantine root is refused.
-   2. **Lines 867-875:** Initializes `removed = files = total = skipped = failed = 0`. Iterates `for child in sorted(quarantine.iterdir()):`. If `child.is_dir() and child.name not in purgeable:`, increments `skipped += 1`, prints `⏭ {child.name}: kept in quarantine — {skips.get(child.name, 'not released')}`, and continues.
-   3. **Lines 876-889:** Re-reads the generation marker and requires the expected token; refuses a symlinked child or one whose resolved parent is not the quarantine root. It then atomically renames the validated child to an unguessable `.purging-<uuid>` tombstone, re-verifies `os.path.samestat` and the token on that tombstone, and only then calls `shutil.rmtree(tombstone)` (loose files use `unlink`). On `OSError`, it attempts to rename the tombstone back to the original name, prints `✗ {child.name}: {exc}` to `stderr`, increments `failed += 1`, and continues.
-   4. **Lines 890-904:** If `removed > 0:`, appends `{"at": ..., "action": "purge", "removed": removed, "files": files, "bytes": total}` to `purge-index.jsonl` and prints `🗑 purged {removed} quarantined item(s), {files} files, {_human_bytes(total)} freed`.
-   5. **Lines 905-908:** Attempts `quarantine.rmdir()` to remove the container if now empty, ignoring `OSError` (when kept/failed items remain).
-   6. **Line 909:** Returns `removed, skipped, failed`. A non-zero `failed` also makes `run` skip the plan-file sweep, so a plan is never unlinked while its frames may remain in quarantine.
+   1. **Lines 1128-1137:** Sets `quarantine = root / _QUARANTINE_DIR`. A symlink (whatever it targets, including a regular file or a dangling link) is refused first with `0, 0, 1`; only a real directory proceeds. If it is not a directory at all, prints `nothing to purge — no quarantine at {quarantine}` and returns `0, 0, 0`.
+   2. **Lines 1138-1143:** Initializes `removed = files = total = skipped = failed = 0` and resolves the container (`OSError` is reported as unreadable, `0, 0, 1`).
+   3. **Lines 1144-1151:** Iterates `for child in sorted(quarantine.iterdir()):`. If `not child.is_dir() or child.name not in purgeable`, increments `skipped += 1`, prints `⏭ {child.name}: kept in quarantine — {skips.get(child.name, 'not released')}`, and continues. Loose quarantine files are therefore retained for manual inspection, never unlinked.
+   4. **Lines 1152-1160:** Reads `expected = purgeable[child.name]` and runs `_generation_issue(child, expected)`, which re-verifies the marker token and the recorded device/inode. A token-bearing record without a valid identity (and without the explicit `identity: token-only` marker) fails closed as malformed. Any issue prints `✗ {child.name}: {issue}` to `stderr`, increments `failed += 1`, and keeps the child.
+   5. **Lines 1161-1167:** Refuses a symlinked child or one whose resolved parent is not the quarantine root.
+   6. **Lines 1168-1184:** Snapshots `before = child.stat()`, atomically renames the validated child to an unguessable `.purging-<uuid>` tombstone, and requires `os.path.samestat(before, after)`. A mismatch is reported as `quarantine tree changed during purge`, the tombstone is renamed back when the original name is free, and `failed += 1`.
+   7. **Lines 1185-1194:** Re-runs `_generation_issue(tombstone, expected)` on the tombstone — the full identity, so a copied marker token with a different inode is still refused — and rolls the tombstone back on any issue.
+   8. **Lines 1195-1206:** Requires the tombstone to still be a real directory (not a symlink) and only then calls `shutil.rmtree(tombstone)` after `_tree_size`. On `OSError` the tombstone is renamed back, the error is printed, and `failed += 1`.
+   9. **Lines 1207-1238:** If `removed > 0:`, appends `{"at": ..., "action": "purge", "removed": removed, "files": files, "bytes": total}` to `purge-index.jsonl` and prints `🗑 purged {removed} quarantined item(s), {files} files, {_human_bytes(total)} freed`. Attempts `quarantine.rmdir()` (ignoring `OSError` when kept/failed items remain) and returns `removed, skipped, failed`. A non-zero `failed` also makes `run` skip the plan-file sweep, so a plan is never unlinked while its frames may remain in quarantine.
 
 5. **Side Effects & I/O**
-   - **Permanent Deletion:** Calls `shutil.rmtree` / `Path.unlink` on purgeable items under `<root>/.quarantine/` and `quarantine.rmdir()`.
+   - **Permanent Deletion:** Calls `shutil.rmtree` only on purgeable directories under `<root>/.quarantine/`, then `quarantine.rmdir()`.
    - **Audit Log Write:** Appends `"action": "purge"` record to `<root>/purge-index.jsonl`.
 
 6. **Error Handling & Edge Cases**
-   - Any directory not in `purgeable` is left completely untouched inside `.quarantine/`, and `quarantine.rmdir()` silently fails with `OSError` (directory not empty), preserving the container.
+   - Any directory not in `purgeable` is left completely untouched inside `.quarantine/`, as are loose files; `quarantine.rmdir()` silently fails with `OSError` (directory not empty), preserving the container.
+   - A directory swapped in after the gate check is kept even if it carries a copied marker token, because the recorded device/inode is compared again after the tombstone rename.
 
 7. **Complexity & Risk Notes**
    - $O(F)$ filesystem unlinks across all files $F$ in `purgeable` directories.
 
 ---
 
-### 3.14 `_quarantine_gates` (`purge.py:912-1067`)
+### 3.14 `_quarantine_gates` (`purge.py:1241-1449`)
 
 1. **Purpose & Architectural Role**
     Re-verifies plan-file and retention-receipt gates against quarantined directories before `--purge` unlinks them (and during report-only preview). Reconstructs each quarantined directory's claiming `plan_id`s from `<root>/purge-index.jsonl` `"action": "quarantine"` records and verifies that every claimant still has a valid, non-stale archive (or a surviving `manifest.json` if its plan file was already removed). A legacy `.quarantine/` child without a complete, consistent retention receipt fails closed with `restore and re-classify`; directories moved into `.quarantine/` manually by hand (no index record) are never auto-purged either.
@@ -618,7 +629,11 @@ Completes the observation-plan storage lifecycle by retiring archived frames and
        by_plan: dict[str, dict[str, Any]],
        plan_names: dict[str, str],
    ) -> tuple[
-       Path | None, dict[str, set[str]], dict[str, str], dict[str, str], set[str]
+       Path | None,
+       dict[str, set[str]],
+       dict[str, dict[str, Any]],
+       dict[str, str],
+       set[str],
    ]:
    ```
    - **Decorators:** None.
@@ -629,42 +644,44 @@ Completes the observation-plan storage lifecycle by retiring archived frames and
      - `plan_names: dict[str, str]` — Mapping from `plan_id` to `plan_file.name`.
 
 3. **Outputs & Return Semantics**
-   - **Returns:** `tuple[Path | None, dict[str, set[str]], dict[str, str], dict[str, str], set[str]]` — `(quarantine, claimants, purgeable, skips, indeterminate)` where:
+   - **Returns:** `tuple[Path | None, dict[str, set[str]], dict[str, dict[str, Any]], dict[str, str], set[str]]` — `(quarantine, claimants, purgeable, skips, indeterminate)` where:
      - `quarantine: Path | None` is `root / _QUARANTINE_DIR` if it exists as a directory, else `None`.
      - `claimants: dict[str, set[str]]` maps quarantined child folder name (e.g., `"2026-10-02"` or `"2026-10-02~1"`) to its claiming `plan_id` set from `purge-index.jsonl`.
-     - `purgeable: dict[str, str]` maps child names inside `.quarantine/` safe to delete to their expected generation token (empty for legacy records).
+     - `purgeable: dict[str, dict[str, Any]]` maps child names inside `.quarantine/` safe to delete to the generation record the gates validated (marker `token` plus recorded `device`/`inode`, or an explicit `identity: token-only` record). A child whose record has no generation is indeterminate and never appears here.
      - `skips: dict[str, str]` maps held child names to their refusal reason string.
      - `indeterminate: set[str]` names children whose claimant information could not be trusted.
 
 4. **Step-by-Step Internal Logic**
-   1. **Lines 941-943:** Checks `quarantine = root / _QUARANTINE_DIR`; if `not quarantine.is_dir():`, returns `None, {}, set(), {}`.
-   2. **Lines 948-989:** Reads `index = root / _INDEX_NAME` line by line (ignoring invalid JSON lines). For every record with `record.get("action") == "quarantine" and record.get("quarantine"):`, sets `claimants[Path(str(record["quarantine"])).name] = set(record.get("claimants") or [])`.
-   3. **Lines 990-998:** Builds lookup sets/dicts from `plan_records`:
+   1. **Lines 1275-1277:** Checks `quarantine = root / _QUARANTINE_DIR`; if `not quarantine.is_dir():`, returns `None, {}, {}, {}, set()`.
+   2. **Lines 1278-1347:** Reads `index = root / _INDEX_NAME` line by line (ignoring invalid JSON lines). For every record with `record.get("action") == "quarantine" and record.get("quarantine"):`, sets `claimants[Path(str(record["quarantine"])).name] = set(record.get("claimants") or [])`; malformed records are tracked separately so their names can never authorize deletion.
+   3. **Lines 1348-1353:** Builds lookup sets/dicts from `plan_records`:
       - `stale_ids = {r["plan_id"] for r in plan_records if r["stale"]}`
       - `gate1_ids = {r["plan_id"] for r in plan_records if r["archive_ok"]}`
       - `gate1_reason = {r["plan_id"]: r["gate_reason"] for r in plan_records if not r["archive_ok"]}`
       - `file_ids = {r["plan_id"] for r in plan_records}`
-   4. **Lines 999-1066:** Iterates `for child in sorted(quarantine.iterdir()):`:
-      - If `not child.is_dir():`, adds `child.name` to `purgeable` (loose files are never claimed) and continues.
-      - Looks up `ids = claimants.get(child.name)`. If `ids is None:`, sets `skips[child.name] = "no quarantine record — inspect manually"` and continues.
+   4. **Lines 1357-1449:** Iterates `for child in sorted(quarantine.iterdir()):`:
+      - If `not child.is_dir():`, sets `skips[child.name] = "loose file in quarantine — inspect manually"`, adds it to `indeterminate`, and continues (loose files are never purged).
+      - If the child is named by a malformed record, or any unscoped malformed record exists, sets a `malformed quarantine record — restore and re-classify` skip and adds it to `indeterminate`.
+      - Looks up `ids = claimants.get(child.name)`. If `ids is None:`, sets `skips[child.name] = "no quarantine record — inspect manually"`, adds it to `indeterminate`, and continues.
       - Loops `for plan_id in sorted(ids):`:
-        - If `plan_id in stale_ids:`: sets `bad = f"{plan_names.get(plan_id, plan_id)} [{plan_id}: archive is stale]"` and breaks.
-        - Else if `plan_id in file_ids:`: if `plan_id not in gate1_ids:`, sets `bad = f"{plan_names.get(plan_id, plan_id)} [{plan_id}: {gate1_reason.get(plan_id, 'no archive folder')}]"` and breaks.
-        - Else (`plan_id` has no live plan file in `--project-dir`): if `plan_id not in by_plan:`, sets `bad = f"{plan_names.get(plan_id, plan_id)} [{plan_id}: no plan file and no manifest]"` and breaks.
-      - If `bad` is non-empty, sets `skips[child.name] = bad`; else adds `child.name` to `purgeable`.
-   5. **Line 1067:** Returns `quarantine, claimants, purgeable, skips`.
+        - If `plan_id in stale_ids:`: records `bad = f"{plan_names.get(plan_id, plan_id)} [{plan_id}: archive is stale]"` and marks the claimant indeterminate.
+        - Else if `plan_id in file_ids:`: if `plan_id not in gate1_ids:`, records `bad = f"{plan_names.get(plan_id, plan_id)} [{plan_id}: {gate1_reason.get(plan_id, 'no archive folder')}]"` (a known live plan, so not indeterminate).
+        - Else (`plan_id` has no live plan file in `--project-dir`): if `plan_id not in by_plan:`, records `bad = f"{plan_names.get(plan_id, plan_id)} [{plan_id}: no plan file and no manifest]"` and marks the claimant indeterminate.
+      - Then validates the stored generation record: a record with no `generation` at all is `no quarantine generation — restore and re-classify` and indeterminate; otherwise `_generation_issue` checks the marker token/device/inode. The pooled-calibration counts and retention receipt are checked next; each failure sets `bad` and marks the record indeterminate.
+      - If `bad` is non-empty, sets `skips[child.name] = bad`; else sets `purgeable[child.name] = generation` (the validated generation record).
+   5. **Line 1449:** Returns `quarantine, claimants, purgeable, skips, indeterminate`.
 
    ```mermaid
    flowchart TD
-       A["Start _quarantine_gates(root, plan_records, by_plan, plan_names)"] --> B{"(root / '.quarantine').is_dir()?<br/>(line 941)"}
-       B -->|No| RET_NONE["Return (None, {}, set(), {})"]
-       B -->|Yes| C["Read <root>/purge-index.jsonl<br/>Map Path(record['quarantine']).name -> set(record['claimants'])<br/>Build stale_ids, gate1_ids, gate1_reason, file_ids (lines 948-998)"]
-       C --> D["For each child in sorted(quarantine.iterdir()) (line 999)"]
-       D --> E{"child.is_dir()?<br/>(line 1000)"}
-       E -->|No (loose file)| F["purgeable.add(child.name)"]
-       E -->|Yes| G{"ids = claimants.get(child.name)<br/>ids is None? (line 1007)"}
+       A["Start _quarantine_gates(root, plan_records, by_plan, plan_names)"] --> B{"(root / '.quarantine').is_dir()?<br/>(line 1276)"}
+       B -->|No| RET_NONE["Return (None, {}, {}, {}, set())"]
+       B -->|Yes| C["Read <root>/purge-index.jsonl<br/>Map Path(record['quarantine']).name -> set(record['claimants'])<br/>Build stale_ids, gate1_ids, gate1_reason, file_ids (lines 1278-1353)"]
+       C --> D["For each child in sorted(quarantine.iterdir()) (line 1357)"]
+       D --> E{"child.is_dir()?<br/>(line 1358)"}
+       E -->|No (loose file)| F["skips + indeterminate<br/>(retained for inspection)"]
+       E -->|Yes| G{"ids = claimants.get(child.name)<br/>ids is None? (line 1366)"}
        G -->|Yes| H["skips[child.name] =<br/>'no quarantine record — inspect manually'"]
-       G -->|No| I["For each plan_id in sorted(ids) (line 1014)"]
+       G -->|No| I["For each plan_id in sorted(ids) (line 1373)"]
        I --> J{"plan_id in stale_ids?<br/>(Gate 2 failed)"}
        J -->|Yes| BAD_STALE["bad = '... [plan_id: archive is stale]'"]
        J -->|No| K{"plan_id in file_ids?"}
@@ -675,8 +692,8 @@ Completes the observation-plan storage lifecycle by retiring archived frames and
        M -->|No| BAD_NOMAN["bad = '... [plan_id: no plan file and no manifest]'"]
        M -->|Yes| NEXT_ID
        BAD_STALE & BAD_G1 & BAD_NOMAN --> RECORD_SKIP["skips[child.name] = bad"]
-       NEXT_ID -->|All ids passed| RECORD_OK["purgeable.add(child.name)"]
-       F & H & RECORD_SKIP & RECORD_OK --> OUT["Return (quarantine, claimants, purgeable, skips)"]
+       NEXT_ID -->|All ids passed| RECORD_OK["purgeable[child.name] = generation"]
+       F & H & RECORD_SKIP & RECORD_OK --> OUT["Return (quarantine, claimants, purgeable, skips, indeterminate)"]
    ```
 
 5. **Side Effects & I/O**
@@ -685,13 +702,15 @@ Completes the observation-plan storage lifecycle by retiring archived frames and
 6. **Error Handling & Edge Cases**
    - **Orphaned Quarantine Entries (`ids == set()`):** If a quarantined directory contained only preserved orphan frames or `BAD_` rejects (`claimants == []` in `purge-index.jsonl`), `ids` is `set()` (not `None`), the inner `for plan_id in sorted(ids):` loop runs 0 times, `bad` remains `""`, and the directory is added to `purgeable`.
    - **Manually Quarantined Directories (`ids is None`):** If a user manually moved a folder into `.quarantine/`, `claimants.get(child.name)` is `None`, so `_quarantine_gates` refuses to delete it (`"no quarantine record — inspect manually"`).
+   - **Records Without a Generation:** A quarantine record with no `generation` field carries no identity to bind to the tree, so it is kept (`"no quarantine generation — restore and re-classify"`) and marked indeterminate; the basename alone never authorizes deletion.
+   - **Incomplete Token Identity:** A token-bearing generation record must also carry usable `device`/`inode` (or the explicit `identity: token-only` marker written when the platform has no usable inode). A token with missing/malformed identity fields fails closed as `"malformed quarantine record — restore and re-classify"`.
 
 7. **Complexity & Risk Notes**
    - $O(L + Q \cdot C)$ where $L$ is lines in `purge-index.jsonl`, $Q$ is items in `.quarantine/`, and $C$ is claimants per directory.
 
 ---
 
-### 3.15 `_sweep_plan_files` (`purge.py:1070-1163`)
+### 3.15 `_sweep_plan_files` (`purge.py:1452-1548`)
 
 1. **Purpose & Architectural Role**
    Evaluates and (when `purge=True`) unlinks each project `plan.json` file as the **final** step per plan—only after its archive gates pass (`not stale and archive_ok`), none of its quarantined directories remain in `.quarantine/` (`plan_id not in held_claimants`), and none of its lights or uniquely owned selected frames still exist on disk (`purge=True`) or in a held directory (`purge=False` preview). Retained shared calibration is skipped for this plan-file presence check; it does not block plan retirement.
@@ -820,19 +839,19 @@ Completes the observation-plan storage lifecycle by retiring archived frames and
       - Checks `waived = manifest.get("complete") is False` and `report = plan_done(passing[0]["plan"], rows, now=now, inventory=inventory)`. If `waived or report.done`, adds `plan_id` to `released`; else records `notes[plan_id] = f"archived, incomplete now ({deficit})"`. `report.done` is the age-independent archive-done predicate, so an archive that leaned on out-of-window calibration releases that plan's claims; physical-source pruning still requires the separate retention gate.
     6. **Lines 1455-1520 (`BAD_` Twins & Verdict Table):** Resolves `BAD_` twins from `dropped_rows` into `rejects` (or increments `gone`), calls `dirs, outside = _classify(...)`, and prints the `🔍` directory verdict table (`✂️ ` `PRUNE` vs. `🔒` `HOLD`).
     7. **Lines 1536-1544 (Idle Sequence Gate):** If `root_wants_mutation = (args.apply and prunable) or args.purge` is `True`, awaits `allowed, message = await _idle_state()`. If `not allowed`, prints `✗ {message}` to `stderr` and sets `errors_occurred = True`.
-    8. **Lines 1546-1571 (`--apply` Execution):** If `args.apply and prunable and not errors_occurred`, calls `moved = _quarantine(root, prunable)`, adds `actionable += len(moved)`, and prints the `✅` quarantine summary and `📌` `NEVER_SHOT` plan-file hint.
-    9. **Lines 1573-1617 (`--purge` Execution):** If `args.purge and not errors_occurred`:
+    8. **Lines 1930-1956 (`--apply` Execution):** If `args.apply and prunable and not errors_occurred`, calls `moved = _quarantine(root, prunable, retained=retained)`. A `None` return (unusable quarantine root) sets `errors_occurred = True`; otherwise adds `actionable += len(moved)` and prints the `✅` quarantine summary and `📌` `NEVER_SHOT` plan-file hint.
+    9. **Lines 1960-2016 (`--purge` Execution):** If `args.purge and not errors_occurred`:
       - Calls `_quarantine_gates(root, plan_records, by_plan, plan_names)`.
       - Calls `purged, kept_dirs, failed = _purge_quarantine(root, purgeable, skip_reasons)` and adds `actionable += purged` (setting `errors_occurred = True` if `kept_dirs or failed`).
       - Collects `held_ids` from any remaining children in `quarantine_dir`, calls `swept, _kept, sweep_failed = _sweep_plan_files(..., purge=True)`, and adds `actionable += swept` (setting `errors_occurred = True` if `sweep_failed`).
-    10. **Lines 1619-1657 (Report-Only Preview):** If `not (args.apply or args.purge)`, sets `actionable += len(prunable)` and runs `_quarantine_gates` + `_sweep_plan_files(..., purge=False)` to preview quarantine skips and plan-file removals. No `--dry-run` flag is needed or provided.
+    10. **Lines 2018-2049 (Report-Only Preview):** If `not (args.apply or args.purge)`, sets `actionable += len(prunable)` and runs `_quarantine_gates` + `_sweep_plan_files(..., purge=False)` to preview quarantine skips and plan-file removals. No `--dry-run` flag is needed or provided.
     11. **Lines 1659-1668 (Exit Code):** If `errors_occurred or refusals:`, returns `1`. If `actionable == 0:`, prints `🔍 nothing to do` and returns `0 if args.purge else 1`. Otherwise returns `0`.
 
    ```mermaid
    flowchart TD
       START["run(args)"] --> INIT["Resolve project_dir, dest, root<br/>Verify not _inside(dest, root)<br/>read_imaging_csv(report_dropped=True)<br/>_read_manifests(dest) -> by_plan, preserved (lines 1253-1333)"]
       INIT --> LOAD["Discover &amp; load all project plans outside dest<br/>Run _plan_file_gate() &amp; _select_frames() -> claims, plan_records<br/>(lines 1348-1397)"]
-      LOAD --> ERR_CHK{"Any broken plan-shaped JSON<br/>or bad folder name? (line 1353)"}
+      LOAD --> ERR_CHK{"Any broken plan-shaped JSON<br/>or bad folder name? (line 1357)"}
       ERR_CHK -->|Yes| ABORT["Print ✗ purge refuses to guess claims &amp; return 1 (lines 1398-1408)"]
       ERR_CHK -->|No| REL["Compute released plan_ids:<br/>not stale AND manifest exists AND archive_ok<br/>AND (manifest complete==False OR plan_done done)<br/>(lines 1428-1453)"]
       REL --> CLASS["_classify() top-level dirs &amp; print ✂️ PRUNE / 🔒 HOLD table<br/>(lines 1455-1520)"]
