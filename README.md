@@ -36,7 +36,7 @@ Live hardware, weather, and enclosure monitor.
 | Tool | Purpose |
 |---|---|
 | `get_site_equipment_status()` | Live connection, state, measurements, and capabilities of all equipment, plus weather and safety-monitor status. ⚠️ **Not read-only** — it auto-connects devices (see [details](#get_site_equipment_status)). |
-| `get_site_profile()` | Active NINA profile and static configuration: site, optics, camera geometry, filters, plate solvers, image-save path, and the custom horizon (`horizon`: `file_path`, `is_custom`, sorted `[azimuth, altitude]` points; `is_custom: false` = flat 0°). Read-only. |
+| `get_site_profile()` | Active NINA profile and static configuration: site, optics, camera geometry, filters, plate solvers, image-save path, optional raw N.I.N.A. dark/bias/flat file-pattern strings, and the custom horizon (`horizon`: `file_path`, `is_custom`, sorted `[azimuth, altitude]` points; `is_custom: false` = flat 0°). Read-only. |
 
 ### 🌌 Sky & Ephemeris
 
@@ -94,6 +94,8 @@ Returns the current connection, operating state, measurements, and capabilities 
 ### `get_site_profile`
 
 `image_save_path` is the raw Windows path from the profile; `local_image_save_path` is the derived path usable on this host (the drive letter is mapped through `NINA_DRIVE_MOUNT`, default `/mnt/<drive>`, on Linux/WSL/macOS; unchanged on Windows) and is the one to use for local file access. Use `get_site_equipment_status` for live equipment state.
+
+The profile also returns optional `file_pattern_dark`, `file_pattern_bias`, and `file_pattern_flat` fields from N.I.N.A.'s `ImageFileSettings.FilePatternDARK`, `FilePatternBIAS`, and `FilePatternFLAT`. These are the raw N.I.N.A. pattern strings, returned verbatim.
 
 The profile also carries its **custom horizon** in `horizon`: `file_path` (the `.hrz` file from Options → General → Astrometry), `points` (sorted `[azimuth, altitude]` degree pairs from N.I.N.A.'s `GET /profile/horizon`), and `is_custom` (`false` when no horizon file is configured — the flat 0° default, exactly as N.I.N.A. treats it). The skyline tools (`best_targets`, `target_altitudes`) read it from here, so their altitude floor is the same one N.I.N.A.'s `Loop while Altitude Above Horizon` conditions enforce; a horizon endpoint failure degrades to the flat default rather than failing the profile read.
 

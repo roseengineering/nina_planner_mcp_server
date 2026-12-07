@@ -6,6 +6,8 @@ import unittest
 from pathlib import PurePosixPath, PureWindowsPath
 from unittest.mock import patch
 
+from pydantic import ValidationError
+
 from nina_planner.models.profile import (
     EquipmentConfig,
     FilterInfo,
@@ -189,3 +191,75 @@ class ObservatoryProfileLocalSavePathTest(unittest.TestCase):
         schema = ObservatoryProfile.model_json_schema()
         assert "local_image_save_path" not in schema["properties"]
         assert "local_image_save_path" not in schema["required"]
+
+
+class ObservatoryProfileCalibrationPatternTest(unittest.TestCase):
+    """Optional calibration patterns remain raw N.I.N.A. strings."""
+
+    def _build(self, **overrides) -> ObservatoryProfile:
+        values = {
+            "profile_name": "TestProfile",
+            "profile_id": "abc-123",
+            "site": SiteLocationInfo(),
+            "optics": OpticalTrainInfo(),
+            "filters": [],
+            "image_save_path": r"C:\N.I.N.A.",
+            "equipment": EquipmentConfig(
+                has_mount=True,
+                has_camera=True,
+                has_focuser=True,
+                has_guider=True,
+                has_filter_wheel=True,
+                has_rotator=False,
+                has_dome=False,
+                has_weather=False,
+                has_safety_monitor=False,
+                has_switch=False,
+                has_flat_device=False,
+            ),
+        }
+        values.update(overrides)
+        return ObservatoryProfile(**values)
+
+    def test_calibration_pattern_fields_default_to_none_and_serialize(self):
+        """All optional calibration pattern fields appear in model output."""
+        profile = self._build()
+
+        self.assertIsNone(profile.file_pattern_dark)
+        self.assertIsNone(profile.file_pattern_bias)
+        self.assertIsNone(profile.file_pattern_flat)
+        dumped = profile.model_dump()
+        self.assertIn("file_pattern_dark", dumped)
+        self.assertIn("file_pattern_bias", dumped)
+        self.assertIn("file_pattern_flat", dumped)
+
+    def test_calibration_patterns_are_not_path_translated(self):
+        """Pattern strings remain verbatim while the save path maps separately."""
+        dark = r"C:\Calibration\Dark\$$TARGETNAME$$"
+        bias = r"D:\Calibration\Bias\$$IMAGETYPE$$"
+        flat = r"E:\Calibration\Flat\$$DATEMINUS12$$"
+        with (
+            patch.dict(os.environ),
+            patch("nina_planner.imaging.sys.platform", "linux"),
+            patch("nina_planner.imaging.Path", PurePosixPath),
+        ):
+            os.environ.pop("NINA_DRIVE_MOUNT", None)
+            profile = self._build(
+                image_save_path=r"D:\N.I.N.A. Images",
+                file_pattern_dark=dark,
+                file_pattern_bias=bias,
+                file_pattern_flat=flat,
+            )
+
+            self.assertEqual(profile.file_pattern_dark, dark)
+            self.assertEqual(profile.file_pattern_bias, bias)
+            self.assertEqual(profile.file_pattern_flat, flat)
+            self.assertEqual(profile.local_image_save_path, "/mnt/d/N.I.N.A. Images")
+
+    def test_non_string_calibration_pattern_is_rejected(self):
+        """Calibration pattern values use normal string validation."""
+        with self.assertRaises(ValidationError) as generic_error:
+            self._build(file_pattern=123)
+
+        with self.assertRaises(type(generic_error.exception)):
+            self._build(file_pattern_dark=123)

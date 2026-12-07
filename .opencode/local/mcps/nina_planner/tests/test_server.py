@@ -716,6 +716,32 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
             ),
         )
 
+    @staticmethod
+    def _site_profile_payload(
+        image_file_settings: dict[str, Any] | None = None,
+    ) -> dict:
+        """Minimal profile API response, optionally including image-file settings."""
+        raw = {
+            "Name": "Test",
+            "Id": "abc",
+            "AstrometrySettings": {},
+            "TelescopeSettings": {},
+            "CameraSettings": {},
+            "FilterWheelSettings": {"FilterWheelFilters": []},
+            "PlateSolveSettings": {},
+            "FramingAssistantSettings": {},
+            "GuiderSettings": {},
+            "RotatorSettings": {},
+            "DomeSettings": {},
+            "WeatherDataSettings": {},
+            "SafetyMonitorSettings": {},
+            "FocuserSettings": {},
+            "SwitchSettings": {},
+        }
+        if image_file_settings is not None:
+            raw["ImageFileSettings"] = image_file_settings
+        return raw
+
     def _full_profile(self, filters=None, has_flat_device: bool = False):
         """The usual rig for load tests: filter wheel with a `Dark` slot.
 
@@ -916,6 +942,94 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.equipment.has_camera)
         self.assertTrue(result.equipment.has_guider)
         self.assertEqual(result.guider_name, "Direct_Guider")
+
+    async def test_get_site_profile_parses_calibration_file_patterns(self):
+        """Calibration patterns map independently from the generic pattern."""
+        from nina_planner.server import get_site_profile
+
+        raw = self._site_profile_payload(
+            {
+                "FilePath": "C:\\NINA",
+                "FilePattern": "generic\\$$TARGETNAME$$",
+                "FilePatternDARK": "dark\\$$IMAGETYPE$$",
+                "FilePatternBIAS": "bias\\$$DATEMINUS12$$",
+                "FilePatternFLAT": "flat\\$$TARGETNAME$$",
+            }
+        )
+        with patch("nina_planner.client.api_get", AsyncMock(return_value=raw)):
+            result = await get_site_profile()
+
+        self.assertEqual(result.file_pattern, "generic\\$$TARGETNAME$$")
+        self.assertEqual(result.file_pattern_dark, "dark\\$$IMAGETYPE$$")
+        self.assertEqual(result.file_pattern_bias, "bias\\$$DATEMINUS12$$")
+        self.assertEqual(result.file_pattern_flat, "flat\\$$TARGETNAME$$")
+        dumped = result.model_dump()
+        self.assertEqual(
+            {
+                key: dumped[key]
+                for key in (
+                    "file_pattern_dark",
+                    "file_pattern_bias",
+                    "file_pattern_flat",
+                )
+            },
+            {
+                "file_pattern_dark": "dark\\$$IMAGETYPE$$",
+                "file_pattern_bias": "bias\\$$DATEMINUS12$$",
+                "file_pattern_flat": "flat\\$$TARGETNAME$$",
+            },
+        )
+
+    async def test_get_site_profile_calibration_patterns_default_to_none(self):
+        """Missing image settings or calibration keys default to None."""
+        from nina_planner.server import get_site_profile
+
+        payloads = (
+            self._site_profile_payload(),
+            self._site_profile_payload(
+                {"FilePath": "C:\\NINA", "FilePattern": "lights\\$$TARGETNAME$$"}
+            ),
+        )
+        for raw in payloads:
+            with patch("nina_planner.client.api_get", AsyncMock(return_value=raw)):
+                result = await get_site_profile()
+            self.assertIsNone(result.file_pattern_dark)
+            self.assertIsNone(result.file_pattern_bias)
+            self.assertIsNone(result.file_pattern_flat)
+
+    async def test_get_site_profile_null_calibration_patterns_are_none(self):
+        """Explicit null calibration patterns stay None."""
+        from nina_planner.server import get_site_profile
+
+        raw = self._site_profile_payload(
+            {
+                "FilePatternDARK": None,
+                "FilePatternBIAS": None,
+                "FilePatternFLAT": None,
+            }
+        )
+        with patch("nina_planner.client.api_get", AsyncMock(return_value=raw)):
+            result = await get_site_profile()
+        self.assertIsNone(result.file_pattern_dark)
+        self.assertIsNone(result.file_pattern_bias)
+        self.assertIsNone(result.file_pattern_flat)
+
+    async def test_get_site_profile_preserves_empty_calibration_patterns(self):
+        """Empty calibration patterns are not normalized to None."""
+        from nina_planner.server import get_site_profile
+
+        raw = self._site_profile_payload(
+            {
+                "FilePatternDARK": "",
+                "FilePatternBIAS": "",
+                "FilePatternFLAT": "",
+            }
+        )
+        with patch("nina_planner.client.api_get", AsyncMock(return_value=raw)):
+            result = await get_site_profile()
+        self.assertEqual(result.file_pattern_dark, "")
+        self.assertEqual(result.file_pattern_bias, "")
+        self.assertEqual(result.file_pattern_flat, "")
 
     async def test_get_site_profile_no_guider(self):
         """A No_Guider profile reports has_guider=False."""

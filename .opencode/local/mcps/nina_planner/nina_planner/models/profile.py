@@ -110,6 +110,9 @@ class ObservatoryProfile(BaseModel):
     guider_name: str | None = None
     image_save_path: str
     file_pattern: str | None = None
+    file_pattern_dark: str | None = None
+    file_pattern_bias: str | None = None
+    file_pattern_flat: str | None = None
     equipment: EquipmentConfig
     # The profile's custom horizon (empty points = flat 0 deg). Read from
     # GET /profile/horizon by get_site_profile; planning tools use it so
