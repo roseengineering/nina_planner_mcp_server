@@ -241,7 +241,7 @@ async def get_site_equipment_status() -> ObservatoryEquipment:
 ### 2.5 `get_site_profile` (`nina_planner/tools/equipment.py:179-289`)
 
 #### 1. Purpose & Architectural Role
-Read-only MCP tool (and internal helper) that fetches N.I.N.A.'s active profile (`/profile/show?active=true`) and custom horizon (`fetch_horizon`), normalizes ASCOM numeric sentinels (`ascom_float`, `ascom_int`), validates filter-wheel slot positions, determines which equipment categories are configured (`_exists`), and returns a structured `ObservatoryProfile` Pydantic model.
+Read-only MCP tool (and internal helper) that fetches N.I.N.A.'s active profile (`/profile/show?active=true`) and custom horizon (`fetch_horizon`), normalizes ASCOM numeric sentinels (`ascom_float`, `ascom_int`), validates filter-wheel slot positions, determines which equipment categories are configured (`_exists`), and returns a structured `ObservatoryProfile` Pydantic model, including the raw dark/bias/flat file-pattern strings.
 
 #### 2. Signature, Decorators & Inputs
 ```python
@@ -259,12 +259,13 @@ async def get_site_profile() -> ObservatoryProfile:
   - `filters: list[FilterInfo]` (`name`, `position`, `focus_offset`)
   - `plate_solver: str | None`, `blind_plate_solver: str | None`, `guider_name: str | None`
   - `image_save_path: str`, `local_image_save_path: str` (computed property on `ObservatoryProfile`), `file_pattern: str | None`
+  - `file_pattern_dark: str | None` (`ImageFileSettings.FilePatternDARK`), `file_pattern_bias: str | None` (`FilePatternBIAS`), and `file_pattern_flat: str | None` (`FilePatternFLAT`); optional raw N.I.N.A. strings returned verbatim
   - `equipment: EquipmentConfig` (`has_mount`, `has_guider`, `has_camera`, `has_focuser`, `has_filter_wheel`, `has_flat_device`, `has_rotator`, `has_dome`, `has_weather`, `has_safety_monitor`, `has_switch`)
   - `horizon: Horizon` (`file_path`, `is_custom`, `points`)
 
 #### 4. Step-by-Step Internal Logic
 1. **Line 182:** Fetches the active profile via `raw = await client.api_get("/profile/show?active=true")`.
-2. **Lines 184–202:** Extracts the 15 settings sub-dictionaries from `raw` (defaulting each to `{}`): `AstrometrySettings`, `TelescopeSettings`, `CameraSettings`, `FilterWheelSettings`, `ImageFileSettings`, `PlateSolveSettings`, `FramingAssistantSettings`, `GuiderSettings`, `RotatorSettings`, `DomeSettings`, `WeatherDataSettings`, `SafetyMonitorSettings`, `FocuserSettings`, `SwitchSettings`, and `FlatDeviceSettings`.
+2. **Lines 184–202:** Extracts the 15 settings sub-dictionaries from `raw` (defaulting each to `{}`), including `ImageFileSettings`.
 3. **Lines 203–206:** Coerces camera/framing parameters:
    - `pixel_size = ascom_float(camera.get("PixelSize")) or 0` (`line 203`)
    - `gain = ascom_int(camera.get("Gain")) or 0` (`line 204`)
@@ -282,7 +283,7 @@ async def get_site_profile() -> ObservatoryProfile:
    - `has_mount=_exists(telescope, "MountName") or _exists(telescope, "Name")` (`line 258`)
    - `has_guider=_exists(guider, "GuiderName", {"No_Guider", "No_Device"})` (`line 259`)
    - `has_camera`, `has_focuser`, `has_filter_wheel`, `has_flat_device`, `has_rotator`, `has_dome`, `has_weather`, `has_safety_monitor`, `has_switch` checked via `_exists(<section>, "Id")` (`lines 260-268`).
-9. **Lines 271–287:** Constructs `profile = ObservatoryProfile(...)`, awaiting `fetch_horizon(str(astrometry.get("HorizonFilePath") or ""))` at `line 286`.
+9. **Lines 271–287:** Constructs `profile = ObservatoryProfile(...)`: `file_pattern` maps from `ImageFileSettings.FilePattern`, while `file_pattern_dark`, `file_pattern_bias`, and `file_pattern_flat` map respectively from `FilePatternDARK`, `FilePatternBIAS`, and `FilePatternFLAT`. The calibration patterns are returned verbatim (missing keys become `None`); they are not path-mapped or derived from the generic pattern. The constructor also awaits `fetch_horizon(str(astrometry.get("HorizonFilePath") or ""))` at `line 286`.
 10. **Lines 288–289:** Logs `profile.model_dump_json(indent=2)` via `client.log_payload("Profile:", ...)` and returns `profile`.
 
 #### 5. Side Effects & I/O

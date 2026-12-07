@@ -95,7 +95,7 @@ All models that deserialize N.I.N.A.'s HTTP responses (`GET /profile/show?active
 
 | Model Class | Source Location | Sub-Models / Helpers | `mode="before"` / `mode="after"` Normalizers & Special Semantics |
 |---|---|---|---|
-| `ObservatoryProfile` | `models/profile.py:94-143` | `FilterInfo` (`14-19`), `SiteLocationInfo` (`22-27`), `EquipmentConfig` (`30-43`), `OpticalTrainInfo` (`46-91`), `Horizon` (`horizon.py:32-96`) | Built fresh per call in `tools/equipment.py:get_site_profile` (`equipment.py:179-289`). `OpticalTrainInfo._compute_fov` (`profile.py:86-91`, `mode="after"`) populates `field_of_view_deg` from unrounded `fov_deg()` (`profile.py:58-84`, returning `None` if any optical dimension is `None` or `<= 0`). `ObservatoryProfile.horizon` defaults to `Horizon()` (`profile.py:117`). `ObservatoryProfile.local_image_save_path` (`profile.py:119-128`) is a `@computed_field` delegating to `windows_to_local(self.image_save_path)`. `filter_position(name)` (`profile.py:130-143`) resolves 1-based filter slot IDs. |
+| `ObservatoryProfile` | `models/profile.py:94-146` | `FilterInfo` (`14-19`), `SiteLocationInfo` (`22-27`), `EquipmentConfig` (`30-43`), `OpticalTrainInfo` (`46-91`), `Horizon` (`horizon.py:32-96`) | Built fresh per call in `tools/equipment.py:get_site_profile` (`equipment.py:179-292`). Its optional `file_pattern_dark`, `file_pattern_bias`, and `file_pattern_flat` fields map to N.I.N.A.'s `ImageFileSettings.FilePatternDARK`, `FilePatternBIAS`, and `FilePatternFLAT` and preserve the raw strings. `OpticalTrainInfo._compute_fov` (`profile.py:86-91`, `mode="after"`) populates `field_of_view_deg` from unrounded `fov_deg()` (`profile.py:58-84`, returning `None` if any optical dimension is `None` or `<= 0`). `ObservatoryProfile.horizon` defaults to `Horizon()` (`profile.py:120`). `ObservatoryProfile.local_image_save_path` (`profile.py:122-131`) is a `@computed_field` delegating to `windows_to_local(self.image_save_path)`. `filter_position(name)` (`profile.py:133-146`) resolves 1-based filter slot IDs. |
 | `Horizon` | `horizon.py:32-96` | `parse_horizon` (`103-120`), `fetch_horizon` (`123-136`), `_clamp` (`99-100`) | `@field_validator("points", mode="before") _sort_and_wrap` (`horizon.py:38-60`) filters non-finite pairs, wraps azimuths modulo `360.0°` into `[0.0, 360.0)`, deduplicates colliding azimuths (last entry wins, collapsing closing `360°` knots onto `0°`), and sorts ascending. `@computed_field is_custom` (`horizon.py:62-71`) is `True` iff `len(points) >= 2`. `altitude_at(az_deg)` (`horizon.py:73-96`) linearly interpolates across interior segments and the `360° -> 0°` north seam, clamped to `[-90.0, 90.0]`. |
 | `FrameStats` | `models/frame.py:53-109` | `_FIELD_MAP` (`15-38`), `_FLOAT_FIELDS` (`40-49`), `_INT_FIELDS` (`50`) | `@model_validator(mode="before") _normalize` (`frame.py:92-109`) maps all 22 PascalCase keys from `GET /image-history` (including compound acronyms like `"HFRStDev" -> "hfr_st_dev"`) and coerces 8 float fields via `ascom_float`, 5 int fields via `ascom_int`, and `"date"` via `ascom_datetime`. Preserves genuine `0` readings (`stars=0`, `hfr=0.0`) while mapping `NaN` to `None`. |
 | `ObservatoryEquipment` | `models/observatory.py:20-38` | Aggregates all 11 hardware device models (each nullable, defaulting to `None`) | Constructed by `tools/equipment.py:_get_site_equipment_status` (`equipment.py:82-167`). Unconfigured devices or devices that are both disconnected and unnamed become `None` (`equipment.py:143-153`). |
@@ -297,7 +297,7 @@ classDiagram
     direction TB
 
     class ObservatoryProfile {
-        <<models/profile.py:94-143>>
+        <<models/profile.py:94-146>>
         +str profile_name
         +str profile_id
         +str | None description = None
@@ -309,6 +309,9 @@ classDiagram
         +str | None guider_name = None
         +str image_save_path
         +str | None file_pattern = None
+        +str | None file_pattern_dark = None
+        +str | None file_pattern_bias = None
+        +str | None file_pattern_flat = None
         +EquipmentConfig equipment
         +Horizon horizon
         +local_image_save_path() str <<computed_field>>

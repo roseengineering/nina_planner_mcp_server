@@ -7,7 +7,7 @@
 ## 1. Module Header & Overview
 
 - **File Path:** `.opencode/local/mcps/nina_planner/nina_planner/models/profile.py`
-- **Line Count:** 143 lines (`1-143`)
+- **Line Count:** 146 lines (`1-146`)
 - **Module Docstring (`line 1`):** `"""Profile models: site, optics, filters and the equipment the profile declares."""`
 - **Imports (`lines 3-11`):**
   - Standard library: `from __future__ import annotations` (`line 3`), `import math` (`line 5`), `from typing import Self` (`line 6`)
@@ -24,7 +24,7 @@
    - If any of the four optical parameters (`focal_length_mm`, `pixel_size_microns`, `camera_xsize_px`, `camera_ysize_px`) is `None` or `<= 0`, `fov_deg()` returns `None` (`lines 69-79`) rather than dividing by zero or producing a nonsensical `180.0°` FOV when `focal_length_mm == 0`.
 3. **Cross-OS Save Path Translation (`ObservatoryProfile.local_image_save_path`):**
    - N.I.N.A. runs on Windows and stores `image_save_path` as a Windows path (e.g. `C:\Users\me\Documents\N.I.N.A`).
-   - Decorated with `@computed_field` (`profile.py:119-128`), `local_image_save_path` delegates to `imaging.windows_to_local(self.image_save_path)`: on Windows (`sys.platform == "win32"`) it returns the path unchanged; on Linux/macOS/WSL it maps the drive letter through `NINA_DRIVE_MOUNT` (default `/mnt/<drive>`) so local file readers (`metadata.resolve_imaging_root`, `read_imaging_csv`, `audit_plans`) can access the imaging root directly.
+    - Decorated with `@computed_field` (`profile.py:122-131`), `local_image_save_path` delegates to `imaging.windows_to_local(self.image_save_path)`: on Windows (`sys.platform == "win32"`) it returns the path unchanged; on Linux/macOS/WSL it maps the drive letter through `NINA_DRIVE_MOUNT` (default `/mnt/<drive>`) so local file readers (`metadata.resolve_imaging_root`, `read_imaging_csv`, `audit_plans`) can access the imaging root directly.
    - Because it is a `@computed_field`, `local_image_save_path` appears in `model_dump()` and `model_dump_json()` output for MCP callers, but is **not** an input property in `ObservatoryProfile.model_json_schema()`.
 
 ---
@@ -42,7 +42,7 @@ classDiagram
     }
 
     class ObservatoryProfile {
-        <<models/profile.py:94-143>>
+        <<models/profile.py:94-146>>
         +str profile_name
         +str profile_id
         +str | None description = None
@@ -54,6 +54,9 @@ classDiagram
         +str | None guider_name = None
         +str image_save_path
         +str | None file_pattern = None
+        +str | None file_pattern_dark = None
+        +str | None file_pattern_bias = None
+        +str | None file_pattern_flat = None
         +EquipmentConfig equipment
         +Horizon horizon = Horizon()
         +local_image_save_path() str <<computed_field>>
@@ -220,9 +223,9 @@ flowchart TD
 
 ---
 
-### 4.5 `ObservatoryProfile` (`nina_planner/models/profile.py:94-143`)
+### 4.5 `ObservatoryProfile` (`nina_planner/models/profile.py:94-146`)
 - **Qualified Name:** `nina_planner.models.profile.ObservatoryProfile`
-- **Source Location:** `.opencode/local/mcps/nina_planner/nina_planner/models/profile.py:94-143`
+- **Source Location:** `.opencode/local/mcps/nina_planner/nina_planner/models/profile.py:94-146`
 - **Base Class:** `pydantic.BaseModel`
 - **Docstring (`lines 95-100`):**
   > `The active N.I.N.A. profile: site, optics, filters, equipment, horizon.`
@@ -240,9 +243,12 @@ flowchart TD
 | `blind_plate_solver` | `109` | `str \| None` | `None` | Blind plate solver enum string (`PlateSolveSettings.BlindSolverType`). |
 | `guider_name` | `110` | `str \| None` | `None` | Configured guider name (`GuiderSettings.GuiderName`). |
 | `image_save_path` | `111` | `str` | *(required)* | Raw `ImageFileSettings.FilePath` string from the N.I.N.A. profile (typically a Windows path such as `C:\Users\...\N.I.N.A`). |
-| `file_pattern` | `112` | `str \| None` | `None` | Image file naming pattern (`ImageFileSettings.FilePattern`, e.g. `$$TARGETNAME$$\$$IMAGETYPE$$\...`). |
-| `equipment` | `113` | `EquipmentConfig` | *(required)* | Boolean flags indicating which device classes are configured in the profile. |
-| `horizon` | `117` | `Horizon` | `Horizon()` | Custom horizon profile (`horizon.py:32-96`) fetched from `GET /profile/horizon`. Defaults to an empty `Horizon()` (`is_custom=False`, flat `0.0°` horizon). |
+| `file_pattern` | `112` | `str \| None` | `None` | Generic image file naming pattern (`ImageFileSettings.FilePattern`, e.g. `$$TARGETNAME$$\$$IMAGETYPE$$\...`). |
+| `file_pattern_dark` | `113` | `str \| None` | `None` | Raw calibration pattern from `ImageFileSettings.FilePatternDARK`, returned verbatim. |
+| `file_pattern_bias` | `114` | `str \| None` | `None` | Raw calibration pattern from `ImageFileSettings.FilePatternBIAS`, returned verbatim. |
+| `file_pattern_flat` | `115` | `str \| None` | `None` | Raw calibration pattern from `ImageFileSettings.FilePatternFLAT`, returned verbatim. |
+| `equipment` | `116` | `EquipmentConfig` | *(required)* | Boolean flags indicating which device classes are configured in the profile. |
+| `horizon` | `120` | `Horizon` | `Horizon()` | Custom horizon profile (`horizon.py:32-96`) fetched from `GET /profile/horizon`. Defaults to an empty `Horizon()` (`is_custom=False`, flat `0.0°` horizon). |
 
 ---
 
@@ -294,28 +300,28 @@ flowchart TD
 
 ---
 
-### 5.3 `ObservatoryProfile.local_image_save_path` (`nina_planner/models/profile.py:119-128`)
+### 5.3 `ObservatoryProfile.local_image_save_path` (`nina_planner/models/profile.py:122-131`)
 1. **Location & Signature:**
-   - **File & Lines:** `.opencode/local/mcps/nina_planner/nina_planner/models/profile.py:119-128`
+    - **File & Lines:** `.opencode/local/mcps/nina_planner/nina_planner/models/profile.py:122-131`
    - **Qualified Name:** `nina_planner.models.profile.ObservatoryProfile.local_image_save_path`
    - **Signature:** `def local_image_save_path(self) -> str`
-2. **Decorator / Hook:** `@computed_field` (`line 119`) + `@property` (`line 120`)
+2. **Decorator / Hook:** `@computed_field` (`line 122`) + `@property` (`line 123`)
 3. **Parameters:** `self: ObservatoryProfile`
 4. **Return Type & Semantics:** Returns `str(windows_to_local(self.image_save_path))` (`str`).
    - On Windows (`sys.platform == "win32"`): returns `self.image_save_path` unchanged.
    - On non-Windows hosts (Linux, macOS, WSL): translates a Windows drive prefix (`C:\...` or `D:/...`) via `os.environ.get("NINA_DRIVE_MOUNT")` (or `/mnt/<drive_lower>` when unset) into a POSIX path (`imaging.py:65-81`). Paths without a Windows drive letter pass through unchanged.
 5. **Exceptions & Refusals:** None.
 6. **Step-by-Step Logic & Control Flow:**
-   - **Line 128:** `return str(windows_to_local(self.image_save_path))`.
+    - **Line 131:** `return str(windows_to_local(self.image_save_path))`.
 7. **Callers & Test Coverage:**
    - Called by `metadata.resolve_imaging_root` (`metadata.py:19`: `return Path(profile.local_image_save_path)`) and serialized automatically in `get_site_profile()` responses.
    - Tested in `tests/test_profile.py:115-191` (`ObservatoryProfileLocalSavePathTest`).
 
 ---
 
-### 5.4 `ObservatoryProfile.filter_position` (`nina_planner/models/profile.py:130-143`)
+### 5.4 `ObservatoryProfile.filter_position` (`nina_planner/models/profile.py:133-146`)
 1. **Location & Signature:**
-   - **File & Lines:** `.opencode/local/mcps/nina_planner/nina_planner/models/profile.py:130-143`
+    - **File & Lines:** `.opencode/local/mcps/nina_planner/nina_planner/models/profile.py:133-146`
    - **Qualified Name:** `nina_planner.models.profile.ObservatoryProfile.filter_position`
    - **Signature:** `def filter_position(self, name: str) -> int`
 2. **Decorator / Hook:** Standard instance method.
@@ -329,9 +335,9 @@ flowchart TD
      Filter {name!r} not found in profile {self.profile_name!r}. Available: {[f.name for f in self.filters]}
      ```
 6. **Step-by-Step Logic & Control Flow:**
-   - **Line 137:** Searches `self.filters` linearly: `filt = next((f for f in self.filters if f.name == name), None)`.
-   - **Lines 138-142:** If `filt is None`, raises `ValueError` naming the requested filter, `self.profile_name`, and the list of available filter names.
-   - **Line 143:** Returns `filt.position`.
+    - **Line 140:** Searches `self.filters` linearly: `filt = next((f for f in self.filters if f.name == name), None)`.
+    - **Lines 141-145:** If `filt is None`, raises `ValueError` naming the requested filter, `self.profile_name`, and the list of available filter names.
+    - **Line 146:** Returns `filt.position`.
 7. **Callers & Test Coverage:**
    - Called in `sequence/targets.py`:
      - `target_payload_darks` (`targets.py:144`: `profile.filter_position(dark_filter)`)

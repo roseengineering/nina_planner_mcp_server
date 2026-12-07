@@ -213,7 +213,7 @@ async def get_site_equipment_status() -> ObservatoryEquipment:
 
 @mcp.tool()
 async def get_site_profile() -> ObservatoryProfile:
-    """Returns the active NINA observatory profile and static configuration, including site location, optics, camera geometry, filters, plate solvers, image-save path, and the profile's custom horizon (`horizon`: `file_path`, `is_custom`, and `points` as sorted [azimuth, altitude] degree pairs — `is_custom: false` means the flat 0° default). `image_save_path` is the raw Windows path from the profile; `local_image_save_path` is the derived path usable on this host (drive letter mapped through NINA_DRIVE_MOUNT, default `/mnt/<drive>`, on Linux/WSL; unchanged on Windows) and is the one to use for local file access. Use `get_site_equipment_status` for live equipment state. This tool is read-only and takes no action."""
+    """Returns the active NINA observatory profile and static configuration, including site location, optics, camera geometry, filters, plate solvers, image-save path, the raw N.I.N.A. dark/bias/flat file-pattern strings, and the profile's custom horizon (`horizon`: `file_path`, `is_custom`, and `points` as sorted [azimuth, altitude] degree pairs — `is_custom: false` means the flat 0° default). `image_save_path` is the raw Windows path from the profile; `local_image_save_path` is the derived path usable on this host (drive letter mapped through NINA_DRIVE_MOUNT, default `/mnt/<drive>`, on Linux/WSL; unchanged on Windows) and is the one to use for local file access. Use `get_site_equipment_status` for live equipment state. This tool is read-only and takes no action."""
     raw = await client.api_get("/profile/show?active=true")
 
     astrometry = raw.get("AstrometrySettings", {})
@@ -315,6 +315,9 @@ async def get_site_profile() -> ObservatoryProfile:
         guider_name=guider.get("GuiderName"),
         image_save_path=image_file.get("FilePath", ""),
         file_pattern=image_file.get("FilePattern"),
+        file_pattern_dark=image_file.get("FilePatternDARK"),
+        file_pattern_bias=image_file.get("FilePatternBIAS"),
+        file_pattern_flat=image_file.get("FilePatternFLAT"),
         equipment=equipment,
         # Second API call, best effort: fetch_horizon degrades to the flat
         # default when the endpoint is absent.
