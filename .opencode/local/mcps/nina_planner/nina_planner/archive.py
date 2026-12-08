@@ -112,6 +112,7 @@ from .imaging import (
     read_weather_rows,
 )
 from .models.plan import ObservationPlan
+from .models.profile import ObservatoryProfile
 from .nina_utils import to_local_display
 from .progress import (
     PlanTokenInventory,
@@ -1413,8 +1414,13 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-async def _resolve_root(args: argparse.Namespace) -> Path:
-    return await metadata.resolve_cli_root(args.imaging_root, ArchiveError, "archive")
+async def _resolve_root_and_profile(
+    args: argparse.Namespace,
+) -> tuple[Path, ObservatoryProfile | None]:
+    """Root plus the profile (``None`` when ``--imaging-root`` bypasses NINA)."""
+    return await metadata.resolve_cli_root_and_profile(
+        args.imaging_root, ArchiveError, "archive"
+    )
 
 
 def _light_deficit_text(facts: dict[str, Any]) -> str:
@@ -1478,6 +1484,17 @@ def _is_upgrade(decision: str, state: dict[str, Any], *, done: bool) -> bool:
     return decision == "rebuild_upgrade" or (
         decision == "rebuild_with_force" and state.get("complete") is False
     )
+
+
+def _print_calibration_layout(layout: dict[str, Any]) -> None:
+    """One per-run advisory when calibration layout couples purge to retention."""
+    lines = str(layout.get("message") or "").splitlines()
+    if not lines:
+        return
+    print(f"  ⚠ {lines[0]}")
+    for line in lines[1:]:
+        print(f"    {line}")
+    print()
 
 
 def _print_calibration_expired(plan_file: Path, report: PlanCompletion) -> None:
@@ -1623,7 +1640,7 @@ async def run(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        imaging_root = await _resolve_root(args)
+        imaging_root, profile = await _resolve_root_and_profile(args)
     except ArchiveError as exc:
         print(f"✗ {exc}", file=sys.stderr)
         return 1
@@ -1681,6 +1698,18 @@ async def run(args: argparse.Namespace) -> int:
                 ignored += 1
             continue
         loaded.append((plan_file, plan))
+
+    # Calibration-layout advisory: profile-level and best-effort. It is only
+    # relevant when a loaded plan actually asks for calibration, and
+    # --imaging-root (NINA offline) has no profile to assess.
+    calibration_layout: dict[str, Any] | None = None
+    if profile is not None and any(
+        plan.flat_frames or plan.dark_frames or plan.bias_frames
+        for _path, plan in loaded
+    ):
+        calibration_layout = metadata.calibration_layout(profile)
+        if calibration_layout["recommended"]:
+            _print_calibration_layout(calibration_layout)
 
     try:
         inventory = await plan_utils.load_plan_token_inventory(
@@ -2009,6 +2038,7 @@ async def run(args: argparse.Namespace) -> int:
             "dest": str(dest),
             "imaging_root": str(imaging_root),
             "dry_run": bool(args.dry_run),
+            "calibration_layout": calibration_layout,
             "plans": [_report_plan(entry) for entry in outcomes],
             "summary": {
                 "archived": staged + upgraded,
