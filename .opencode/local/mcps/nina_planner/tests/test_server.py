@@ -1660,9 +1660,12 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
         dark = result["pointings"][0]["frame_types"]["dark"][0]
         self.assertTrue(dark["window_open"])
         self.assertIn("window_end", dark)
+        # Calibration groups expose the recorded source paths; lights do not.
+        self.assertEqual(dark["paths"], [])
         self.assertNotIn(
             "window_open", result["pointings"][0]["frame_types"]["light"][0]
         )
+        self.assertNotIn("paths", result["pointings"][0]["frame_types"]["light"][0])
 
     async def test_get_plan_progress_uses_unselected_project_collision(self):
         """An unselected project plan makes a requested mosaic token ambiguous."""
