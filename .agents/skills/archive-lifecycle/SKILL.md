@@ -37,6 +37,13 @@ Never add `--delete`-style flags (`--delete-unmatched-destination-objects`, `aws
 
 1. `nina-archive --dest "$DEST" --dry-run --explain-progress` and show the
    natural completion verdict, local gate decision, and each pointing/group.
+   If the run prints `⚠ Calibration layout`, relay that advisory to the user
+   before continuing: it means the profile's calibration patterns put
+   calibration in a plan-scoped, mixed-with-lights, or un-dated top-level
+   folder, so `nina-purge` can hold the plan folder (and its lights) for the
+   calibration retention age. The recommended per-type pattern is in the
+   output and in `README.md` → Notes. It affects future acquisitions only —
+   never edit the N.I.N.A. profile or move existing frames yourself.
 2. `nina-archive --dest "$DEST" --checksum`.
 
 `nina-archive` stages files in the local `DEST`; it does not upload or verify

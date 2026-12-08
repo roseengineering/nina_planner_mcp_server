@@ -30,6 +30,12 @@ from unittest import mock
 
 from nina_planner import archive as archive_mod
 from nina_planner.models.plan import ObservationPlan
+from nina_planner.models.profile import (
+    EquipmentConfig,
+    ObservatoryProfile,
+    OpticalTrainInfo,
+    SiteLocationInfo,
+)
 
 _TOKEN = "M31 _plan-abc123_"
 
@@ -3008,7 +3014,7 @@ class ArchiveDetailTest(ArchiveBase):
         err = io.StringIO()
         with (
             mock.patch(
-                "nina_planner.metadata.resolve_imaging_root",
+                "nina_planner.metadata.resolve_imaging_root_and_profile",
                 side_effect=RuntimeError("NINA is down"),
             ),
             contextlib.redirect_stderr(err),
@@ -3221,6 +3227,117 @@ class FolderNameTest(unittest.TestCase):
             archive_mod._dest_child(dest, "m31__plan-abc123"),
             dest / "m31__plan-abc123",
         )
+
+
+class ArchiveCalibrationLayoutTest(ArchiveBase):
+    """The per-run calibration-pattern advisory and its report field."""
+
+    _TARGET = r"$$TARGETNAME$$\$$IMAGETYPE$$\$$DATETIME$$_$$FILTER$$"
+    _POOL = (
+        r"$$IMAGETYPE$$_$$DATEMINUS12$$\$$DATETIME$$_$$TARGETNAME$$_"
+        r"$$FILTER$$_$$EXPOSURETIME$$s_$$FRAMENR$$"
+    )
+
+    def _profile(self, **overrides) -> ObservatoryProfile:
+        values = {
+            "profile_name": "TestProfile",
+            "profile_id": "abc-123",
+            "site": SiteLocationInfo(),
+            "optics": OpticalTrainInfo(),
+            "filters": [],
+            "image_save_path": str(self.root),
+            "file_pattern": self._TARGET,
+            "equipment": EquipmentConfig(
+                has_mount=True,
+                has_camera=True,
+                has_focuser=True,
+                has_guider=True,
+                has_filter_wheel=True,
+                has_flat_device=False,
+                has_rotator=False,
+                has_dome=False,
+                has_weather=False,
+                has_safety_monitor=False,
+                has_switch=False,
+            ),
+        }
+        values.update(overrides)
+        return ObservatoryProfile(**values)
+
+    def run_cli_with_profile(
+        self, profile: ObservatoryProfile, *extra: str
+    ) -> tuple[int, str, str]:
+        """Run without ``--imaging-root``, stubbing the profile lookup."""
+        argv = [
+            "--dest",
+            str(self.dest),
+            "--project-dir",
+            str(self.proj),
+            *extra,
+        ]
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch(
+            "nina_planner.archive.metadata.resolve_cli_root_and_profile",
+            new=mock.AsyncMock(return_value=(self.root, profile)),
+        ):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = archive_mod.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_plan_scoped_calibration_prints_the_advisory(self):
+        """Blank per-type patterns inherit $$TARGETNAME$$ and warn once."""
+        self.seed_full()
+
+        code, out, err = self.run_cli_with_profile(self._profile(), "--dry-run")
+
+        self.assertEqual(code, 0, err)
+        self.assertIn("Calibration layout", out)
+        self.assertIn("DARK, BIAS and FLAT → $$TARGETNAME$$ (plan-owned folder)", out)
+        self.assertIn(self._POOL, out)
+        self.assertIn("Existing frames keep their recorded paths", out)
+
+    def test_pool_layout_prints_no_advisory(self):
+        """The recommended per-night/per-type roots are silent."""
+        self.seed_full()
+        profile = self._profile(
+            file_pattern_dark=self._POOL,
+            file_pattern_bias=self._POOL,
+            file_pattern_flat=self._POOL,
+        )
+
+        code, out, err = self.run_cli_with_profile(profile, "--dry-run")
+
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("Calibration layout", out)
+
+    def test_report_json_carries_the_layout(self):
+        """--report-json exposes the assessment for the agent to relay."""
+        self.seed_full()
+        report = self.dest.parent / "layout-report.json"
+
+        code, _out, err = self.run_cli_with_profile(
+            self._profile(), "--dry-run", "--report-json", str(report)
+        )
+
+        self.assertEqual(code, 0, err)
+        payload = json.loads(report.read_text(encoding="utf-8"))
+        layout = payload["calibration_layout"]
+        self.assertTrue(layout["assessed"])
+        self.assertEqual(layout["status"], "inside_plan")
+        self.assertTrue(layout["recommended"])
+        self.assertEqual(layout["types"]["dark"]["top_level"], "$$TARGETNAME$$")
+
+    def test_imaging_root_skips_the_profile_advisory(self):
+        """Offline archive has no profile, so the field is null and silent."""
+        self.seed_full()
+        report = self.dest.parent / "offline-report.json"
+
+        code, out, err = self.run_cli("--dry-run", "--report-json", str(report))
+
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("Calibration layout", out)
+        payload = json.loads(report.read_text(encoding="utf-8"))
+        self.assertIsNone(payload["calibration_layout"])
 
 
 class MainAsyncTest(unittest.IsolatedAsyncioTestCase):

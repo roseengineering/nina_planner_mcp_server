@@ -9,13 +9,13 @@
 | Attribute | Value |
 |---|---|
 | **Source File** | `.opencode/local/mcps/nina_planner/nina_planner/metadata.py` |
-| **Line Count** | 66 lines |
+| **Line Count** | 254 lines |
 | **Architectural Layer** | Core Domain Service — Async Bridge Between N.I.N.A. Profile Resolution and Filesystem Metadata Scans |
 | **Package** | `nina_planner` |
 
 ### Purpose & Module Docstring (`metadata.py:1`)
 
-`metadata.py` resolves the observatory's active imaging directory—either dynamically from N.I.N.A.'s REST API site profile (`get_site_profile().local_image_save_path`) or via an explicit CLI `--imaging-root` flag when N.I.N.A. is offline—and dispatches blocking `ImageMetaData.csv` directory tree walks (`imaging.read_imaging_csv`) onto a background worker thread (`anyio.to_thread.run_sync`).
+`metadata.py` resolves the observatory's active imaging directory—either dynamically from N.I.N.A.'s REST API site profile (`get_site_profile().local_image_save_path`) or via an explicit CLI `--imaging-root` flag when N.I.N.A. is offline—and dispatches blocking `ImageMetaData.csv` directory tree walks (`imaging.read_imaging_csv`) onto a background worker thread (`anyio.to_thread.run_sync`). It also assesses the profile's per-type calibration file patterns (`calibration_layout`) so `nina-archive` can recommend a purge-friendly top-level layout without a second profile call.
 
 ### Inbound Callers
 
@@ -23,7 +23,7 @@
 |---|---|---|
 | `nina_planner/tools/plans.py` | `metadata` (`13`) | `get_plan_progress` calls `await metadata.read_metadata()` (`213`); `audit_plans` calls `await metadata.resolve_imaging_root()` (`821`, `836`) and `await metadata.read_metadata()` (`822`, `837`). |
 | `nina_planner/tools/sequence.py` | `metadata` (`6`) | `_full_mode_note` calls `await metadata.read_metadata("light")` (`90`); `_load_many` lazy `rows()` helper calls `await metadata.read_metadata()` (`206`). |
-| `nina_planner/archive.py` | `metadata` (`90`) | `_resolve_root` calls `await metadata.resolve_cli_root(args.imaging_root, ArchiveError, "archive")` (`921`). |
+| `nina_planner/archive.py` | `metadata` | `_resolve_root_and_profile` calls `await metadata.resolve_cli_root_and_profile(args.imaging_root, ArchiveError, "archive")`; `run` calls `metadata.calibration_layout(profile)` for the advisory. |
 | `nina_planner/purge.py` | `metadata` (`95`) | `_resolve_root` calls `await metadata.resolve_cli_root(args.imaging_root, PurgeError, "purge")` (`223`). |
 | `scripts/gen_sequence.py` | `metadata` (`44`) | `_generate` lazy `get_rows()` helper calls `await metadata.read_metadata()` (`147`). |
 
@@ -31,15 +31,22 @@
 
 | Category | Import Statement | Line(s) | Purpose |
 |---|---|---|---|
-| **Stdlib** | `from pathlib import Path` | `3` | Represents resolved host-local imaging root directories. |
-| **Stdlib** | `from typing import Any` | `4` | Type annotation for metadata row dictionaries (`list[dict[str, Any]]`). |
-| **Third-Party** | `import anyio` | `6` | `anyio.to_thread.run_sync` offloads synchronous CSV tree traversal in `read_metadata`. |
-| **Internal** | `from .imaging import read_imaging_csv` | `8` | Synchronous tree-walking CSV parser invoked inside worker thread. |
-| **Internal** | `from .tools import equipment as equipment_tools` | `9` | Calls `await equipment_tools.get_site_profile()` to fetch the active N.I.N.A. profile and its `local_image_save_path`. |
+| **Stdlib** | `import re` | `5` | Splits N.I.N.A. file patterns into path segments and matches reserved calibration roots. |
+| **Stdlib** | `from pathlib import Path` | `6` | Represents resolved host-local imaging root directories. |
+| **Stdlib** | `from typing import Any` | `7` | Type annotation for metadata rows and the calibration-layout result. |
+| **Third-Party** | `import anyio` | `9` | `anyio.to_thread.run_sync` offloads synchronous CSV tree traversal in `read_metadata`. |
+| **Internal** | `from .imaging import read_imaging_csv` | `11` | Synchronous tree-walking CSV parser invoked inside worker thread. |
+| **Internal** | `from .models.profile import ObservatoryProfile` | `12` | Type for the profile consumed by `calibration_layout`. |
+| **Internal** | `from .tools import equipment as equipment_tools` | `13` | Calls `await equipment_tools.get_site_profile()` to fetch the active N.I.N.A. profile and its `local_image_save_path`. |
 
 ### Module-Level Constants, Type Aliases & Overloads
 
-*(None defined in `metadata.py`.)*
+| Constant | Purpose |
+|---|---|
+| `_CALIBRATION_TYPES` | `("dark", "bias", "flat")`, the assessed order. |
+| `_CALIBRATION_POOL_RE` | Reserved top-level calibration-pool names (`DARK`, `FLAT`, `BIAS`, `CAL`, `CALIBRATION`, optionally suffixed) — the same shape `audit_plans` exempts from orphans. |
+| `_TARGET_TOKEN`, `_IMAGE_TYPE_TOKEN`, `_SESSION_TOKENS` | Pattern tokens used to classify the first path segment. |
+| `RECOMMENDED_CALIBRATION_PATTERN` | The suggested `FilePatternDARK`/`BIAS`/`FLAT` value (`$$IMAGETYPE$$_$$DATEMINUS12$$\...`). |
 
 ---
 
@@ -52,11 +59,14 @@
 
 ## 3. Function & Method Reference
 
-| Symbol | Kind | Lines | Summary |
-|---|---|---|---|
-| [`resolve_imaging_root`](#31-resolve_imaging_root) | `async def` | `12-19` | Fetches the live N.I.N.A. site profile and returns `Path(profile.local_image_save_path)`. |
-| [`resolve_cli_root`](#32-resolve_cli_root) | `async def` | `22-47` | Resolves `--imaging-root` if provided, or falls back to `resolve_imaging_root()`, wrapping failures in `error`. |
-| [`read_metadata`](#33-read_metadata) | `async def` | `50-66` | Resolves the live imaging root and runs `read_imaging_csv` in an `anyio` worker thread. |
+| Symbol | Kind | Summary |
+|---|---|---|
+| [`resolve_imaging_root_and_profile`](#31-resolve_imaging_root) | `async def` | Fetches the site profile and returns `(Path(profile.local_image_save_path), profile)`. |
+| [`resolve_imaging_root`](#31-resolve_imaging_root) | `async def` | Drops the profile from `resolve_imaging_root_and_profile`. |
+| [`resolve_cli_root_and_profile`](#32-resolve_cli_root) | `async def` | Resolves `--imaging-root` (returning `(root, None)`) or the live profile, wrapping failures in `error`. |
+| [`resolve_cli_root`](#32-resolve_cli_root) | `async def` | Drops the profile from `resolve_cli_root_and_profile`. |
+| [`calibration_layout`](#34-calibration_layout) | `def` | Classifies each calibration type's effective pattern by its first path segment and builds the advisory. |
+| [`read_metadata`](#33-read_metadata) | `async def` | Resolves the live imaging root and runs `read_imaging_csv` in an `anyio` worker thread. |
 
 ---
 
@@ -165,3 +175,45 @@ async def read_metadata(image_type: str | None = None) -> list[dict[str, Any]]:
 
 #### 7. Complexity & Risk Notes
 - **Time Complexity:** $O(D + R)$ where $D$ is visible directories under `root` and $R$ is total CSV rows across all `ImageMetaData.csv` files.
+
+### 3.4 `calibration_layout`
+
+**Location:** `nina_planner/metadata.py`
+
+#### 1. Purpose & Architectural Role
+Pure assessment of where dark, bias, and flat frames will land, used by `nina-archive` to print a purge-oriented recommendation. It mirrors N.I.N.A.'s `ImageFileSettings.GetFilePattern` fallback: a blank per-type pattern uses the generic `FilePattern`. Only the **first path segment** matters because `nina-purge` treats a top-level directory as one quarantine unit.
+
+#### 2. Signature, Decorators & Inputs
+```python
+def calibration_layout(profile: ObservatoryProfile) -> dict[str, Any]:
+```
+- **`profile`:** The active `ObservatoryProfile`; `file_pattern_dark`/`bias`/`flat` may be `None` or blank.
+
+#### 3. Outputs & Return Semantics
+Returns `assessed` (all three patterns readable), `status` (the worst type verdict), `recommended`, `recommended_pattern`, a per-type `types` map (`explicit`, `pattern`, `top_level`, `status`), and a user-facing `message` (empty unless recommended).
+
+Per-type `status`:
+
+| Status | Meaning |
+|---|---|
+| `inside_plan` | First segment contains `$$TARGETNAME$$`. |
+| `mixed_with_lights` | The effective pattern is the generic light pattern and its first segment has no target/type token — e.g. the stock `$$DATEMINUS12$$` root. |
+| `single_calibration_root` | First segment is a reserved calibration name (or `$$IMAGETYPE$$`) with no `$$DATEMINUS12$$`/`$$APPLICATIONSTARTDATE$$`. |
+| `pool` | Per-session/per-type root, or a recognized calibration-only session root. |
+| `unknown` | No pattern available. |
+
+#### 4. Step-by-Step Internal Logic
+1. Resolve each effective pattern and its first segment (`_effective_calibration_pattern`, `_top_level_segment`).
+2. Classify in `_calibration_area`: target token → `inside_plan`; type token or reserved prefix + session token → `pool`; type/reserved without a session token → `single_calibration_root`; otherwise a fallback equal to the generic top → `mixed_with_lights`.
+3. Pick the highest-severity `status` (`inside_plan` > `mixed_with_lights` > `single_calibration_root` > `pool` > `unknown`) and build the advisory text.
+
+#### 5. Side Effects & I/O
+None — pure function over the profile model.
+
+#### 6. Error Handling & Edge Cases
+- Missing/blank patterns yield `unknown` for that type; `assessed` is `false` but known bad siblings still recommend.
+- The generic fallback is compared case-insensitively and accepts both `\` and `/` separators.
+- A `pool` or `unknown` overall status produces no message.
+
+#### 7. Complexity & Risk Notes
+- $O(1)$; three short string scans.

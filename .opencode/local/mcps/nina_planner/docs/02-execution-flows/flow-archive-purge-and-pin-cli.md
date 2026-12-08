@@ -102,7 +102,7 @@ sequenceDiagram
 
     CLI->>Run: nina-archive [--dest .archive] [--checksum] [--dry-run] ...
     Note over Run,FS: Pass 1: Root validation, detailed CSV read, weather, plan discovery
-    Run->>Meta: await _resolve_root(args)
+    Run->>Meta: await _resolve_root_and_profile(args)
     Run->>Run: Verify not _inside(dest, imaging_root)
     Run->>Meta: _read_imaging_csv_detailed(root, report_dropped=True)
     Meta-->>Run: (unique rows, read-time dropped rows, conflict diagnostics)

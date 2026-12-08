@@ -54,7 +54,7 @@
 | `--force` | `action="store_true"` | `False` | Rebuild archive folders that already exist in `--dest`; does not bypass the not-done gate. |
 | `--dry-run` | `action="store_true"` | `False` | Report what would be archived without creating directories or writing files. |
 | `--explain-progress` | `action="store_true"` | `False` | Print natural completion and the gate decision, then every pointing/group's expected, acquired, deficit, remaining, verdict, plus the plan-level calibration groups (in-window/out-of-window/source counts) and the calibration-window report. |
-| `--report-json` | `default=None`, `metavar="PATH"` | `None` (no report) | Write a machine-readable per-plan archive report atomically (`tool`, `version`, `generated_at`, `dest`, `imaging_root`, `dry_run`, `plans[]`, `summary`). Relative paths resolve against the working directory; a write failure warns and never changes the exit code. |
+| `--report-json` | `default=None`, `metavar="PATH"` | `None` (no report) | Write a machine-readable per-plan archive report atomically (`tool`, `version`, `generated_at`, `dest`, `imaging_root`, `dry_run`, `calibration_layout`, `plans[]`, `summary`). Relative paths resolve against the working directory; a write failure warns and never changes the exit code. |
 | `--checksum` | `action="store_true"` | `False` | Compute and verify SHA-256 digests (`_sha256`) of every copied frame in addition to byte-size verification. |
 | `--no-image-metadata` | `action="store_true"` | `False` | Skip writing per-type `ImageMetaData.csv` sidecars inside `lights/`, `flats/`, `darks/`, `biases/`, and `junk/`. |
 | `--no-weather` | `dest="weather"`, `action="store_false"`, `default=True` | `args.weather = True` | Skip merging `WeatherData.csv` columns into `LIGHT` rows before selection/archival. |
@@ -188,6 +188,20 @@
   final folder nor an index record; under `--force`, the previous archive and
   index remain intact. The legacy manifest `missing` field remains readable,
   but current successful archives do not use it to describe omitted files.
+- **Calibration-layout advisory:** when the site profile is available (not
+  `--imaging-root`) and any loaded plan asks for calibration, the run mirrors
+  N.I.N.A.'s per-type fallback (blank `FilePatternDARK`/`BIAS`/`FLAT` uses the
+  generic `FilePattern`) and classifies each type's **first path segment**.
+  `inside_plan` (`$$TARGETNAME$$`), `mixed_with_lights` (the generic dated
+  root), and `single_calibration_root` (an un-dated `DARK`/`FLAT`/`BIAS`/
+  `CAL`/`CALIBRATION` root) print one `⚠ Calibration layout` block
+  recommending `$$IMAGETYPE$$_$$DATEMINUS12$$\$$DATETIME$$_$$TARGETNAME$$_...`
+  so calibration lands in `DARK_2026-12-07/`-style top-level folders outside
+  `$$TARGETNAME$$`. The same object is written as `calibration_layout` in
+  `--report-json` (`assessed`, `status`, `recommended`,
+  `recommended_pattern`, per-type detail, `message`); it is `null` when
+  `--imaging-root` bypasses the profile. The advisory is informational and
+  never changes the archive gate, exit code, or the profile.
 - `nina-archive` stages locally at `--dest`; it does not upload or verify the
   cloud copy. Upload and verification are separate configured commands. A
   cloud sync may include older local archives, so a cloud folder's presence
@@ -219,7 +233,7 @@ ignored with a warning, which leaves its source frames held.
   - `_dest_child` (`archive.py:210`) when `dest / folder` resolves to `dest` or outside `dest`.
   - `_copy_file` (`archive.py:536`, `538`) on post-copy byte-size or SHA-256 mismatch.
   - `_archive_one` (`archive.py:715`, `818`) when zero selected frames could be copied (`copied == 0`) or when any unexpected `Exception` occurs during staging/commit (after cleaning up `staging`).
-  - `_resolve_root` (`archive.py:921`) via `metadata.resolve_cli_root` when the imaging root cannot be resolved.
+  - `_resolve_root_and_profile` via `metadata.resolve_cli_root_and_profile` when the imaging root cannot be resolved.
   - Also imported and caught by `nina_planner/purge.py` (`purge.py:98`, `839`).
 
 ---
@@ -945,30 +959,32 @@ authoritative predicate for both archiving and purging.
 
 ---
 
-### 3.18 `_resolve_root` (`archive.py:920-921`)
+### 3.18 `_resolve_root_and_profile`
 
 1. **Purpose & Architectural Role**
-   Thin async wrapper that resolves the N.I.N.A. imaging root directory from `args.imaging_root` (if passed) or from N.I.N.A.'s active site profile via `metadata.resolve_cli_root`, binding `ArchiveError` as the exception type.
+   Thin async wrapper that resolves the N.I.N.A. imaging root and, when available, the active site profile via `metadata.resolve_cli_root_and_profile`, binding `ArchiveError` as the exception type. The profile feeds the calibration-layout advisory without a second N.I.N.A. call.
 
 2. **Signature, Decorators & Inputs**
    ```python
-   async def _resolve_root(args: argparse.Namespace) -> Path:
+   async def _resolve_root_and_profile(
+       args: argparse.Namespace,
+   ) -> tuple[Path, ObservatoryProfile | None]:
    ```
    - **Decorators:** None (`async def`).
    - **Parameters:** `args: argparse.Namespace` — Must have `.imaging_root: str | None`.
 
 3. **Outputs & Return Semantics**
-   - **Returns:** `Path` — Validated, existing imaging root directory.
+   - **Returns:** `(Path, ObservatoryProfile | None)` — Validated imaging root; the profile is `None` when `--imaging-root` bypasses N.I.N.A.
    - **Raises:** `ArchiveError` if `args.imaging_root` is invalid or N.I.N.A. is unreachable when no `--imaging-root` override was provided.
 
 4. **Step-by-Step Internal Logic**
-   1. **Line 921:** `return await metadata.resolve_cli_root(args.imaging_root, ArchiveError, "archive")`.
+   1. `return await metadata.resolve_cli_root_and_profile(args.imaging_root, ArchiveError, "archive")`.
 
 5. **Side Effects & I/O**
    - May perform an HTTP GET to N.I.N.A.'s profile endpoint if `args.imaging_root is None`; stats the resolved directory on disk.
 
 6. **Error Handling & Edge Cases**
-   - Caught in `run` (`archive.py:966-970`), which prints `✗ {exc}` to `sys.stderr` and returns exit code `1`.
+   - Caught in `run`, which prints `✗ {exc}` to `sys.stderr` and returns exit code `1`.
 
 7. **Complexity & Risk Notes**
    - $O(1)$ local path check or single HTTP call.
@@ -996,10 +1012,10 @@ authoritative predicate for both archiving and purging.
       - If `explicit`: resolves each entry in `args.plans` relative to `project_dir`; if any `not path.is_file()`, prints `✗ plan file not found: {path}` to `stderr` and returns `1`.
       - Else: discovers `[p for p in plan_utils.plan_files(project_dir) if not _inside(p, dest)]`.
       - If `not plan_files:`, prints `no plan files found under {project_dir}` to `stderr` and returns `1`.
-   3. **Lines 966-979 (Imaging Root & Containment Check):** Awaits `imaging_root = await _resolve_root(args)` (returning `1` on `ArchiveError`). Checks `if _inside(dest, imaging_root):` and returns `1` if `--dest` is inside `--imaging-root`.
+   3. **Lines 966-979 (Imaging Root & Containment Check):** Awaits `imaging_root, profile = await _resolve_root_and_profile(args)` (returning `1` on `ArchiveError`). Checks `if _inside(dest, imaging_root):` and returns `1` if `--dest` is inside `--imaging-root`.
    4. **Single-Pass CSV + Weather Read:** Calls `_read_imaging_csv_detailed(...)` for active rows, read-time dropped rows, and duplicate-metadata diagnostics. Conflicts are printed to `stderr`, excluded from progress/selection, and are not treated as gone files. If weather joining is enabled, `_merge_weather` enriches `LIGHT` rows. Catches `FileNotFoundError` and returns `1`.
    5. **Lines 996-1000:** Sets `now = datetime.now(UTC).replace(microsecond=0)` and initializes `archived = []`, `skipped = []`, `errors = []`, `ignored = 0`.
-   6. **PASS 1 — Load All Plan Files:** Awaits `plan_utils.load_plan(...)` for each file. On exception, appends an error for explicit or plan-shaped files and otherwise increments `ignored`. Builds a deterministic plan-ID/pointing-count inventory from successfully loaded plans.
+   6. **PASS 1 — Load All Plan Files:** Awaits `plan_utils.load_plan(...)` for each file. On exception, appends an error for explicit or plan-shaped files and otherwise increments `ignored`. Builds a deterministic plan-ID/pointing-count inventory from successfully loaded plans. When a plan asks for calibration and `profile` is available, computes `metadata.calibration_layout(profile)`; `recommended` layouts print one `⚠ Calibration layout` block and the object is kept for `--report-json`.
    7. **PASS 2 — Cross-Plan Selection & `shipped` Union:** For every loaded plan, including incomplete plans, computes its non-degenerate selection using the inventory and adds each selected file's canonical identity to `shipped`.
    8. **PASS 3 — Gate, Divert, Report, Copy:** Computes natural eligibility and counts. An incomplete plan without `--all` is `skip_incomplete` before destination checks. Otherwise `_divert_frames` and `disk_report` use canonical identities and exact ownership classification. After deriving `folder`, live runs recover `.replaced`; dry-runs do not mutate and treat either final or `.replaced` as existing. Eligible existing plans report `already_archived` without force and `rebuild_with_force` with force; absent destinations report `stage` or `stage_with_all_override`. Dry-run only estimates bytes and reports the decision. Live staging commits an index entry only after every copy and final rename succeeds; copy-time exceptions abort and clean staging.
    9. **Lines 1164-1188 (Summary & Exit Code):** Counts `already = sum(1 for _, r in skipped if r.startswith("already archived"))`, prints dry-run or live summary header, prints `⏭ ` lines for `skipped` and `✗` lines to `stderr` for `errors`. Returns `1` if `errors` or (`not archived and already == 0`), else `0`.
