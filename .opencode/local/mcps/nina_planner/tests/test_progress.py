@@ -363,6 +363,49 @@ class PlanProgressTest(unittest.TestCase):
         self.assertEqual(prog["dark"][0]["acquired_count"], 1)
         self.assertEqual(prog["bias"][0]["acquired_count"], 1)
 
+    def test_calibration_groups_expose_matched_paths(self):
+        """Each calibration group lists the exact files behind acquired_count."""
+        plan = _plan()
+        flats = [
+            _row(image_type="FLAT", filter_name="LP", target="Calibration pool"),
+            _row(image_type="FLAT", filter_name="LP", target="Calibration pool"),
+        ]
+        darks = [
+            _row(image_type="DARK", duration="60.0", target="Calibration pool"),
+        ]
+        biases = [
+            _row(image_type="BIAS", target="Calibration pool"),
+        ]
+
+        progress = plan_progress(plan, flats + darks + biases)
+
+        for image_type, rows in (("flat", flats), ("dark", darks), ("bias", biases)):
+            with self.subTest(image_type=image_type):
+                group = progress[image_type][0]
+                self.assertEqual(
+                    group["paths"], sorted(row["file_path"] for row in rows)
+                )
+                self.assertEqual(len(group["paths"]), group["acquired_count"])
+        # Lights are located by their token; they do not repeat path lists.
+        self.assertNotIn("paths", progress["light"][0])
+
+    def test_calibration_groups_expose_empty_paths_without_matches(self):
+        """No matching frames means an empty list, never an omitted key."""
+        progress = plan_progress(_plan(), [])
+        for image_type in ("flat", "dark", "bias"):
+            with self.subTest(image_type=image_type):
+                self.assertEqual(progress[image_type][0]["paths"], [])
+
+    def test_calibration_paths_include_only_matching_rows(self):
+        """A row that fails the group's matching rule never appears in paths."""
+        plan = _plan()
+        matching = _row(image_type="DARK", duration="60.0", target="Pool")
+        wrong_exposure = _row(image_type="DARK", duration="10.0", target="Pool")
+
+        paths = plan_progress(plan, [matching, wrong_exposure])["dark"][0]["paths"]
+
+        self.assertEqual(paths, [matching["file_path"]])
+
     def test_pathless_calibration_rows_do_not_count(self):
         """Rows without a usable path cannot satisfy copyable calibration groups."""
         plan = _plan()
