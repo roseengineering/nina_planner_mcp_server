@@ -1151,11 +1151,7 @@ def plan_progress(
     ``window_end`` (the window's upper bound, ``anchor + window``, rendered in
     the host's local time with its UTC offset — the arithmetic behind it runs
     on naive UTC), so a zero remaining can be told apart from a finished plan.
-    They also carry ``paths`` — the sorted, deduplicated recorded
-    ``file_path`` values of the frames behind ``acquired_count``, so a caller
-    can read or verify the exact calibration sources (archive/purge
-    decisions) without re-deriving the matching rules. Light items carry none
-    of those three, but do carry ``surplus_count`` — unique
+    Light items carry neither, but do carry ``surplus_count`` — unique
     matching light frames beyond the SUM of the plan's light group totals,
     assigned to the earliest groups that have unclaimed extras. Overlapping
     groups therefore cannot manufacture surplus: a row a later group can
@@ -1248,16 +1244,6 @@ def plan_progress(
                 # window_end is a naive-UTC instant; attach UTC so it renders
                 # in the host's local zone with the offset kept.
                 item["window_end"] = to_local_display(window_end.replace(tzinfo=UTC))
-                # The exact sources behind acquired_count, so a caller can
-                # read/verify the frames themselves (archive, purge, manual
-                # inspection) without re-deriving the matching rules. Lights
-                # are deliberately excluded: their per-pointing lists are
-                # large and the plan token already locates them.
-                item["paths"] = sorted(
-                    path
-                    for row in matched
-                    if (path := _usable_file_path(row)) is not None
-                )
                 if not window_open:
                     item["remaining_count"] = 0
                 if image_type == "DARK" and not dark_reference.is_empty():
