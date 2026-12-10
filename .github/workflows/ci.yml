@@ -18,7 +18,7 @@ jobs:
       VIRTUAL_ENV: ${{ github.workspace }}/.venv
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
       - name: Create venv and install
         run: |
           uv venv --python ${{ matrix.python-version }} "$VIRTUAL_ENV"
@@ -44,7 +44,7 @@ jobs:
         working-directory: .opencode/local/mcps/siril_mcp
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
       - name: Install dependencies
         run: uv sync --no-install-project --python ${{ matrix.python-version }}
       - name: Lint
