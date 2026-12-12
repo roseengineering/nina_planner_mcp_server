@@ -209,9 +209,13 @@ async def _load_many(requests: list[SequenceRequest]) -> str:
 
     async def equipment() -> ObservatoryEquipment:
         if "equipment" not in state:
-            state["equipment"] = await equipment_tools._get_site_equipment_status(
-                await profile()
-            )
+            status = await equipment_tools._get_site_equipment_status()
+            if status.error:
+                raise ValueError(
+                    "cannot read N.I.N.A.'s equipment status: "
+                    f"{status.error}. Nothing was loaded."
+                )
+            state["equipment"] = status
         return cast(ObservatoryEquipment, state["equipment"])
 
     async def rows() -> list[dict[str, Any]]:

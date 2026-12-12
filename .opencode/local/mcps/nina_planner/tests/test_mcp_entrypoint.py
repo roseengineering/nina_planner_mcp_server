@@ -37,6 +37,7 @@ EXPECTED_TOOLS = {
     "get_plan_progress",
     "audit_plans",
     "best_targets",
+    "connect_equipment",
     "sun_times",
     "moon_times",
     "resolve_target",

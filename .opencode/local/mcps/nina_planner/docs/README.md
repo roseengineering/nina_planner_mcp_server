@@ -8,11 +8,12 @@ Welcome to the source-verified architectural and function-by-function specificat
 
 | Metric | Count | Status |
 |---|---:|---|
-| **Production Python Modules Documented & Verified** | **52 / 52** (`15,708` lines) | ⚠️ **Snapshot (2026-12-04)** |
+| **Production Python Modules Documented & Verified** | **53 / 53** (`15,708` lines) | ⚠️ **Snapshot (2026-12-04)** |
 | **Test Suite Modules Documented & Verified** | **36 / 36** (`27,537` lines across 39 test Python files) | ⚠️ **Snapshot (2026-12-05)** |
-| **Registered `@mcp.tool()` Endpoints** | **22 / 22** | ✅ **100% Verified** |
+| **Registered `@mcp.tool()` Endpoints** | **23 / 23** | ✅ **100% Verified** |
+| **`server.__all__` Exports** | **24 symbols** (23 tools + `mcp`) | ✅ **100% Verified** |
 | **Console Script Entrypoints (`pyproject.toml`)** | **4 / 4** (`nina-planner`, `nina-archive`, `nina-pin-id`, `nina-purge`) | ✅ **100% Verified** |
-| **Pydantic Models, Dataclasses & Custom Exceptions** | **51 / 51** | ✅ **100% Verified** |
+| **Pydantic Models, Dataclasses & Custom Exceptions** | **53 / 53** | ✅ **100% Verified** |
 | **Functions & Methods (`def` / `async def`)** | **268 / 268** | ✅ **100% Verified** |
 | **Atlas Documentation Files (`.opencode/local/mcps/nina_planner/docs/`)** | **61 Markdown files** | ⚠️ **Snapshot (2026-12-04)** |
 
@@ -28,7 +29,7 @@ Welcome to the source-verified architectural and function-by-function specificat
 ```mermaid
 flowchart TD
     Root[".opencode/local/mcps/nina_planner/docs/README.md\n(Master Atlas Dashboard)"]
-    L0["00-inventory/\nManifest, 22 MCP Tools & Coverage Ledger"]
+    L0["00-inventory/\nManifest, 23 MCP Tools & Coverage Ledger"]
     L1["01-architecture/\nSystem Overview, Import DAG, Schemas & External I/O"]
     L2["02-execution-flows/\nEntrypoints, Async/Error Model & 5 End-to-End Flows"]
     L3["03-modules/\nDeep-Dive Module, Class & Function Specifications"]
@@ -39,8 +40,8 @@ flowchart TD
 ```
 
 ### Layer 0: Inventory & Surface Catalog (`.opencode/local/mcps/nina_planner/docs/00-inventory/`)
-- **[`file-and-symbol-manifest.md`](./00-inventory/file-and-symbol-manifest.md)** — Complete inventory of all 55 production Python modules, 36 test modules, classes, functions, constants, and console scripts with exact 1-based line ranges.
-- **[`mcp-surface-catalog.md`](./00-inventory/mcp-surface-catalog.md)** — Complete catalog of the `FastMCP("nina-planner")` server instance, its 5-part safety/lifecycle instruction contract, all **22 `@mcp.tool()` endpoints**, and its boundary with the `nina_notify` OpenCode plugin.
+- **[`file-and-symbol-manifest.md`](./00-inventory/file-and-symbol-manifest.md)** — Complete inventory of all 56 production Python modules, 36 test modules, classes, functions, constants, and console scripts with exact 1-based line ranges.
+- **[`mcp-surface-catalog.md`](./00-inventory/mcp-surface-catalog.md)** — Complete catalog of the `FastMCP("nina-planner")` server instance, its 5-part safety/lifecycle instruction contract, all **23 `@mcp.tool()` endpoints** (24 `server.__all__` symbols including `mcp`), and its boundary with the `nina_notify` OpenCode plugin.
 - **[`coverage-ledger.md`](./00-inventory/coverage-ledger.md)** — 100% signed-off `[x] Documented` and `[x] Verified` checklist for every module and symbol.
 
 ### Layer 1: System Architecture (`.opencode/local/mcps/nina_planner/docs/01-architecture/`)
@@ -53,7 +54,7 @@ flowchart TD
 - **[`entrypoints-and-lifecycle.md`](./02-execution-flows/entrypoints-and-lifecycle.md)** — All 8 CLI and module entrypoints, import-time execution trace (`mcp`, `CATALOG`, `_forbid_unknown_arguments`), and `.venv` / `uv run` CLI resolution.
 - **[`async-state-and-error-model.md`](./02-execution-flows/async-state-and-error-model.md)** — `asyncio`/`anyio` execution model, all 9 `anyio.to_thread.run_sync` worker-thread offload boundaries, per-request closures in `_load_many`, atomic `.tmp`/`.partial`/`.replaced` filesystem state machines, and exception-to-MCP/CLI translation.
 - **[`flow-sky-and-target-planning.md`](./02-execution-flows/flow-sky-and-target-planning.md)** — End-to-end traces & `sequenceDiagram`s for `sun_times`, `moon_times`, `best_targets`, `target_altitudes`, `resolve_target`, and `write_plan_file` (with gnomonic/spherical mosaic grid expansion).
-- **[`flow-equipment-safety-and-lifecycle.md`](./02-execution-flows/flow-equipment-safety-and-lifecycle.md)** — End-to-end traces & `sequenceDiagram`s for `get_nina_status`, `start_nina`, `stop_nina`, `get_site_profile`, `get_site_equipment_status` (auto-connect & safety gates), `get_events`, and `get_logs`.
+- **[`flow-equipment-safety-and-lifecycle.md`](./02-execution-flows/flow-equipment-safety-and-lifecycle.md)** — End-to-end traces & `sequenceDiagram`s for `get_nina_status`, `start_nina`, `stop_nina`, `get_site_profile`, `connect_equipment`, the pure `get_site_equipment_status` read, safety gates, `get_events`, and `get_logs`.
 - **[`flow-sequence-compilation-and-execution.md`](./02-execution-flows/flow-sequence-compilation-and-execution.md)** — End-to-end traces & AST diagrams for `load_sequence` (`_load_many`, `lights`/`darks`/`flats` payloads, `Sequencer+` `'count'` countdown array, `sequence_end`), `start_sequence`, `stop_sequence`, and `get_sequence_state`.
 - **[`flow-progress-audit-and-frame-telemetry.md`](./02-execution-flows/flow-progress-audit-and-frame-telemetry.md)** — End-to-end traces for `read_metadata` / `read_imaging_csv`, `get_plan_progress` (quality filtering & calibration windows), `audit_plans` (7-state row precedence, `never_shot`, `BAD_` rejects, `orphans`), `list_plans`, and `get_frame_stats`.
 - **[`flow-archive-purge-and-pin-cli.md`](./02-execution-flows/flow-archive-purge-and-pin-cli.md)** — End-to-end traces for `get_nina_settings`, `nina-pin-id`, `nina-archive` (3-pass global `shipped` set, `junk/` diversion, weather join, atomic `.partial` swap), and `nina-purge` (`--apply` quarantine & 3-gate `--purge` permanent deletion).
@@ -80,9 +81,9 @@ flowchart TD
   - **[`cli/purge.md`](./03-modules/cli/purge.md)** — `purge.py` (`nina-purge`, 2,016 lines).
   - **[`cli/pin_id.md`](./03-modules/cli/pin_id.md)** — `pin_id.py` (`nina-pin-id`, 166 lines).
 - **MCP Tool Modules (`.opencode/local/mcps/nina_planner/docs/03-modules/tools/`):**
-  - **[`tools/README.md`](./03-modules/tools/README.md)** — Tool registration architecture & 22-tool index.
+  - **[`tools/README.md`](./03-modules/tools/README.md)** — Tool registration architecture & 23-tool index.
   - **[`tools/lifecycle.md`](./03-modules/tools/lifecycle.md)** — `tools/lifecycle.py` (`get_nina_status`, `start_nina`, `stop_nina`).
-  - **[`tools/equipment.md`](./03-modules/tools/equipment.md)** — `tools/equipment.py` (`get_site_equipment_status`, `get_site_profile`, `get_events`, `get_logs`).
+  - **[`tools/equipment.md`](./03-modules/tools/equipment.md)** — `tools/equipment.py` (`get_site_equipment_status`, `connect_equipment`, `get_site_profile`, `get_events`, `get_logs`).
   - **[`tools/sequence.md`](./03-modules/tools/sequence.md)** — `tools/sequence.py` (`load_sequence`, `start_sequence`, `stop_sequence`, `get_sequence_state`).
   - **[`tools/sky.md`](./03-modules/tools/sky.md)** — `tools/sky.py` (`sun_times`, `moon_times`, `best_targets`, `target_altitudes`, `resolve_target`).
   - **[`tools/plans.md`](./03-modules/tools/plans.md)** — `tools/plans.py` (`write_plan_file`, `get_plan_progress`, `audit_plans`, `list_plans`, `get_frame_stats`, `get_nina_settings`).
@@ -114,12 +115,12 @@ flowchart TD
 
 ---
 
-## 3. Summary of the 22 MCP Tools (`nina-planner`)
+## 3. Summary of the 23 MCP Tools (`nina-planner`)
 
 | Domain | MCP Tools (`nina_planner/tools/*.py`) |
 |---|---|
 | **Lifecycle & Health** (`lifecycle.py`, `equipment.py`) | `get_nina_status()`, `start_nina()`, `stop_nina()`, `get_events(since=300)`, `get_logs(since=300)` |
-| **Rig & Safety** (`equipment.py`) | `get_site_equipment_status()` *(auto-connects configured devices)*, `get_site_profile()` |
+| **Rig & Safety** (`equipment.py`) | `get_site_equipment_status()` (pure, non-raising `/equipment/info` read), `connect_equipment()` (explicit concurrent connector), `get_site_profile()` |
 | **Sky & Ephemeris** (`sky.py`) | `sun_times()`, `moon_times()`, `best_targets(min_altitude=30, top=10, level, kinds, horizon_offset_degrees=2)`, `target_altitudes(targets, hours_ahead=0, min_altitude=0, horizon_offset_degrees=2)`, `resolve_target(name)` |
 | **Sequencer** (`sequence.py`) | `load_sequence(request=[...])` *(always ends with `sequence_end` park+warm)*, `start_sequence()`, `stop_sequence()`, `get_sequence_state(detail="summary")` |
 | **Plans & Telemetry** (`plans.py`) | `write_plan_file(plan)`, `get_plan_progress(file_path)`, `audit_plans(plans, project_dir, types, include_orphans=True)`, `list_plans(project_dir)`, `get_frame_stats(image_type)`, `get_nina_settings()` |

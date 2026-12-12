@@ -182,7 +182,9 @@ async def start_nina() -> dict[str, Any]:
     await _launch_nina_interactive(nina_exe)
     summary = (
         "start_nina: launched NINA into interactive desktop session. "
-        "Poll get_site_equipment_status() to confirm readiness."
+        "Poll get_nina_status() for REST API liveness, then call "
+        "connect_equipment() to connect hardware, then "
+        "get_site_equipment_status() for state and safety."
     )
     client.log_payload("start_nina:", summary)
     return {"summary": summary}

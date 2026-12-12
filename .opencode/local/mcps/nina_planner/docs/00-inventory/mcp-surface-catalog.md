@@ -6,8 +6,10 @@
 
 ## 1. FastMCP Server Registration & Transport Topology
 
+> `server.py` and `tools/equipment.py` line references below are approximate during concurrent implementation; symbols and the 23-tool / 24-export counts are authoritative.
+
 - **Application Instance:** `mcp = FastMCP(name="nina-planner", instructions=...)` defined in `.opencode/local/mcps/nina_planner/nina_planner/app.py:10-21`.
-- **Registration Mechanism:** Importing `nina_planner.server` (`nina_planner/server.py:1-61`) imports all five tool modules (`tools/equipment.py`, `tools/lifecycle.py`, `tools/plans.py`, `tools/sequence.py`, `tools/sky.py`), executing their `@mcp.tool()` decorators on the shared `mcp` object and re-exporting all 22 tools plus `mcp` in `__all__` (`nina_planner/server.py:33-57`).
+- **Registration Mechanism:** Importing `nina_planner.server` imports all five tool modules (`tools/equipment.py`, `tools/lifecycle.py`, `tools/plans.py`, `tools/sequence.py`, `tools/sky.py`), executing their `@mcp.tool()` decorators on the shared `mcp` object and re-exporting **23 tools and 24 `server.__all__` symbols** (23 tools plus `mcp`).
 - **Stdio Transport Entrypoint:** `nina_planner/__main__.py:6-8` (`def main() -> None: mcp.run()`) and `nina_planner/server.py:60-61` (`if __name__ == "__main__": mcp.run()`).
 - **MCP Resources (`@mcp.resource`):** **0** registered.
 - **MCP Prompts (`@mcp.prompt`):** **0** registered.
@@ -28,7 +30,7 @@ flowchart LR
     subgraph MCP["nina-planner MCP Server (stdio)"]
         App["app.py: FastMCP('nina-planner')"]
         TL["tools/lifecycle.py (3 tools)"]
-        TE["tools/equipment.py (4 tools)"]
+         TE["tools/equipment.py (5 tools)"]
         TS["tools/sky.py (5 tools)"]
         TQ["tools/sequence.py (4 tools)"]
         TP["tools/plans.py (6 tools)"]
@@ -40,7 +42,7 @@ flowchart LR
         Disk["Imaging Root\nImageMetaData.csv / WeatherData.csv / *.fits.fz"]
     end
 
-    Agent <-->|"MCP stdio (22 tools)"| App
+    Agent <-->|"MCP stdio (23 tools)"| App
     App --> TL & TE & TS & TQ & TP
     TL & TE & TQ & TP -->|"httpx AsyncClient"| REST
     TP & TQ -->|"anyio worker thread"| Disk
@@ -50,14 +52,14 @@ flowchart LR
 
 ---
 
-## 2. Master Summary Table of All 22 `@mcp.tool()` Endpoints
+## 2. Master Summary Table of All 23 `@mcp.tool()` Endpoints
 
 | # | Tool Name | Domain Module | Lines | Parameters & Defaults | Return Annotation | Mutating vs. Read-Only | External I/O |
 |---:|---|---|---|---|---|---|---|
 | 1 | `get_nina_status` | `tools/lifecycle.py` | `191-231` | `()` | `dict[str, Any]` | Read-Only | `GET /time`, `shutil.which` |
 | 2 | `start_nina` | `tools/lifecycle.py` | `158-188` | `()` | `dict[str, Any]` | **Mutating (Process)** | `GET /time`, writes `launch_nina.cmd`, `schtasks.exe` |
 | 3 | `stop_nina` | `tools/lifecycle.py` | `93-155` | `()` | `dict[str, Any]` | **Mutating (Process)** | `GET /time`, `taskkill.exe /F /IM NINA.exe` |
-| 4 | `get_site_equipment_status` | `tools/equipment.py` | `170-176` | `()` | `ObservatoryEquipment` | **Mutating (Auto-connect)** | `GET /profile/show`, `GET /equipment/info`, `GET /equipment/<dev>/connect` |
+| 4 | `get_site_equipment_status` | `tools/equipment.py` | `get_site_equipment_status` | `()` | `ObservatoryEquipment` | **Read-Only / Non-Raising** | `GET /equipment/info` |
 | 5 | `get_site_profile` | `tools/equipment.py` | `179-289` | `()` | `ObservatoryProfile` | Read-Only | `GET /profile/show?active=true`, `GET /profile/horizon` |
 | 6 | `get_events` | `tools/equipment.py` | `292-298` | `(since: int = 300)` | `Any` (`list[dict]`) | Read-Only | `GET /event-history` |
 | 7 | `get_logs` | `tools/equipment.py` | `301-310` | `(since: int = 300)` | `Any` (`list[dict]`) | Read-Only | `GET /application/logs?lineCount=1000` |
@@ -66,7 +68,7 @@ flowchart LR
 | 10 | `best_targets` | `tools/sky.py` | `777-823` | `(min_altitude: float = 30.0, top: int = 10, level: str \| None = None, kinds: list[str] \| None = None, horizon_offset_degrees: float = 2.0)` | `dict[str, Any]` | Read-Only | `get_site_profile()`, offline `dso_catalog.CATALOG` + Astropy |
 | 11 | `sun_times` | `tools/sky.py` | `837-846` | `()` | `dict[str, Any]` | Read-Only | `get_site_profile()`, offline Astropy solar ephemeris |
 | 12 | `moon_times` | `tools/sky.py` | `849-862` | `()` | `dict[str, Any]` | Read-Only | `get_site_profile()`, offline Astropy lunar ephemeris |
-| 13 | `load_sequence` | `tools/sequence.py` | `24-63` | `(request: list[SequenceRequest] = [])` | `str` | **Mutating (Sequencer & Devices)** | `get_site_profile()`, `_get_site_equipment_status()`, `GET /application/plugins`, `ImageMetaData.csv`, `POST /sequence/load` |
+| 13 | `load_sequence` | `tools/sequence.py` | `24-63` | `(request: list[SequenceRequest] = [])` | `str` | **Mutating (Sequencer)** | `get_site_profile()`, read-only `_get_site_equipment_status()`, `GET /application/plugins`, `ImageMetaData.csv`, `POST /sequence/load` |
 | 14 | `start_sequence` | `tools/sequence.py` | `426-434` | `()` | `str` | **Mutating (Sequencer)** | `GET /sequence/start`, polls `GET /sequence/json` |
 | 15 | `stop_sequence` | `tools/sequence.py` | `419-423` | `()` | `str` | **Mutating (Sequencer)** | `GET /sequence/json`, `GET /sequence/stop`, polls `GET /sequence/json` |
 | 16 | `get_sequence_state` | `tools/sequence.py` | `437-454` | `(detail: str = "summary")` | `Any` (`dict`) | Read-Only | `GET /sequence/state`, `GET /sequence/json` (when `detail="summary"`) |
@@ -76,6 +78,7 @@ flowchart LR
 | 20 | `audit_plans` | `tools/plans.py` | `759-1165` | `(plans: list[str] \| None = None, project_dir: str \| None = None, types: list[str] \| None = None, include_orphans: bool = True)` | `dict[str, Any]` | Read-Only | Reads plan JSONs, `get_site_profile()`, reads `ImageMetaData.csv`, walks imaging root for `BAD_` & orphans |
 | 21 | `list_plans` | `tools/plans.py` | `1168-1199` | `(project_dir: str \| None = None)` | `dict[str, Any]` | Read-Only | Walks `project_dir` and loads `*.json` plan files |
 | 22 | `get_nina_settings` | `tools/plans.py` | `1215-1238` | `()` | `dict[str, Any]` | Read-Only | Reads `os.environ` in-process |
+| 23 | `connect_equipment` | `tools/equipment.py` | `connect_equipment` | `()` | `ConnectEquipmentResult` | **Mutating (Equipment Connections)** | `GET /equipment/info`, concurrent `GET /equipment/<device>/connect`, best-effort `GET /equipment/info` refresh |
 
 ---
 
@@ -98,7 +101,7 @@ flowchart LR
 
 #### `start_nina()` (`nina_planner/tools/lifecycle.py:158-188`)
 - **Signature:** `async def start_nina() -> dict[str, Any]`
-- **Return Payload:** `{"summary": "NINA launched via scheduled task (C:\\Program Files\\...\\NINA.exe). Poll get_site_equipment_status to confirm readiness."}`
+- **Operational Order:** If N.I.N.A. is down, call `start_nina()`, then use `get_nina_status()` for REST liveness; call `connect_equipment()`, then read `get_site_equipment_status()`.
 - **Error Conditions:**
   - Raises `RuntimeError` if `nina_api_responsive()` is `True` ("NINA is already running ... Call stop_nina first").
   - Raises `RuntimeError` if `windows_interop_available()` is `False`.
@@ -121,10 +124,18 @@ flowchart LR
 
 ### 3.2 Rig & Safety (`nina_planner/tools/equipment.py`)
 
-#### `get_site_equipment_status()` (`nina_planner/tools/equipment.py:170-176`)
+#### `get_site_equipment_status()` (`tools.equipment.get_site_equipment_status`)
 - **Signature:** `async def get_site_equipment_status() -> ObservatoryEquipment`
-- **Side Effects:** **Not read-only.** Calls `get_site_profile()` then `_get_site_equipment_status(profile)` (`82-167`), which checks every device where `profile.equipment.has_<device>` is `True`. If `Connected` is `False`, it issues `GET /equipment/<api_path>/connect` for each disconnected device and raises `RuntimeError("Equipment connecting: <list>. Please try again in a few seconds.")`.
-- **Return Model:** `ObservatoryEquipment` (`models/observatory.py:20-38`) containing `mount`, `camera`, `focuser`, `guider`, `filter_wheel`, `flat_device`, `rotator`, `dome`, `weather`, `safety_monitor`, `switch`.
+- **Contract:** A non-raising, hardware-pure read of `/equipment/info`; it never calls `/equipment/<device>/connect` and does not fetch the profile. Every reported device carries a real `connected: true|false`.
+- **Presence / Failure Semantics:** On a successful read, a `None` slot means N.I.N.A. did not report that device (not configured / absent), unless `warnings` names it—in that case the reported section could not be modelled and its state is unknown, never absent or safe. If `error` is non-null, `/equipment/info` failed, every device slot is `None`, and connectivity/safety are unknown and must not be assumed safe.
+- **Return Model:** `ObservatoryEquipment` containing `mount`, `camera`, `focuser`, `guider`, `filter_wheel`, `flat_device`, `rotator`, `dome`, `weather`, `safety_monitor`, and `switch`, followed by `error` and `warnings`.
+
+#### `connect_equipment()` (`tools.equipment.connect_equipment`)
+- **Contract:** Explicit mutation that selects reported present-but-disconnected devices from `/equipment/info`, connects candidates concurrently with a 90 s per-device budget (wall clock ≈ the slowest device), and returns per-device results rather than raising for individual failures. It does not unpark, open the enclosure, expose, or start imaging; it is safe with the enclosure closed. Read status afterwards.
+- **Results:** `results` contains one entry per reported, non-empty device section.
+- **Per-Device Fields (exact):** `device`, `path`, `attempted`, `success`, `connected`, `error`, `note`.
+- **Aggregate Summary Fields (exact):** `attempted`, `succeeded`, `failed`, `already_connected`, `not_reported`, `all_connected`, `error`, `warnings`.
+- **Sequence Guard:** A reported-but-disconnected mount is rejected before sequence load with `Mount is reported but disconnected — run connect_equipment first.`
 
 #### `get_site_profile()` (`nina_planner/tools/equipment.py:179-289`)
 - **Signature:** `async def get_site_profile() -> ObservatoryProfile`

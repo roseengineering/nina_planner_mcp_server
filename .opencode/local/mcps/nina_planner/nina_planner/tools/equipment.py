@@ -4,11 +4,14 @@ import asyncio
 import json
 from collections.abc import Set as AbstractSet
 from datetime import datetime
-from typing import Any, cast
+from typing import Any
+
+from pydantic import BaseModel
 
 from .. import client
 from ..app import mcp
 from ..horizon import fetch_horizon
+from ..models.connect import ConnectEquipmentResult, DeviceConnectResult
 from ..models.observatory import ObservatoryEquipment
 from ..models.profile import (
     EquipmentConfig,
@@ -24,13 +27,57 @@ from ..nina_utils import ascom_float, ascom_int, to_local_display, to_snake
 CONNECT_TIMEOUT_S = 90.0
 
 
+def _is_connected(value: Any) -> bool:
+    """Interpret a reported flag; numbers other than 0/1 are unknown and disconnected."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value == 1
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1", "yes", "on"}
+    return False
+
+
 async def _connect_device(name: str, path: str) -> tuple[str, str | None]:
     """Connect one device; return its name and the failure text, if any."""
     try:
         await client.api_get(path + "/connect", timeout=CONNECT_TIMEOUT_S)
-    except RuntimeError as exc:
+    except Exception as exc:
         return name, str(exc)
     return name, None
+
+
+def _device_map() -> dict[str, tuple[type[BaseModel], str, str]]:
+    """Return the ordered device map, importing models only when needed."""
+    from ..models.camera import CameraDevice
+    from ..models.dome import DomeDevice
+    from ..models.filter_wheel import FilterWheelDevice
+    from ..models.flat_device import FlatDevice
+    from ..models.focuser import FocuserDevice
+    from ..models.guider import GuiderDevice
+    from ..models.mount import MountDevice
+    from ..models.rotator import RotatorDevice
+    from ..models.safety_monitor import SafetyMonitorDevice
+    from ..models.switch import Switch
+    from ..models.weather import Weather
+
+    return {
+        "Mount": (MountDevice, "/equipment/mount", "mount"),
+        "Camera": (CameraDevice, "/equipment/camera", "camera"),
+        "Focuser": (FocuserDevice, "/equipment/focuser", "focuser"),
+        "Guider": (GuiderDevice, "/equipment/guider", "guider"),
+        "SafetyMonitor": (
+            SafetyMonitorDevice,
+            "/equipment/safetymonitor",
+            "safety_monitor",
+        ),
+        "WeatherData": (Weather, "/equipment/weather", "weather"),
+        "Dome": (DomeDevice, "/equipment/dome", "dome"),
+        "FilterWheel": (FilterWheelDevice, "/equipment/filterwheel", "filter_wheel"),
+        "FlatDevice": (FlatDevice, "/equipment/flatdevice", "flat_device"),
+        "Rotator": (RotatorDevice, "/equipment/rotator", "rotator"),
+        "Switch": (Switch, "/equipment/switch", "switch"),
+    }
 
 
 def _convert_keys(d: Any) -> Any:
@@ -93,122 +140,238 @@ def _convert_to_met(
     return res
 
 
-async def _get_site_equipment_status(
-    profile: ObservatoryProfile,
-) -> ObservatoryEquipment:
-    from ..models.camera import CameraDevice
-    from ..models.dome import DomeDevice
-    from ..models.filter_wheel import FilterWheelDevice
-    from ..models.flat_device import FlatDevice
-    from ..models.focuser import FocuserDevice
-    from ..models.guider import GuiderDevice
-    from ..models.mount import MountDevice
-    from ..models.rotator import RotatorDevice
-    from ..models.safety_monitor import SafetyMonitorDevice
-    from ..models.switch import Switch
-    from ..models.weather import Weather
+async def _get_site_equipment_status() -> ObservatoryEquipment:
+    """Read the reported equipment without connecting devices."""
+    try:
+        raw = await client.api_get("/equipment/info")
+    except Exception as exc:
+        return ObservatoryEquipment(error=f"cannot read /equipment/info: {exc}")
 
-    raw = await client.api_get("/equipment/info")
-
-    DEVICE_MAP = {
-        "Mount": (MountDevice, "/equipment/mount"),
-        "Camera": (CameraDevice, "/equipment/camera"),
-        "Focuser": (FocuserDevice, "/equipment/focuser"),
-        "Guider": (GuiderDevice, "/equipment/guider"),
-        "SafetyMonitor": (SafetyMonitorDevice, "/equipment/safetymonitor"),
-        "WeatherData": (Weather, "/equipment/weather"),
-        "Dome": (DomeDevice, "/equipment/dome"),
-        "FilterWheel": (FilterWheelDevice, "/equipment/filterwheel"),
-        "FlatDevice": (FlatDevice, "/equipment/flatdevice"),
-        "Rotator": (RotatorDevice, "/equipment/rotator"),
-        "Switch": (Switch, "/equipment/switch"),
-    }
-
-    EXISTS = {
-        "Mount": profile.equipment.has_mount,
-        "Camera": profile.equipment.has_camera,
-        "Focuser": profile.equipment.has_focuser,
-        "FilterWheel": profile.equipment.has_filter_wheel,
-        "FlatDevice": profile.equipment.has_flat_device,
-        "Guider": profile.equipment.has_guider,
-        "Rotator": profile.equipment.has_rotator,
-        "Dome": profile.equipment.has_dome,
-        "WeatherData": profile.equipment.has_weather,
-        "SafetyMonitor": profile.equipment.has_safety_monitor,
-        "Switch": profile.equipment.has_switch,
-    }
-
-    devices_connecting: list[str] = []
-
-    # A Seestar can take ~60 s to bring a device up, so connects get their own
-    # budget and run concurrently: in sequence, six devices would multiply the
-    # one slow connect by the size of the rig.
-    pending = [
-        (key, path)
-        for key, (_, path) in DEVICE_MAP.items()
-        if EXISTS[key] and raw.get(key) and not raw.get(key, {}).get("Connected")
-    ]
-    if pending:
-        connect_results = await asyncio.gather(
-            *(_connect_device(key, path) for key, path in pending)
-        )
-        failures = {key: error for key, error in connect_results if error}
-        # ``raw`` predates the connects; re-read so the returned data reflects
-        # what is actually connected now, not the pre-connect snapshot.
-        refreshed = await client.api_get("/equipment/info")
-        if refreshed:
-            raw = refreshed
-        devices_connecting = [
-            key for key, _ in pending if not raw.get(key, {}).get("Connected")
-        ]
-    else:
-        failures = {}
-
-    if devices_connecting:
-        details = "; ".join(
-            f"{key}: {failures[key]}" if key in failures else key
-            for key in devices_connecting
-        )
-        raise RuntimeError(
-            f"Equipment still disconnected after a {CONNECT_TIMEOUT_S:g}s "
-            f"connect attempt: {details}. N.I.N.A. may still be bringing the "
-            "device up; retry shortly."
+    if not isinstance(raw, dict):
+        return ObservatoryEquipment(
+            error="cannot read /equipment/info: response was not an object"
         )
 
-    def _build(data: dict, model_cls: type) -> Any:
+    devices: dict[str, Any] = {}
+    warnings: list[str] = []
+    for key, (model_cls, _, slot) in _device_map().items():
+        data = raw.get(key)
         if not data:
-            return None
-        connected = data.get("Connected", data.get("connected", False))
-        name = data.get("Name") or data.get("name") or data.get("DisplayName")
-        if not connected and not name:
-            return None
-        converted = _convert_keys(data)
-        converted.setdefault("name", "")
-        converted.setdefault("description", "")
-        return model_cls(**converted)  # type: ignore[return-value]
+            devices[slot] = None
+            continue
+        try:
+            converted = _convert_keys(data)
+            converted["connected"] = _is_connected(
+                data.get("Connected", data.get("connected", False))
+            )
+            converted["name"] = (
+                data.get("Name") or data.get("name") or data.get("DisplayName") or ""
+            )
+            converted.setdefault("description", "")
+            devices[slot] = model_cls(**converted)
+        except Exception as exc:
+            devices[slot] = None
+            warnings.append(f"{key}: {exc}")
 
-    return ObservatoryEquipment(
-        mount=_build(raw.get("Mount", {}), MountDevice),
-        camera=_build(raw.get("Camera", {}), CameraDevice),
-        focuser=_build(raw.get("Focuser", {}), FocuserDevice),
-        guider=_build(raw.get("Guider", {}), GuiderDevice),
-        safety_monitor=_build(raw.get("SafetyMonitor", {}), SafetyMonitorDevice),
-        weather=_build(raw.get("WeatherData", {}), Weather),
-        dome=_build(raw.get("Dome", {}), DomeDevice),
-        filter_wheel=_build(raw.get("FilterWheel", {}), FilterWheelDevice),
-        flat_device=_build(raw.get("FlatDevice", {}), FlatDevice),
-        rotator=_build(raw.get("Rotator", {}), RotatorDevice),
-        switch=_build(raw.get("Switch", {}), Switch),
-    )
+    return ObservatoryEquipment(**devices, warnings=warnings)
 
 
 @mcp.tool()
 async def get_site_equipment_status() -> ObservatoryEquipment:
-    """Returns the current connection, operating state, measurements, and capabilities of active observatory equipment, including weather and safety-monitor status (whether the enclosure is open and it is safe to unpark) and the mount's `can_park` / `can_find_home` capabilities. Use it for live operational and safety checks. Auto-connects any device that is present but disconnected — all pending devices at once, waiting up to 90 s each — and returns the refreshed state; it errors only if a device is still disconnected afterwards, naming it and the reason. This is N.I.N.A. API state only — the nina-notify wake pipeline (pin target, event-socket health) is `nina_notify_check`, a different tool."""
-    profile = await get_site_profile()
-    equipment = await _get_site_equipment_status(profile)
+    """Read current N.I.N.A. equipment state without mutating hardware.
+
+    This read-only tool never connects devices and never raises. Every reported
+    device has a real ``connected`` boolean; a ``None`` slot normally means
+    N.I.N.A. did not report that device. When a ``warnings`` entry names it,
+    the reported section could not be modelled and its state is unknown; do not
+    read ``None`` as absent. Unknown ``Connected`` values are treated as
+    disconnected. If ``error`` is set, all slots are ``None`` and the state is
+    unknown and unsafe to assume. Use ``connect_equipment`` for the explicit
+    connection step. This reports N.I.N.A. API state only;
+    ``nina_notify_check`` is the separate notifier probe.
+    """
+    equipment = await _get_site_equipment_status()
     client.log_payload("Equipment:", equipment.model_dump_json(indent=2))
-    return cast(ObservatoryEquipment, equipment)
+    return equipment
+
+
+@mcp.tool()
+async def connect_equipment() -> ConnectEquipmentResult:
+    """Connect reported but disconnected equipment concurrently.
+
+    This mutating tool gives each device a 90 s connect budget and returns
+    per-device failures instead of raising them. It does not unpark, open the
+    enclosure, expose, or start imaging, so it is safe with the enclosure
+    closed. Call ``get_site_equipment_status`` afterwards to read device state
+    and safety.
+    """
+    device_map = _device_map()
+    try:
+        raw = await client.api_get("/equipment/info")
+    except Exception as exc:
+        return ConnectEquipmentResult(
+            results=[],
+            attempted=[],
+            succeeded=[],
+            failed=[],
+            already_connected=[],
+            not_reported=[],
+            all_connected=False,
+            error=f"cannot read /equipment/info: {exc}",
+        )
+
+    if not isinstance(raw, dict):
+        return ConnectEquipmentResult(
+            results=[],
+            attempted=[],
+            succeeded=[],
+            failed=[],
+            already_connected=[],
+            not_reported=[],
+            all_connected=False,
+            error="cannot read /equipment/info: response was not an object",
+        )
+
+    not_reported: list[str] = []
+    already_connected: list[str] = []
+    candidates: list[tuple[str, str]] = []
+    for key, (_, path, _) in device_map.items():
+        data = raw.get(key)
+        if not data:
+            not_reported.append(key)
+        elif isinstance(data, dict) and _is_connected(
+            data.get("Connected", data.get("connected", False))
+        ):
+            already_connected.append(key)
+        else:
+            candidates.append((key, path))
+
+    call_errors: dict[str, str | None] = {}
+    if candidates:
+        gathered = await asyncio.gather(
+            *(_connect_device(key, path) for key, path in candidates),
+            return_exceptions=True,
+        )
+        for (key, _), outcome in zip(candidates, gathered, strict=True):
+            if isinstance(outcome, BaseException):
+                if not isinstance(outcome, Exception):
+                    raise outcome
+                call_errors[key] = str(outcome)
+            else:
+                _, call_errors[key] = outcome
+
+    refreshed: dict[str, Any] | None = None
+    warnings: list[str] = []
+    refresh_error: str | None = None
+    if candidates:
+        try:
+            refresh_payload = await client.api_get("/equipment/info")
+            if not isinstance(refresh_payload, dict):
+                raise ValueError("response was not an object")
+            refreshed = refresh_payload
+        except Exception as exc:
+            refresh_error = str(exc)
+            warnings.append(
+                f"cannot refresh /equipment/info after connect attempts: {exc}"
+            )
+
+    results: list[DeviceConnectResult] = []
+    attempted = [key for key, _ in candidates]
+    for key, (_model_cls, path, _slot) in device_map.items():
+        data = raw.get(key)
+        if not data:
+            continue
+        if key in already_connected:
+            results.append(
+                DeviceConnectResult(
+                    device=key,
+                    path=path,
+                    attempted=False,
+                    success=True,
+                    connected=True,
+                    note="already connected",
+                )
+            )
+            continue
+
+        connect_error = call_errors.get(key)
+        call_succeeded = connect_error is None
+        if refreshed is None:
+            results.append(
+                DeviceConnectResult(
+                    device=key,
+                    path=path,
+                    attempted=True,
+                    success=call_succeeded,
+                    connected=None,
+                    error=(f"{key}: {connect_error}" if connect_error else None),
+                    note=(
+                        "connection state unverified because the "
+                        f"/equipment/info refresh failed: {refresh_error}"
+                    ),
+                )
+            )
+            continue
+
+        refreshed_data = refreshed.get(key)
+        connected = (
+            isinstance(refreshed_data, dict)
+            and bool(refreshed_data)
+            and _is_connected(
+                refreshed_data.get("Connected", refreshed_data.get("connected", False))
+            )
+        )
+        if connected:
+            results.append(
+                DeviceConnectResult(
+                    device=key,
+                    path=path,
+                    attempted=True,
+                    success=True,
+                    connected=True,
+                    error=f"{key}: {connect_error}" if connect_error else None,
+                )
+            )
+        elif call_succeeded:
+            results.append(
+                DeviceConnectResult(
+                    device=key,
+                    path=path,
+                    attempted=True,
+                    success=False,
+                    connected=False,
+                    error=(
+                        f"{key} is still disconnected after the "
+                        f"{CONNECT_TIMEOUT_S:g} s connect budget."
+                    ),
+                )
+            )
+        else:
+            results.append(
+                DeviceConnectResult(
+                    device=key,
+                    path=path,
+                    attempted=True,
+                    success=False,
+                    connected=False,
+                    error=f"{key}: {connect_error}",
+                )
+            )
+
+    succeeded = [result.device for result in results if result.success]
+    failed = [result.device for result in results if not result.success]
+    result = ConnectEquipmentResult(
+        results=results,
+        attempted=attempted,
+        succeeded=succeeded,
+        failed=failed,
+        already_connected=already_connected,
+        not_reported=not_reported,
+        all_connected=all(item.connected is True for item in results),
+        warnings=warnings,
+    )
+    client.log_payload("Connect:", result.model_dump_json(indent=2))
+    return result
 
 
 @mcp.tool()

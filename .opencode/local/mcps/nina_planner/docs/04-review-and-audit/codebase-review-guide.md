@@ -15,7 +15,7 @@ flowchart LR
         S2["Stage 2: Strict & Hardware Schemas\n(models/strict, plan, pointing, request, profile, frame, 11 devices)"]
         S3["Stage 3: Sequence AST Compiler\n(sequence/nodes, instructions, builders, variants, targets)"]
         S4["Stage 4: Attribution & State Engine\n(imaging, metadata, plan_utils, progress, sequence_state)"]
-        S5["Stage 5: MCP Server & 22 Tools\n(app, server, __main__, tools/lifecycle, equipment, sky, sequence, plans)"]
+        S5["Stage 5: MCP Server & 23 Tools\n(app, server, __main__, tools/lifecycle, equipment, sky, sequence, plans)"]
         S6["Stage 6: Archive, Purge & Pin CLIs\n(pin_id, archive, purge)"]
         S7["Stage 7: Scripts, Skills & Test Suite\n(scripts/*, fetch_conditions.py, tests/*)"]
         S1 --> S2 --> S3 --> S4 --> S5 --> S6 --> S7
@@ -29,7 +29,7 @@ flowchart LR
 
 ---
 
-## 2. Stage-by-Stage Curriculum (All 55 Production Files + 36 Test Files)
+## 2. Stage-by-Stage Curriculum (All 56 Production Files + 36 Test Files)
 
 ### Stage 1: Foundation, Transport, Geometry & Catalog Primitives (7 Files, 892 Lines)
 
@@ -80,13 +80,13 @@ flowchart LR
 
 ---
 
-### Stage 5: MCP Server Bootstrap & 22 Tool Controllers (9 Files, 3,190 Lines)
+### Stage 5: MCP Server Bootstrap & 23 Tool Controllers (9 Files, 3,190 Lines)
 
 | File Path & Spec Link | Lines | Effort / Tier | Core Invariants to Verify (`file:line`) | Tricky Logic & Edge Cases (`file:line`) | Paired Test Suite |
 |---|---:|---|---|---|---|
-| `nina_planner/{__init__,__main__,app,server}.py` & `tools/__init__.py`<br>[➡️ Spec](../03-modules/core/bootstrap-and-server.md) | 95 | Low (T1) | `app.py:10-21` defines `mcp` and the canonical safety/park/home/lifecycle instructions. `server.py:33-57` registers and exports all 22 tools. | Both `python -m nina_planner` (`__main__.py`) and `python -m nina_planner.server` (`server.py:60-61`) start the stdio server. | `tests/test_mcp_entrypoint.py` |
+| `nina_planner/{__init__,__main__,app,server}.py` & `tools/__init__.py`<br>[➡️ Spec](../03-modules/core/bootstrap-and-server.md) | approx. | Low (T1) | `app.py` defines `mcp` and the canonical safety/park/home/lifecycle instructions. `server.py` registers 23 tools and exports 24 symbols (23 tools plus `mcp`). | Both `python -m nina_planner` and `python -m nina_planner.server` start the stdio server. | `tests/test_mcp_entrypoint.py` |
 | `nina_planner/tools/lifecycle.py`<br>[➡️ Spec](../03-modules/tools/lifecycle.md) | 231 | Medium (T2) | `get_nina_status` (`191-231`) never raises on a down NINA. `start_nina` (`158-188`) refuses if NINA is already running; `stop_nina` (`93-155`) is a no-op if NINA is already down. | `_launch_nina_interactive` (`36-60`) always deletes the temporary `NINAPlanner-Launch` task in its `finally` block (`55-60`); `stop_nina` treats `taskkill.exe` exit code `128` as a benign race (`127-135`). | `tests/test_system_time.py` |
-| `nina_planner/tools/equipment.py`<br>[➡️ Spec](../03-modules/tools/equipment.md) | 345 | Medium (T2) | `_get_site_equipment_status` (`96-202`) auto-connects any profile-configured device where `Connected` is `False` — **concurrently**, 90 s per request — and raises `RuntimeError("Equipment connecting: ...")` (`141-176`). | Uses function-scoped imports (`85-95`) for the 11 device models. `_convert_to_met` (`44-93`) filters events/logs against `datetime.now().astimezone()`. | `tests/test_server.py` |
+| `nina_planner/tools/equipment.py`<br>[➡️ Spec](../03-modules/tools/equipment.md) | approximate | Medium (T2) | `get_site_equipment_status` is a pure, non-raising `/equipment/info` read; `connect_equipment` explicitly connects reported devices concurrently with a 90 s per-device budget and per-device outcomes. A failed status read has `error` set, every slot `None`, and unknown/unsafe connectivity and safety. | The status read never calls `/connect`; a reported-but-disconnected mount is rejected with `Mount is reported but disconnected — run connect_equipment first.` | `tests/test_server.py` |
 | `nina_planner/tools/sequence.py`<br>[➡️ Spec](../03-modules/tools/sequence.md) | 571 | High (T3) | `load_sequence` (`29-70`) / `_load_many` (`190-533`) validates every request entry (`request[i]: ...`), enforces `require_parkable`, `_require_sequencer_plus`, `$$TARGETNAME$$`, and `validate_dark_variant`, and always appends `sequence_end`. | When `request=[]`, loads a park-only sequence (`493-527`). When all `mode="remaining"` steps are complete (or expired), sends nothing to N.I.N.A. (`528-532`). | `tests/test_server.py`, `tests/test_fake_nina.py` |
 | `nina_planner/tools/sky.py`<br>[➡️ Spec](../03-modules/tools/sky.md) | 862 | High (T3) | `_sun_events` (`314-421`), `_moon_events` (`568-632`), and `_rank_catalog` (`635-774`) run offline via Astropy and `dso_catalog.CATALOG`. `best_targets` and `target_altitudes` enforce `alt >= max(min_altitude, horizon(az) + offset)`. | `_sun_events` handles polar continuous day/night when crossings are `None` (`359-410`); `_forbid_unknown_arguments` in `plans.py:314-341` patches FastMCP's `arg_model` at import time (`RISK-10`). | `tests/test_sky.py` |
 | `nina_planner/tools/plans.py`<br>[➡️ Spec](../03-modules/tools/plans.md) | 1,410 | Very High (T4) | `write_plan_file` (`170-205`), `get_plan_progress` (`224-350`), `audit_plans` (`823-1339`), `list_plans` (`1341-1361`), `get_frame_stats` (`40-103`), `get_nina_settings` (`1388-1410`). | `audit_plans` reconciles CSV attribution, `_never_shot_report` (`758-820`), on-disk `BAD_` files (`_count_fits` `491-519`), `_junk_count` (`566-600`), and `orphans` (`1075-1125`) under the 7-state `_status_for` precedence (`601-657`). | `tests/test_plans_audit.py`, `tests/test_server.py`, `tests/test_nina_settings.py` |

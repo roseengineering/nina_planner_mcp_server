@@ -6,16 +6,18 @@
 
 ## 1. Module Overview
 
+> **Source line references:** Equipment implementation offsets below are approximate during concurrent source updates; symbols and contracts are authoritative.
+
 - **File Path:** `.opencode/local/mcps/nina_planner/nina_planner/tools/equipment.py`
-- **Line Count:** 310 lines (`1-310`)
+- **Line Count:** Approximate during concurrent source updates
 - **Module Docstring (`line 1`):** `"""Equipment and profile MCP tools: status, site, filters, safety and weather."""`
 - **Architectural Layer:** MCP Tool Layer & Shared Internal Equipment/Profile Service
-- **Purpose:** Provides four `@mcp.tool()` endpoints (`get_site_equipment_status`, `get_site_profile`, `get_events`, `get_logs`) and three module-level private helpers (`_convert_keys`, `_convert_to_met`, `_get_site_equipment_status`, plus two nested closures `_build` and `_exists`) that inspect live observatory hardware state, read static N.I.N.A. profile and custom horizon configuration, and retrieve time-filtered event history and application logs.
-- **Dual Role (MCP Tools + Internal Service):** Beyond serving direct MCP tool calls, `equipment.py` is imported as `equipment_tools` by `nina_planner/tools/sequence.py:21`, `nina_planner/tools/sky.py:25`, `nina_planner/tools/plans.py:31`, and `nina_planner/metadata.py:9` whenever those modules need the active `ObservatoryProfile` (`get_site_profile()`) or live `ObservatoryEquipment` (`_get_site_equipment_status(profile)`).
+- **Purpose:** Provides five `@mcp.tool()` endpoints (`get_site_equipment_status`, `connect_equipment`, `get_site_profile`, `get_events`, `get_logs`) and shared helpers that inspect live observatory hardware state, explicitly connect reported devices, read static N.I.N.A. profile and custom horizon configuration, and retrieve time-filtered event history and application logs.
+- **Dual Role (MCP Tools + Internal Service):** Beyond serving direct MCP tool calls, `equipment.py` is imported as `equipment_tools` by `nina_planner/tools/sequence.py`, `nina_planner/tools/sky.py`, `nina_planner/tools/plans.py`, and `nina_planner/metadata.py` whenever those modules need the active `ObservatoryProfile` (`get_site_profile()`) or the pure live `ObservatoryEquipment` snapshot (`_get_site_equipment_status()`).
 - **Inbound Callers:**
-  - `nina_planner/server.py:4-9` (`from .tools.equipment import get_events, get_logs, get_site_equipment_status, get_site_profile`)
+  - `nina_planner/server.py` imports `connect_equipment`, `get_events`, `get_logs`, `get_site_equipment_status`, and `get_site_profile` (source offsets approximate)
   - `nina_planner/metadata.py:9, 18` (`from .tools import equipment as equipment_tools` -> `await equipment_tools.get_site_profile()`)
-  - `nina_planner/tools/sequence.py:21, 193, 198` (`from . import equipment as equipment_tools` -> `get_site_profile()`, `_get_site_equipment_status(await profile())`)
+  - `nina_planner/tools/sequence.py` (`from . import equipment as equipment_tools` -> `get_site_profile()`, `_get_site_equipment_status()`)
   - `nina_planner/tools/sky.py:25, 180, 797, 828` (`from . import equipment as equipment_tools` -> `get_site_profile()`)
   - `nina_planner/tools/plans.py:31, 170` (`from . import equipment as equipment_tools` -> `get_site_profile()`)
   - Test suites (`tests/test_server.py`, `tests/test_horizon.py`, `tests/test_live.py`, etc.)
@@ -44,7 +46,7 @@
     - `from ..models.safety_monitor import SafetyMonitorDevice` (`line 93`)
     - `from ..models.switch import Switch` (`line 94`)
     - `from ..models.weather import Weather` (`line 95`)
-- **Module-Level Constants:** None.
+- **Module-Level Constants:** `CONNECT_TIMEOUT_S = 90.0` for each explicit device connection.
 
 ---
 
@@ -138,107 +140,127 @@ def _convert_to_met(
 
 ---
 
-### 2.3 `_get_site_equipment_status` (`nina_planner/tools/equipment.py:82-167`)
+### 2.3 `_get_site_equipment_status` (`tools.equipment._get_site_equipment_status`; source offsets approximate)
 
 #### 1. Purpose & Architectural Role
-Core internal equipment-status fetcher and auto-connector. Queries N.I.N.A.'s `/equipment/info` endpoint, cross-references the 11 device sections against `profile.equipment` (`has_*` flags), triggers `/equipment/<device>/connect` for any configured device that is currently disconnected (raising a retryable `RuntimeError` while devices are connecting), and constructs the validated `ObservatoryEquipment` Pydantic model via its nested `_build` helper.
-
-Called both by the public `get_site_equipment_status` MCP tool (`line 174`) and directly by `sequence._load_many` (`nina_planner/tools/sequence.py:198`) so `load_sequence` shares the already-fetched `ObservatoryProfile` without making a redundant `/profile/show` call.
+Pure internal equipment-status reader shared by `get_site_equipment_status`, `connect_equipment`, and sequence preflight. It reads `/equipment/info` only and constructs `ObservatoryEquipment`; it never calls `/equipment/<device>/connect` and does not consult the profile.
 
 #### 2. Signature, Decorators & Inputs
 ```python
-async def _get_site_equipment_status(
-    profile: ObservatoryProfile,
-) -> ObservatoryEquipment:
+async def _get_site_equipment_status() -> ObservatoryEquipment:
 ```
 - **Decorators:** None (private async function shared across `tools/`).
-- **Inputs:**
-  - `profile: ObservatoryProfile` — The active observatory profile (obtained from `get_site_profile()`), whose `profile.equipment` (`EquipmentConfig`) flags indicate which of the 11 device slots are configured in N.I.N.A.
+- **Inputs:** None.
 
 #### 3. Outputs & Return Semantics
-- **Returns:** `ObservatoryEquipment` — Validated Pydantic container holding optional device models for all 11 slots: `mount`, `camera`, `focuser`, `guider`, `safety_monitor`, `weather`, `dome`, `filter_wheel`, `flat_device`, `rotator`, and `switch`. Any slot whose `/equipment/info` section is empty or both disconnected and unnamed is set to `None`.
+- **Returns:** `ObservatoryEquipment` with optional models for all 11 slots: `mount`, `camera`, `focuser`, `guider`, `safety_monitor`, `weather`, `dome`, `filter_wheel`, `flat_device`, `rotator`, and `switch`, followed by `error` and `warnings`.
+- On a successful read, a missing or empty `/equipment/info` section produces `None` for that slot; this means N.I.N.A. did not report the device (not configured / absent), unless `warnings` names it—in that case the section was reported but could not be modelled and its state is unknown, never absent or safe.
+- Every MODELABLE non-empty reported section becomes a device model with `connected` set to a real `true|false` value, including unnamed disconnected devices. A malformed section yields `None` plus a device-specific warning; a warning-named `None` is reported-but-unknown, not absent.
+- **Fail-closed `Connected` parsing:** `connected` is true only for boolean `true`, numeric `1`/`1.0`, or a trimmed, case-insensitive string `true`, `1`, `yes`, or `on`; every other value (including `false`, `0`, other numbers, `null`, and junk) is false.
+- A non-null `error` means the `/equipment/info` read failed. Every device slot is `None`, and connectivity/safety are unknown and must be treated as unsafe. A malformed individual section is dropped with a device-specific warning while other sections remain available.
 
-#### 4. Step-by-Step Internal Logic
+#### 4. Read Flow
 
 ```mermaid
 flowchart TD
-    A["_get_site_equipment_status(profile) called"] --> B["Function-scoped imports of 11 Device Pydantic models\n(lines 85-95)"]
-    B --> C["raw = await client.api_get('/equipment/info') (line 97)"]
-    C --> D["Define DEVICE_MAP (11 keys -> model_cls, API path)\nand EXISTS (11 keys -> profile.equipment.has_*) (lines 99-125)"]
-    D --> E["Loop key, (_, path) in DEVICE_MAP.items() (line 129)"]
-    E --> F{"EXISTS[key]? (line 130)"}
-    F -- "False" --> E
-    F -- "True" --> G{"data = raw.get(key, {})\ndata and not data.get('Connected')?\n(lines 132-133)"}
-    G -- "True (disconnected)" --> H["await client.api_get(path + '/connect')\ndevices_connecting.append(key)\n(lines 134-135)"]
-    G -- "False (connected or empty)" --> E
-    H --> E
-    E -- "Loop finished" --> I{"devices_connecting non-empty?\n(line 137)"}
-    I -- "True" --> J["Raise RuntimeError:\n'Equipment connecting: <keys>. Please try again in a few seconds.'\n(lines 138-141)"]
-    I -- "False" --> K["Define _build(data, model_cls) helper (lines 143-153):\n- Return None if not data\n- Return None if not connected and not name\n- _convert_keys(data), setdefault name/description\n- Return model_cls(**converted)"]
-    K --> L["Return ObservatoryEquipment(\n  mount=_build(...), camera=_build(...), ...\n) across all 11 slots (lines 155-167)"]
+    A["_get_site_equipment_status()"] --> B["Read /equipment/info"]
+    B -->|Read failure| C["Return ObservatoryEquipment(error=...)\nall device slots None"]
+    B -->|Read succeeds| D["For each key in the shared ordered device map"]
+    D --> E{"Section missing, None, or empty?"}
+    E -->|Yes| F["Set slot None\nN.I.N.A. did not report device"]
+    E -->|No| G["Normalize fields\nparse connected fail-closed\nbool true, numeric 1/1.0, or trimmed strings\ntrue/1/yes/on (case-insensitive)\nsupply name/description defaults"]
+    G --> H{"Model construction succeeds?"}
+    H -->|No| I["Set slot None\nappend per-device warning"]
+    H -->|Yes| J["Return device model,\nincluding connected=False when disconnected"]
+    F --> D
+    I --> D
+    J --> D
 ```
 
-1. **Lines 85–95:** Performs function-scoped imports of the 11 device Pydantic classes: `CameraDevice`, `DomeDevice`, `FilterWheelDevice`, `FlatDevice`, `FocuserDevice`, `GuiderDevice`, `MountDevice`, `RotatorDevice`, `SafetyMonitorDevice`, `Switch`, and `Weather`.
-2. **Line 97:** Fetches raw equipment telemetry via `raw = await client.api_get("/equipment/info")`.
-3. **Lines 99–111:** Defines `DEVICE_MAP` mapping each N.I.N.A. JSON section key (`"Mount"`, `"Camera"`, `"Focuser"`, `"Guider"`, `"SafetyMonitor"`, `"WeatherData"`, `"Dome"`, `"FilterWheel"`, `"FlatDevice"`, `"Rotator"`, `"Switch"`) to its `(model_cls, endpoint_prefix)` pair.
-4. **Lines 113–125:** Defines `EXISTS` mapping the same 11 keys to the corresponding boolean flags on `profile.equipment` (`has_mount`, `has_camera`, `has_focuser`, `has_filter_wheel`, `has_flat_device`, `has_guider`, `has_rotator`, `has_dome`, `has_weather`, `has_safety_monitor`, `has_switch`).
-5. **Lines 127–135:** Initializes `devices_connecting: list[str] = []` and iterates over `DEVICE_MAP.items()`. If `EXISTS[key]` is `False`, skips the device (`lines 130-131`). Otherwise reads `data = raw.get(key, {})` (`line 132`); if `data` is non-empty and `not data.get("Connected")` (`line 133`), awaits `client.api_get(path + "/connect")` (`line 134`) and appends `key` to `devices_connecting` (`line 135`).
-6. **Lines 137–141:** If `devices_connecting` is non-empty after checking all 11 slots, raises `RuntimeError(f"Equipment connecting: {', '.join(devices_connecting)}. Please try again in a few seconds.")`.
-7. **Lines 143–153:** Defines inner helper `def _build(data: dict, model_cls: type) -> Any:`:
-   - If `not data`, returns `None` (`lines 144-145`).
-   - Checks `connected = data.get("Connected", data.get("connected", False))` (`line 146`) and `name = data.get("Name") or data.get("name") or data.get("DisplayName")` (`line 147`). If `not connected and not name`, returns `None` (`lines 148-149`).
-   - Converts all keys to `snake_case` via `converted = _convert_keys(data)` (`line 150`), ensures `"name"` and `"description"` default to `""` via `setdefault` (`lines 151-152`), and returns `model_cls(**converted)` (`line 153`).
-8. **Lines 155–167:** Instantiates and returns `ObservatoryEquipment(...)` by calling `_build` for each of the 11 sections in `raw`.
+1. Reads `/equipment/info` once. The shared ordered device-map provider keeps model imports lazy for this module.
+2. For each of the 11 N.I.N.A. keys, missing or empty data yields `None`; non-empty data is normalized and built as a model.
+3. Construction failures for a single model become warnings and do not discard other reported devices or raise.
+4. Any read failure is converted to the aggregate `error` field with every slot unset.
 
 #### 5. Side Effects & I/O
-- 1 HTTP GET to `/equipment/info` (`line 97`).
-- Up to 11 concurrent HTTP GETs to `/equipment/<device>/connect` (90-second budget each) if configured devices are currently disconnected.
+- One `GET /equipment/info`.
+- No profile request and no `/connect` request.
 
 #### 6. Error Handling & Edge Cases
-- **Auto-Connect Gate (`lines 129-141`):** Connecting hardware is asynchronous inside N.I.N.A./ASCOM drivers, so `/equipment/info` fetched *before* `/connect` still carries stale disconnected telemetry. Raising `RuntimeError("Equipment connecting: ...")` forces the caller/agent to wait a few seconds and re-query once the drivers have initialized.
-- **Unconfigured Devices (`lines 130-131, 144-149`):** A device with `EXISTS[key] == False` is never sent `/connect`. In `_build`, if N.I.N.A. returns an empty dict or a stub with `Connected=False` and no `Name`/`DisplayName`, `_build` returns `None` rather than constructing an empty device model.
+- **Absent vs. Unknown:** A `None` slot on a successful read means the device was not reported unless `warnings` names it, in which case its reported section could not be modelled and its state is unknown, never absent or safe. A non-null aggregate `error` means the entire read failed, so all device slots and all safety/connectivity conclusions are unknown/unsafe.
+- **Unnamed Disconnected Devices:** A non-empty section remains a model even when `name == ""` and `connected == False`.
+- **Malformed Section:** Only the affected slot is `None`; `warnings` identifies the reported but unmodelled device, whose state is unknown rather than absent or safe, while other sections survive.
 
 #### 7. Complexity & Risk Notes
-- $O(1)$ fixed number of device slots (11); network latency is 1 GET in steady state (all configured devices already connected).
+- Fixed work over 11 device slots plus one `/equipment/info` request; no hardware connection side effects.
 
 ---
 
-### 2.4 `get_site_equipment_status` (`nina_planner/tools/equipment.py:170-176`)
+### 2.4 `get_site_equipment_status` (`tools.equipment.get_site_equipment_status`)
 
 #### 1. Purpose & Architectural Role
-MCP tool that returns the live connection state, telemetry, safety-monitor state (`is_safe`), weather readings, and mount capabilities (`can_park`, `can_find_home`) for all active observatory equipment. Fetches the active site profile first, delegates to `_get_site_equipment_status(profile)`, and logs the serialized `ObservatoryEquipment` JSON payload.
+Non-raising MCP tool that returns the live connection state, telemetry, safety-monitor state (`is_safe`), weather readings, and mount capabilities (`can_park`, `can_find_home`) from `/equipment/info`. This is a hardware-pure read: it never calls `/equipment/<device>/connect`, does not fetch the active profile, and returns failures in `error` rather than raising.
 
 #### 2. Signature, Decorators & Inputs
 ```python
 @mcp.tool()
 async def get_site_equipment_status() -> ObservatoryEquipment:
 ```
-- **Decorators:** `@mcp.tool()` (`line 170`).
+- **Decorators:** `@mcp.tool()` (source offset approximate).
 - **Inputs:** None.
 
 #### 3. Outputs & Return Semantics
-- **Returns:** `ObservatoryEquipment` — Validated Pydantic model containing live state for `mount`, `camera`, `focuser`, `guider`, `safety_monitor`, `weather`, `dome`, `filter_wheel`, `flat_device`, `rotator`, and `switch`.
+- **Returns:** `ObservatoryEquipment` — Validated Pydantic model containing live state for `mount`, `camera`, `focuser`, `guider`, `safety_monitor`, `weather`, `dome`, `filter_wheel`, `flat_device`, `rotator`, and `switch`, followed by `error` and `warnings`. Every reported device carries a real `connected: true|false`.
+- **Successful-read presence semantics:** A `None` slot means N.I.N.A. did not report that device (not configured / absent), unless `warnings` names it—in that case its reported section could not be modelled and its state is unknown, never absent or safe. Non-empty unnamed disconnected sections remain device models with `connected=False`.
+- **Read failure semantics:** If `error` is non-null, `/equipment/info` failed, every device slot is `None`, and connectivity/safety are unknown and must not be assumed safe. A per-device model warning does not mean the whole read failed.
 
 #### 4. Step-by-Step Internal Logic
-1. **Line 173:** Awaits `profile = await get_site_profile()`.
-2. **Line 174:** Awaits `equipment = await _get_site_equipment_status(profile)`.
-3. **Line 175:** Logs the pretty-printed JSON model via `client.log_payload("Equipment:", equipment.model_dump_json(indent=2))`.
-4. **Line 176:** Returns `cast(ObservatoryEquipment, equipment)`.
+1. Awaits `_get_site_equipment_status()` with no profile argument.
+2. Logs the serialized equipment model via `client.log_payload("Equipment:", ...)`.
+3. Returns the aggregate; status read failures and per-device model failures are represented by `error` and `warnings`.
 
 #### 5. Side Effects & I/O
-- Performs 2–3 HTTP GET requests in steady state (`/profile/show?active=true`, optional `/profile/horizon` via `get_site_profile()`, and `/equipment/info` via `_get_site_equipment_status()`), plus `/equipment/<device>/connect` for any configured-but-disconnected devices.
-- Writes both `"Profile:"` and `"Equipment:"` JSON snapshots to `NINA_PLANNER_LOG` via `client.log_payload`.
+- Performs one HTTP GET to `/equipment/info`; it makes no profile request and no `/connect` request.
+- Writes the `"Equipment:"` JSON snapshot to `NINA_PLANNER_LOG` via `client.log_payload`.
 
 #### 6. Error Handling & Edge Cases
-- Propagates `RuntimeError("Equipment connecting: ...")` if any configured device had to be connected (`lines 137-141`).
-- Propagates HTTP/network `RuntimeError` or `httpx.HTTPError` if N.I.N.A.'s REST API is down.
+- Never raises for an `/equipment/info` read failure: returns `error` with all device slots `None`.
+- A malformed device section only drops that slot and appends a warning naming the device.
 
 #### 7. Complexity & Risk Notes
-- Makes at least two REST API round-trips; for a cheap liveness-only check that never touches ASCOM drivers or raises on a down N.I.N.A., callers use `get_nina_status()` instead.
+- Equipment status is not a liveness poll. Use `get_nina_status()` for REST API liveness; use this tool only for equipment and safety state.
 
 ---
 
-### 2.5 `get_site_profile` (`nina_planner/tools/equipment.py:179-289`)
+### 2.5 `connect_equipment` (`tools.equipment.connect_equipment`)
+
+#### 1. Purpose & Architectural Role
+Explicit mutating counterpart to `get_site_equipment_status`. It connects reported, present-but-disconnected devices from `/equipment/info` concurrently, returns structured per-device results rather than raising for individual failures, and does not unpark, open the enclosure, expose, or start imaging. It is safe with the enclosure closed.
+
+#### 2. Signature, Decorators & Inputs
+```python
+@mcp.tool()
+async def connect_equipment() -> ConnectEquipmentResult:
+```
+- **Inputs:** None.
+
+#### 3. Outputs & Return Semantics
+- **Results:** `results` contains one per-device record for each reported, non-empty section. Per-device fields are exactly `device`, `path`, `attempted`, `success`, `connected`, `error`, `note`.
+- **Aggregate summary fields (exact):** `attempted`, `succeeded`, `failed`, `already_connected`, `not_reported`, `all_connected`, `error`, `warnings`.
+- Already-connected devices are not attempted; missing/empty sections are listed in `not_reported`. Candidate selection and post-refresh verification use the same fail-closed `Connected` parsing: true only for boolean `true`, numeric `1`/`1.0`, or trimmed case-insensitive strings `true`/`1`/`yes`/`on`; all else is false. Candidate connect requests run concurrently with a 90 s per-device budget, so wall-clock duration is approximately the slowest candidate rather than the sum.
+- `all_connected` is true iff every reported device ends with `connected is True` (vacuously true if none are reported). A successful connect call is verified with one post-batch `/equipment/info` refresh. A failed refresh yields `connected=None`, with success following the connect call result and the outcome marked unverified; an OK connect whose refreshed state is still disconnected is a failure result.
+- Initial `/equipment/info` failure is represented by top-level `error`, no results or attempts, and `all_connected=False`.
+
+#### 4. Side Effects & I/O
+- Reads `/equipment/info`, issues concurrent `/equipment/<device>/connect` requests for eligible candidates, and makes one best-effort `/equipment/info` refresh when at least one device was attempted.
+- Connection is the only hardware side effect. No unpark, enclosure opening, exposure, or imaging start is performed.
+
+#### 5. Operational Contract
+After `connect_equipment()`, call `get_site_equipment_status()` for the current equipment and safety state. Sky-dependent work still requires `is_safe == true` and acceptable live weather.
+
+---
+
+### 2.6 `get_site_profile` (`tools.equipment.get_site_profile`)
 
 #### 1. Purpose & Architectural Role
 Read-only MCP tool (and internal helper) that fetches N.I.N.A.'s active profile (`/profile/show?active=true`) and custom horizon (`fetch_horizon`), normalizes ASCOM numeric sentinels (`ascom_float`, `ascom_int`), validates filter-wheel slot positions, determines which equipment categories are configured (`_exists`), and returns a structured `ObservatoryProfile` Pydantic model, including the raw dark/bias/flat file-pattern strings.
@@ -301,7 +323,7 @@ async def get_site_profile() -> ObservatoryProfile:
 
 ---
 
-### 2.6 `get_events` (`nina_planner/tools/equipment.py:292-298`)
+### 2.7 `get_events` (`tools.equipment.get_events`)
 
 #### 1. Purpose & Architectural Role
 Read-only MCP tool that retrieves recent timestamped observatory events (`SEQUENCE-*`, `IMAGE-SAVE`, `AUTOFOCUS-*`, `ERROR-*`, safety/equipment events) from N.I.N.A.'s `/event-history` endpoint over the last `since` seconds. Used by the controller agent on wake notifications (`[get_events(since=N) · M routine events waiting]`) to reconstruct activity across quiet windows.
@@ -337,7 +359,7 @@ async def get_events(since: int = 300) -> Any:
 
 ---
 
-### 2.7 `get_logs` (`nina_planner/tools/equipment.py:301-310`)
+### 2.8 `get_logs` (`tools.equipment.get_logs`)
 
 #### 1. Purpose & Architectural Role
 Read-only MCP tool that retrieves up to 1,000 recent N.I.N.A. application log entries from `/application/logs?lineCount=1000`, filters them to the last `since` seconds in host-local ISO-8601 time via `_convert_to_met`, and strips noisy C# source-location keys (`"line"`, `"member"`, `"source"`) before returning.

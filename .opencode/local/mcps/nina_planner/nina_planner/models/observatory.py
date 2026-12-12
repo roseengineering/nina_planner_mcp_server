@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .camera import CameraDevice
 from .dome import DomeDevice
@@ -20,9 +20,12 @@ from .weather import Weather
 class ObservatoryEquipment(BaseModel):
     """The rig's devices as returned by ``GET /equipment/info``.
 
-    Every device is ``None`` when the profile does not include it (or it is
-    not connected), so capability guards read ``equipment.mount is None``
-    rather than checking connection state twice.
+    A missing or empty section is ``None``; a reported device is modelled even
+    when disconnected, with ``connected=False``. A ``None`` slot normally means
+    N.I.N.A. did not report that device. When a ``warnings`` entry names the
+    device, its reported section could not be modelled and its state is unknown;
+    do not read that ``None`` as absent. If ``error`` is set, every device slot
+    is ``None`` and connectivity is unknown and unsafe to assume.
     """
 
     mount: MountDevice | None = None
@@ -36,3 +39,5 @@ class ObservatoryEquipment(BaseModel):
     weather: Weather | None = None
     safety_monitor: SafetyMonitorDevice | None = None
     switch: Switch | None = None
+    error: str | None = None
+    warnings: list[str] = Field(default_factory=list)

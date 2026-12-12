@@ -12,7 +12,7 @@ The MCP bootstrap layer is split across four small modules totaling **95 lines**
 |---|---:|---|
 | `.opencode/local/mcps/nina_planner/nina_planner/__init__.py` | 1 | Package marker and docstring (`"""MCP server package for planning and running N.I.N.A. observatory sessions."""`). |
 | `.opencode/local/mcps/nina_planner/nina_planner/app.py` | 21 | Instantiates the singleton `mcp = FastMCP(name="nina-planner", instructions=...)` carrying the system-wide safety, park/home, lifecycle, and `PROGRESS.md` contract sent to every MCP client during handshake. |
-| `.opencode/local/mcps/nina_planner/nina_planner/server.py` | 61 | Imports `mcp` from `.app` and imports all 22 `@mcp.tool()` functions from `.tools.{equipment,lifecycle,plans,sequence,sky}`, binding them to `mcp` and re-exporting them in `__all__`. Also supports direct execution (`python -m nina_planner.server`). |
+| `.opencode/local/mcps/nina_planner/nina_planner/server.py` | approximate | Imports `mcp` from `.app` and imports all 23 `@mcp.tool()` functions from `.tools.{equipment,lifecycle,plans,sequence,sky}`, binding them to `mcp` and re-exporting 24 symbols (23 tools plus `mcp`) in `__all__`. Also supports direct execution (`python -m nina_planner.server`). |
 | `.opencode/local/mcps/nina_planner/nina_planner/__main__.py` | 12 | Package execution entrypoint (`python -m nina_planner` and the `nina-planner` console script in `pyproject.toml:59`). Imports `mcp` from `.server` and invokes `mcp.run()`. |
 
 ### Bootstrap & Registration Sequence
@@ -31,10 +31,10 @@ sequenceDiagram
     Server->>App: `from .app import mcp` (line 3)
     App->>App: Instantiate `FastMCP(name="nina-planner", instructions=...)` (lines 10-21)
     App-->>Server: Return `mcp` singleton
-    Server->>Tools: Import 22 tool functions across 5 modules (lines 4-31)
+    Server->>Tools: Import 23 tool functions across 5 modules (source line range approximate)
     Tools->>App: `from ..app import mcp` & execute `@mcp.tool()` decorators
     Tools-->>Server: Return registered async tool callables
-    Server-->>Main: Export `mcp` with all 22 tools registered
+    Server-->>Main: Export `mcp` with all 23 tools registered (24 symbols in `__all__`)
     Main->>Main: Call `main()` -> `mcp.run()` (lines 6-8)
     Main<<->>Host: Serve MCP JSON-RPC 2.0 over stdio until EOF
 ```
@@ -73,7 +73,7 @@ None (`__init__.py` intentionally avoids importing `server` or `app` so standalo
   > The instructions text is the safety/lifecycle contract every agent session is handed: what `is_safe` gates, when park vs. find-home runs, and how progress is tracked. Editing it changes what every connected client is told.
 - **Architectural Layer:** Core Application Singleton & Client Protocol Contract
 - **Inbound Callers:**
-  - `nina_planner/server.py:3` (`from .app import mcp`)
+  - `nina_planner/server.py` (`from .app import mcp`; source line references approximate)
   - `nina_planner/tools/equipment.py:9` (`from ..app import mcp`)
   - `nina_planner/tools/lifecycle.py:10` (`from ..app import mcp`)
   - `nina_planner/tools/plans.py:14` (`from ..app import mcp`)
@@ -99,7 +99,7 @@ None (`__init__.py` intentionally avoids importing `server` or `app` so standalo
 | **1 (`line 12`)** | High-Level Sequence Orchestration | Tools inspect equipment, read observatory setup, write observation plans, and load/start N.I.N.A. sequences built from those plans; individual leaf commands inside sequences are N.I.N.A.'s own. |
 | **2 (`line 14`)** | Enclosure Safety (`is_safe`) & Dark/Bias Exemption | `safety_monitor.is_safe` indicates whether the roof/dome enclosure is open and safe to unpark and expose. While `is_safe=False`, the scope must remain parked and sky-dependent acquisition (`light`, `dawn`/`dusk` sky `flat`) is gated. Weather conditions are reported separately by the weather device. `dark` and `bias` steps are **not** sky-dependent and are exempt: they may be loaded and started with the enclosure closed because the step parks the mount first, never unparks, and cuts light at the camera (`Dark` filter slot, cover, or shutter). |
 | **3 (`line 16`)** | Park vs. Find Home Semantics | `Park Scope` is the only closing maneuver: sequences emit it whenever `can_park=True`, and a mount with `can_park=False` (or no mount) is rejected at load time. `Find Home` (`can_find_home=True`) is never a park fallback; it is emitted once per `light` step ahead of `set_tracking` as a ~30-second physical reference sensor calibration to restore sync after power loss, bump, or driver restart. |
-| **4 (`line 18`)** | N.I.N.A. Process Lifecycle | `start_nina()` launches N.I.N.A. into the active interactive desktop session; `stop_nina()` terminates N.I.N.A. immediately. Calling `start_nina` when already running raises an error requiring `stop_nina` first. `get_nina_status()` probes REST-API liveness (`running`), local host lifecycle capability (`lifecycle_control_available`), and a one-line summary without ever raising on a down N.I.N.A. When `lifecycle_control_available=False` (remote MCP server), `start_nina`/`stop_nina` cannot operate on N.I.N.A. |
+| **4 (`line 18`)** | N.I.N.A. Process Lifecycle | `start_nina()` launches N.I.N.A. into the active interactive desktop session; `stop_nina()` terminates N.I.N.A. immediately. Calling `start_nina` when already running raises an error requiring `stop_nina` first. `get_nina_status()` probes REST-API liveness (`running`), local host lifecycle capability (`lifecycle_control_available`), and a one-line summary without ever raising on a down N.I.N.A. When `lifecycle_control_available=False` (remote MCP server), `start_nina`/`stop_nina` cannot operate on N.I.N.A. Operational order: if down, start N.I.N.A.; use `get_nina_status()` for REST liveness; then `connect_equipment()`; then `get_site_equipment_status()` for current equipment/safety state. |
 | **5 (`line 20`)** | Shared Progress Log (`PROGRESS.md`) | Maintain `PROGRESS.md` in the project directory. Read it on session start to restore context; append short ISO-8601 timestamped entries after significant actions (status checks, plan writes, sequence loads/starts/stops, errors, interventions) so history is shared across active and automated worker sessions. |
 
 > **Linting Note (`pyproject.toml:100`):** `"nina_planner/app.py" = ["E501"]` suppresses Ruff line-length warnings so the multi-paragraph `instructions` literal remains unbroken and readable.
@@ -126,24 +126,25 @@ None.
 - **Outbound Imports:**
   - **Stdlib:** None.
   - **Third-Party:** None.
-  - **Internal (`lines 3-31`):**
-    - `from .app import mcp` (`line 3`)
-    - `from .tools.equipment import get_events, get_logs, get_site_equipment_status, get_site_profile` (`lines 4-9`)
+   - **Internal (server import line ranges are approximate during the concurrent source update; symbols are authoritative):**
+     - `from .app import mcp`
+     - `from .tools.equipment import connect_equipment, get_events, get_logs, get_site_equipment_status, get_site_profile`
     - `from .tools.lifecycle import get_nina_status, start_nina, stop_nina` (`line 10`)
     - `from .tools.plans import audit_plans, get_frame_stats, get_nina_settings, get_plan_progress, list_plans, write_plan_file` (`lines 11-18`)
     - `from .tools.sequence import get_sequence_state, load_sequence, start_sequence, stop_sequence` (`lines 19-24`)
     - `from .tools.sky import best_targets, moon_times, resolve_target, sun_times, target_altitudes` (`lines 25-31`)
 - **Module-Level Constants:**
-  - `__all__: list[str]` (`lines 33-57`): Alphabetically sorted list of 23 exported symbols (all 22 MCP tool functions plus `"mcp"`).
+  - `__all__: list[str]` (source line range approximate): Alphabetically sorted list of 24 exported symbols (all 23 MCP tool functions plus `"mcp"`).
 - **Environment Variables Read at Import Time:** Transitive via `.tools.*` -> `.config` (`NINA_ENDPOINT`, `NINA_PLANNER_LOG`).
 - **Global Caches / Singletons:** Re-exports `mcp` from `.app` after all `@mcp.tool()` decorators in `.tools.*` have mutated `mcp`'s internal tool registry.
 
-### Exported Symbol Map (`__all__` at `nina_planner/server.py:33-57`)
+### Exported Symbol Map (`__all__` in `nina_planner/server.py`; line references approximate)
 
 | Exported Symbol | Source Module | Import Line in `server.py` | `__all__` Line | Kind |
 |---|---|---:|---:|---|
 | `audit_plans` | `.tools.plans` | `12` | `34` | `@mcp.tool()` async fn |
 | `best_targets` | `.tools.sky` | `26` | `35` | `@mcp.tool()` async fn |
+| `connect_equipment` | `.tools.equipment` | approximate | approximate | `@mcp.tool()` async fn |
 | `get_events` | `.tools.equipment` | `5` | `36` | `@mcp.tool()` async fn |
 | `get_frame_stats` | `.tools.plans` | `13` | `37` | `@mcp.tool()` async fn |
 | `get_logs` | `.tools.equipment` | `6` | `38` | `@mcp.tool()` async fn |
@@ -166,7 +167,7 @@ None.
 | `target_altitudes` | `.tools.sky` | `30` | `55` | `@mcp.tool()` async fn |
 | `write_plan_file` | `.tools.plans` | `17` | `56` | `@mcp.tool()` async fn |
 
-### Script Execution Guard (`nina_planner/server.py:60-61`)
+### Script Execution Guard (`nina_planner/server.py` `__main__` guard; source line references approximate)
 ```python
 if __name__ == "__main__":
     mcp.run()
@@ -178,7 +179,7 @@ if __name__ == "__main__":
 None.
 
 ### Function & Method Reference
-None defined directly in `server.py` (all 22 imported tool functions are documented in [`.opencode/local/mcps/nina_planner/docs/03-modules/tools/`](../tools/README.md)).
+None defined directly in `server.py` (all 23 imported tool functions are documented in [`.opencode/local/mcps/nina_planner/docs/03-modules/tools/`](../tools/README.md)).
 
 ---
 
@@ -223,7 +224,7 @@ None.
    - Returns `None` after `mcp.run()` exits cleanly when the stdio transport disconnects.
 
 4. **Step-by-Step Internal Logic**
-   1. **Line 3 (module import):** Imports `mcp` from `.server`, which triggers import of `nina_planner.app` and all five tool modules (`equipment`, `lifecycle`, `plans`, `sequence`, `sky`), registering all 22 tools on `mcp`.
+    1. **Module import:** Imports `mcp` from `.server`, which triggers import of `nina_planner.app` and all five tool modules (`equipment`, `lifecycle`, `plans`, `sequence`, `sky`), registering all 23 tools on `mcp`.
    2. **Line 8:** Calls `mcp.run()` with no arguments, starting the FastMCP stdio JSON-RPC server loop.
    3. **Lines 11-12 (`__main__` guard):** When `__name__ == "__main__"`, invokes `main()`.
 

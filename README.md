@@ -35,7 +35,8 @@ Live hardware, weather, and enclosure monitor.
 
 | Tool | Purpose |
 |---|---|
-| `get_site_equipment_status()` | Live connection, state, measurements, and capabilities of all equipment, plus weather and safety-monitor status. ⚠️ **Not read-only** — it auto-connects devices (see [details](#get_site_equipment_status)). |
+| `get_site_equipment_status()` | Non-raising, hardware-pure read of `/equipment/info`: live connection, state, measurements, capabilities, weather, and safety-monitor status. A successful read's `None` slot means N.I.N.A. did not report that device unless `warnings` names it, in which case the reported section could not be modelled and its state is unknown, never absent or safe; a non-null `error` means every slot is `None` and connectivity/safety are unknown and unsafe. See [details](#get_site_equipment_status). |
+| `connect_equipment()` | Explicit hardware connection step. Concurrently connects reported disconnected devices with a 90 s per-device budget (wall clock ≈ the slowest device), returning per-device outcomes. Safe with the enclosure closed; it does not unpark, open, expose, or start imaging. |
 | `get_site_profile()` | Active NINA profile and static configuration: site, optics, camera geometry, filters, plate solvers, image-save path, optional raw N.I.N.A. dark/bias/flat file-pattern strings, and the custom horizon (`horizon`: `file_path`, `is_custom`, sorted `[azimuth, altitude]` points; `is_custom: false` = flat 0°). Read-only. |
 
 ### 🌌 Sky & Ephemeris
@@ -87,9 +88,19 @@ Live HFR/star-count metrics during acquisition.
 
 Returns the current connection, operating state, measurements, and capabilities of active observatory equipment (mount, camera, focuser, guider, filter wheel, rotator, dome, switches), including weather and safety-monitor status (whether the enclosure is open and it is safe to unpark), and mount capabilities (`can_park`, the only way a sequence can park the scope — and `can_find_home`, which gates the `Find home` calibration emitted ahead of `set_tracking` in a lights step: a ~30 s sensor re-sync after the mount loses sync, never a park fallback). Use for live operational and safety checks.
 
+`get_site_equipment_status` is a non-raising, hardware-pure read of `/equipment/info`. It never calls `/equipment/<device>/connect`. Every reported device carries `connected: true|false`; on a successful read, a `None` slot means N.I.N.A. did not report that device (not configured / absent), unless `warnings` names it—in that case the section was reported but could not be modelled, so its state is unknown, never absent or safe. If `error` is non-null, the read failed, every slot is `None`, and connectivity/safety are unknown and must not be assumed safe.
+
 > 🅿️ **Park is the only closing maneuver (Seestar firmware, 2026-11):** `Park Scope` sends the mount to its parking position — that is the closing maneuver. `Find home` is **never a fallback for park**: homing is a calibration — the mount drives its axes to a known physical reference point (the home position) and re-syncs its sensors, ~30 s — so it restores a trustworthy position readout after a sync loss (power outage, bump, driver restart), but it is not a way to close up for the night. A mount reporting `can_park=false` is rejected at load time (`cannot park`) rather than homed. Home is emitted in exactly one place: once per lights step, ahead of `set_tracking(0)`, when `can_find_home=true` — calibration before the slew/center, not a closing maneuver. **Capabilities are baked into a sequence when it is loaded**: after anything that changes `can_park` (firmware update, driver swap), re-run `load_sequence` — a sequence loaded earlier keeps the instructions it was built with.
 
-> ⚠️ **Side effect:** unlike the other telemetry tools, this call is **not read-only**. It connects any device that is present but disconnected. If any device is mid-connect the call errors; retry after a few seconds.
+### `connect_equipment`
+
+This is the explicit mutating counterpart to `get_site_equipment_status`. It reads `/equipment/info`, then concurrently connects every reported, present-but-disconnected device. Each device has a 90 s budget, so wall-clock duration is approximately the slowest device rather than the sum. Per-device failures are returned as results instead of raised. Connecting hardware does **not** unpark, open the enclosure, expose, or start imaging, so it is safe with the roof closed.
+
+- **Results:** `results` contains one per-device record per reported, non-empty section. Its fields are exactly `device`, `path`, `attempted`, `success`, `connected`, `error`, `note`.
+- **Aggregate summary fields:** `attempted`, `succeeded`, `failed`, `already_connected`, `not_reported`, `all_connected`, `error`, `warnings`.
+- After connecting, call `get_site_equipment_status()` for the current equipment and safety state.
+
+**Operational order:** if N.I.N.A. is down, call `start_nina()`; use `get_nina_status()` (not equipment status) to verify REST API liveness; then call `connect_equipment()` and `get_site_equipment_status()`. Start or resume sky-dependent work only when `is_safe == true` and live weather is acceptable. A reported-but-disconnected mount is rejected with `Mount is reported but disconnected — run connect_equipment first.`; call `connect_equipment()` and retry.
 
 ### `get_site_profile`
 

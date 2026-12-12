@@ -7,6 +7,8 @@ description: Read the 7-day hourly forecast for the observatory site from clearo
 
 Forward-looking weather for the site — what the sky will do over the next seven days. This is the one thing N.I.N.A. cannot tell you: the live weather device reports **only now** (`get_site_equipment_status().weather.cloud_cover_pct`), so a forecast is what lets you decide *whether tonight is worth starting* rather than *whether to abort*.
 
+`get_site_equipment_status` is a hardware-pure read of `/equipment/info`; it never connects equipment. If its `error` is non-null, the status read failed and every slot is `None`, so live weather and `is_safe` are unknown—never infer safety from missing data; a warning naming `WeatherData` or `SafetyMonitor` likewise means that reported section is unknown, never absent or safe. The forecast remains advisory only and never gates acquisition.
+
 ⚠️ **Advisory only.** `is_safe` from the safety monitor is the sole gate on starting or resuming sky-dependent work. A forecast never overrides it, never unparks, and never justifies resuming a sequence — a forecast can be wrong, an enclosure sensor is not.
 
 ## Running it

@@ -1139,70 +1139,58 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(kept["B"].focus_offset)
         self.assertEqual(kept["L"].focus_offset, 0)
 
-    async def test_get_site_equipment_status_returns_empty_when_all_false(self):
-        """A profile with every capability false yields empty equipment."""
+    async def test_get_site_equipment_status_returns_empty_when_no_devices_reported(
+        self,
+    ):
+        """A successful empty equipment response yields empty device slots."""
         from nina_planner.tools.equipment import (
             _get_site_equipment_status as _get_site_equipment_status,
         )
 
-        profile = self._minimal_profile()
         with patch("nina_planner.client.api_get", AsyncMock(return_value={})):
-            equipment = await _get_site_equipment_status(profile)
+            equipment = await _get_site_equipment_status()
         self.assertIsInstance(equipment, ObservatoryEquipment)
         self.assertIsNone(equipment.mount)
         self.assertIsNone(equipment.camera)
 
-    async def test_get_site_equipment_status_unnamed_unconnected_device_is_none(self):
-        # A device section that reports neither a connection nor a name
-        # (NINA writing a stub entry for hardware it does not see) is not a
-        # device: it must not be turned into a MountDevice with empty fields.
-        """A stub device section with no name and no connection is not a device."""
+    async def test_get_site_equipment_status_unnamed_unconnected_device_is_model(
+        self,
+    ):
+        """A non-empty unnamed disconnected section remains visible."""
         from nina_planner.tools.equipment import (
             _get_site_equipment_status as _get_site_equipment_status,
         )
 
-        profile = self._minimal_profile()
         raw = {"Mount": {"Connected": False, "Description": "no name reported"}}
         with patch("nina_planner.client.api_get", AsyncMock(return_value=raw)):
-            equipment = await _get_site_equipment_status(profile)
-        self.assertIsNone(equipment.mount)
+            equipment = await _get_site_equipment_status()
+        self.assertIsNotNone(equipment.mount)
+        self.assertFalse(equipment.mount.connected)
+        self.assertEqual(equipment.mount.name, "")
 
-    async def test_get_site_equipment_status_connects_missing_devices(self):
-        """Connecting a configured-but-disconnected mount raises naming it."""
-        from nina_planner.tools.equipment import (
-            _get_site_equipment_status as _get_site_equipment_status,
-        )
+    async def test_get_site_equipment_status_disconnected_mount_does_not_connect(
+        self,
+    ):
+        """A reported disconnected mount is returned without a connect call."""
+        from nina_planner.tools.equipment import get_site_equipment_status
 
-        profile = self._minimal_profile()
-        # Set has_mount=True but Connected=False → should call connect.
-        profile_connected = profile.model_copy(
-            update={
-                "equipment": EquipmentConfig(
-                    has_mount=True,
-                    has_camera=False,
-                    has_focuser=False,
-                    has_filter_wheel=False,
-                    has_guider=False,
-                    has_rotator=False,
-                    has_dome=False,
-                    has_weather=False,
-                    has_safety_monitor=False,
-                    has_switch=False,
-                    has_flat_device=False,
-                )
-            }
-        )
         raw = {"Mount": {"Connected": False, "Name": "TestMount"}}
+        requested_paths: list[str] = []
 
         async def fake(path, **kwargs):
-            if "connect" in path:
-                return {}
+            requested_paths.append(path)
             return raw
 
-        with patch("nina_planner.client.api_get", side_effect=fake):
-            with self.assertRaises(RuntimeError) as ctx:
-                await _get_site_equipment_status(profile_connected)
-        self.assertIn("Mount", str(ctx.exception))
+        with (
+            patch("nina_planner.client.api_get", side_effect=fake),
+            patch("nina_planner.client.log_payload"),
+        ):
+            equipment = await get_site_equipment_status()
+        self.assertIsNotNone(equipment.mount)
+        self.assertFalse(equipment.mount.connected)
+        self.assertEqual(equipment.mount.name, "TestMount")
+        self.assertTrue(requested_paths)
+        self.assertFalse(any(path.endswith("/connect") for path in requested_paths))
 
     async def test_get_site_equipment_status_connected_device(self):
         """A connected mount is reported with its name and connection state."""
@@ -1210,100 +1198,379 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
             _get_site_equipment_status as _get_site_equipment_status,
         )
 
-        profile = self._minimal_profile().model_copy(
-            update={
-                "equipment": EquipmentConfig(
-                    has_mount=True,
-                    has_camera=False,
-                    has_focuser=False,
-                    has_filter_wheel=False,
-                    has_guider=False,
-                    has_rotator=False,
-                    has_dome=False,
-                    has_weather=False,
-                    has_safety_monitor=False,
-                    has_switch=False,
-                    has_flat_device=False,
-                )
-            }
-        )
         raw = {"Mount": {"Connected": True, "Name": "TestMount"}}
 
         with patch("nina_planner.client.api_get", AsyncMock(return_value=raw)):
-            equipment = await _get_site_equipment_status(profile)
+            equipment = await _get_site_equipment_status()
         self.assertIsNotNone(equipment.mount)
         self.assertEqual(equipment.mount.name, "TestMount")
         self.assertTrue(equipment.mount.connected)
 
-    async def test_get_site_equipment_status_connects_direct_guider(self):
-        """A Direct_Guider rig attempts the guider connect, then fails loudly."""
+    async def test_get_site_equipment_status_returns_disconnected_direct_guider(
+        self,
+    ):
+        """An unnamed disconnected guider remains visible without connecting."""
         from nina_planner.tools.equipment import (
             _get_site_equipment_status as _get_site_equipment_status,
         )
 
-        profile = self._minimal_profile().model_copy(
-            update={
-                "guider_name": "Direct_Guider",
-                "equipment": EquipmentConfig(
-                    has_mount=False,
-                    has_camera=False,
-                    has_focuser=False,
-                    has_filter_wheel=False,
-                    has_guider=True,
-                    has_rotator=False,
-                    has_dome=False,
-                    has_weather=False,
-                    has_safety_monitor=False,
-                    has_switch=False,
-                    has_flat_device=False,
-                ),
-            }
-        )
         raw = {"Guider": {"Connected": False}}
-
-        connect_called = False
+        requested_paths: list[str] = []
 
         async def fake(path, **kwargs):
-            nonlocal connect_called
-            if "connect" in path:
-                connect_called = True
-                return {}
+            requested_paths.append(path)
             return raw
 
         with patch("nina_planner.client.api_get", side_effect=fake):
-            with self.assertRaises(RuntimeError) as ctx:
-                await _get_site_equipment_status(profile)
-        self.assertTrue(connect_called)
-        self.assertIn("Guider", str(ctx.exception))
+            equipment = await _get_site_equipment_status()
+        self.assertIsNotNone(equipment.guider)
+        self.assertFalse(equipment.guider.connected)
+        self.assertEqual(equipment.guider.name, "")
+        self.assertTrue(requested_paths)
+        self.assertFalse(any(path.endswith("/connect") for path in requested_paths))
 
-    async def test_get_site_equipment_status_connects_devices_at_once(self):
-        """Pending connects overlap, and the result reflects the new state.
+    async def test_get_site_equipment_status_returns_real_connected_booleans(self):
+        """All eleven reported device models expose a real bool connection."""
+        from nina_planner.tools.equipment import _get_site_equipment_status
 
-        Serialised connects would multiply the slowest device by the size of
-        the rig (a Seestar mount alone can take ~60 s), so the tool gathers
-        them — proven here by having each connect wait for the other to start.
-        """
+        raw = {
+            "Mount": {"Connected": True, "Name": "mount"},
+            "Camera": {"Connected": True, "Name": "camera"},
+            "Focuser": {"Connected": True, "Name": "focuser"},
+            "Guider": {"Connected": True, "Name": "guider"},
+            "SafetyMonitor": {"Connected": True, "Name": "safety"},
+            "WeatherData": {"Connected": True, "Name": "weather"},
+            "Dome": {"Connected": True, "Name": "dome"},
+            "FilterWheel": {"Connected": True, "Name": "filter wheel"},
+            "FlatDevice": {"Connected": True, "Name": "flat device"},
+            "Rotator": {"Connected": True, "Name": "rotator"},
+            "Switch": {"Connected": True, "Name": "switch"},
+        }
+        with patch("nina_planner.client.api_get", AsyncMock(return_value=raw)):
+            equipment = await _get_site_equipment_status()
+        models = [
+            equipment.mount,
+            equipment.camera,
+            equipment.focuser,
+            equipment.guider,
+            equipment.safety_monitor,
+            equipment.weather,
+            equipment.dome,
+            equipment.filter_wheel,
+            equipment.flat_device,
+            equipment.rotator,
+            equipment.switch,
+        ]
+        self.assertEqual(len(models), 11)
+        self.assertTrue(all(model is not None for model in models))
+        for model in models:
+            self.assertIs(type(model.connected), bool)
+            self.assertTrue(model.connected)
+
+    async def test_get_site_equipment_status_read_failure_returns_unknown_state(self):
+        """An equipment read failure is data, with all device slots unknown."""
+        from nina_planner.tools.equipment import _get_site_equipment_status
+
+        with patch(
+            "nina_planner.client.api_get",
+            AsyncMock(side_effect=RuntimeError("equipment endpoint unavailable")),
+        ):
+            equipment = await _get_site_equipment_status()
+        self.assertIn("equipment endpoint unavailable", equipment.error)
+        for slot in (
+            "mount",
+            "camera",
+            "focuser",
+            "guider",
+            "filter_wheel",
+            "flat_device",
+            "rotator",
+            "dome",
+            "weather",
+            "safety_monitor",
+            "switch",
+        ):
+            self.assertIsNone(getattr(equipment, slot))
+
+    async def test_equipment_tools_reject_non_object_payload(self):
+        """A non-object equipment payload is a read error, not an empty rig."""
         from nina_planner.tools.equipment import (
-            _get_site_equipment_status as _get_site_equipment_status,
+            connect_equipment,
+            get_site_equipment_status,
         )
 
-        profile = self._minimal_profile().model_copy(
-            update={
-                "equipment": EquipmentConfig(
-                    has_mount=True,
-                    has_camera=True,
-                    has_focuser=False,
-                    has_filter_wheel=False,
-                    has_guider=False,
-                    has_rotator=False,
-                    has_dome=False,
-                    has_weather=False,
-                    has_safety_monitor=False,
-                    has_switch=False,
-                    has_flat_device=False,
-                )
-            }
+        requested_paths: list[str] = []
+
+        async def fake(path, **kwargs):
+            requested_paths.append(path)
+            return []
+
+        with (
+            patch("nina_planner.client.api_get", side_effect=fake),
+            patch("nina_planner.client.log_payload"),
+        ):
+            equipment = await get_site_equipment_status()
+            result = await connect_equipment()
+
+        self.assertTrue(equipment.error)
+        for slot in (
+            "mount",
+            "camera",
+            "focuser",
+            "guider",
+            "filter_wheel",
+            "flat_device",
+            "rotator",
+            "dome",
+            "weather",
+            "safety_monitor",
+            "switch",
+        ):
+            self.assertIsNone(getattr(equipment, slot))
+        self.assertTrue(result.error)
+        self.assertEqual(result.attempted, [])
+        self.assertEqual(result.results, [])
+        self.assertFalse(any(path.endswith("/connect") for path in requested_paths))
+
+    async def test_connected_values_are_coerced_fail_closed_for_status_and_connect(
+        self,
+    ):
+        """Only explicit true-like values count as connected or skip connect."""
+        from nina_planner.tools.equipment import (
+            connect_equipment,
+            get_site_equipment_status,
         )
+
+        cases = (
+            ("false", False, True),
+            ("maybe", False, True),
+            (1, True, False),
+            ("true", True, False),
+        )
+        for connected_value, expected_connected, should_attempt in cases:
+            with self.subTest(connected=connected_value):
+                raw = {
+                    "Mount": {
+                        "Connected": connected_value,
+                        "Name": "TestMount",
+                        "CanPark": True,
+                    }
+                }
+                async with asyncio.timeout(2):
+                    with patch(
+                        "nina_planner.client.api_get", AsyncMock(return_value=raw)
+                    ):
+                        status = await get_site_equipment_status()
+                self.assertIs(type(status.mount.connected), bool)
+                self.assertIs(status.mount.connected, expected_connected)
+
+                connect_paths: list[str] = []
+
+                async def fake(
+                    path, *, _raw=raw, _connect_paths=connect_paths, **kwargs
+                ):
+                    if path.endswith("/connect"):
+                        _connect_paths.append(path)
+                        return {}
+                    return _raw
+
+                with (
+                    patch("nina_planner.client.api_get", side_effect=fake),
+                    patch("nina_planner.client.log_payload"),
+                ):
+                    result = await connect_equipment()
+
+                self.assertIs(type(result.results[0].connected), bool)
+                self.assertEqual(bool(connect_paths), should_attempt)
+                if should_attempt:
+                    self.assertEqual(result.attempted, ["Mount"])
+                else:
+                    self.assertEqual(connect_paths, [])
+                    self.assertEqual(result.already_connected, ["Mount"])
+
+    async def test_numeric_connected_values_are_coerced_fail_closed(self):
+        """Only numeric one counts as connected; other numbers are candidates."""
+        from nina_planner.tools.equipment import (
+            connect_equipment,
+            get_site_equipment_status,
+        )
+
+        cases = (
+            (1, True, False),
+            (0, False, True),
+            (2, False, True),
+            (-1, False, True),
+            (0.1, False, True),
+            (float("inf"), False, True),
+            (float("nan"), False, True),
+        )
+        for connected_value, expected_connected, should_attempt in cases:
+            with self.subTest(connected=connected_value):
+                raw = {
+                    "Mount": {
+                        "Connected": connected_value,
+                        "Name": "TestMount",
+                    }
+                }
+                with patch("nina_planner.client.api_get", AsyncMock(return_value=raw)):
+                    status = await get_site_equipment_status()
+
+                self.assertIsNotNone(status.mount)
+                self.assertIs(type(status.mount.connected), bool)
+                self.assertIs(status.mount.connected, expected_connected)
+
+                connect_paths: list[str] = []
+
+                async def fake(
+                    path, *, _raw=raw, _connect_paths=connect_paths, **kwargs
+                ):
+                    if path.endswith("/connect"):
+                        _connect_paths.append(path)
+                        return {}
+                    return _raw
+
+                with (
+                    patch("nina_planner.client.api_get", side_effect=fake),
+                    patch("nina_planner.client.log_payload"),
+                ):
+                    result = await connect_equipment()
+
+                self.assertIs(type(result.results[0].connected), bool)
+                self.assertIs(result.results[0].connected, expected_connected)
+                self.assertEqual(bool(connect_paths), should_attempt)
+                if should_attempt:
+                    self.assertEqual(result.attempted, ["Mount"])
+                    self.assertNotIn("Mount", result.already_connected)
+                else:
+                    self.assertEqual(connect_paths, [])
+                    self.assertEqual(result.already_connected, ["Mount"])
+
+    async def test_numeric_string_connected_values_are_coerced(self):
+        """Numeric strings one and zero map to connected and disconnected."""
+        from nina_planner.tools.equipment import (
+            connect_equipment,
+            get_site_equipment_status,
+        )
+
+        cases = (("1", True, False), ("0", False, True))
+        for connected_value, expected_connected, should_attempt in cases:
+            with self.subTest(connected=connected_value):
+                raw = {
+                    "Mount": {
+                        "Connected": connected_value,
+                        "Name": "TestMount",
+                    }
+                }
+                with patch("nina_planner.client.api_get", AsyncMock(return_value=raw)):
+                    status = await get_site_equipment_status()
+
+                self.assertIsNotNone(status.mount)
+                self.assertIs(type(status.mount.connected), bool)
+                self.assertIs(status.mount.connected, expected_connected)
+
+                connect_paths: list[str] = []
+
+                async def fake(
+                    path, *, _raw=raw, _connect_paths=connect_paths, **kwargs
+                ):
+                    if path.endswith("/connect"):
+                        _connect_paths.append(path)
+                        return {}
+                    return _raw
+
+                with (
+                    patch("nina_planner.client.api_get", side_effect=fake),
+                    patch("nina_planner.client.log_payload"),
+                ):
+                    result = await connect_equipment()
+
+                self.assertIs(type(result.results[0].connected), bool)
+                self.assertIs(result.results[0].connected, expected_connected)
+                self.assertEqual(bool(connect_paths), should_attempt)
+                if should_attempt:
+                    self.assertEqual(result.attempted, ["Mount"])
+                else:
+                    self.assertEqual(connect_paths, [])
+                    self.assertEqual(result.already_connected, ["Mount"])
+
+    async def test_get_site_equipment_status_missing_or_null_connected_is_false(self):
+        """Missing and null Connected values both coerce to a real false bool."""
+        from nina_planner.tools.equipment import _get_site_equipment_status
+
+        for mount_data in (
+            {"Name": "missing Connected"},
+            {"Connected": None, "Name": "null Connected"},
+        ):
+            with self.subTest(mount_data=mount_data):
+                with patch(
+                    "nina_planner.client.api_get",
+                    AsyncMock(return_value={"Mount": mount_data}),
+                ):
+                    equipment = await _get_site_equipment_status()
+                self.assertIsNotNone(equipment.mount)
+                self.assertIs(type(equipment.mount.connected), bool)
+                self.assertFalse(equipment.mount.connected)
+
+    async def test_get_site_equipment_status_malformed_mount_warns_and_preserves_others(
+        self,
+    ):
+        """A malformed mount is dropped without losing valid reported devices."""
+        from nina_planner.tools.equipment import _get_site_equipment_status
+
+        raw = {
+            "Mount": {"Connected": True, "Coordinates": "not-a-dict"},
+            "Camera": {"Connected": True, "Name": "valid camera"},
+        }
+        with patch("nina_planner.client.api_get", AsyncMock(return_value=raw)):
+            equipment = await _get_site_equipment_status()
+        self.assertIsNone(equipment.mount)
+        self.assertIsNotNone(equipment.camera)
+        self.assertTrue(any("Mount" in warning for warning in equipment.warnings))
+
+    async def test_get_site_equipment_status_does_not_read_profile(self):
+        """The status tool reads only equipment info and never profile state."""
+        from nina_planner.tools.equipment import get_site_equipment_status
+
+        requested_paths: list[str] = []
+
+        async def fake(path, **kwargs):
+            requested_paths.append(path)
+            return {"Mount": {"Connected": False, "Name": "mount"}}
+
+        with (
+            patch("nina_planner.client.api_get", side_effect=fake),
+            patch("nina_planner.client.log_payload"),
+        ):
+            await get_site_equipment_status()
+        self.assertEqual(requested_paths, ["/equipment/info"])
+        self.assertFalse(any("/profile" in path for path in requested_paths))
+
+    async def test_connect_equipment_names_a_failed_connect(self):
+        """A failed connect result names the device and its 90 s budget."""
+        from nina_planner.tools.equipment import connect_equipment
+
+        raw = {"Mount": {"Connected": False, "Name": "TestMount"}}
+
+        async def fake(path, **kwargs):
+            if path.endswith("/connect"):
+                raise RuntimeError("no response within 90s")
+            return raw
+
+        with (
+            patch("nina_planner.client.api_get", side_effect=fake),
+            patch("nina_planner.client.log_payload"),
+        ):
+            result = await connect_equipment()
+        mount = next(item for item in result.results if item.device == "Mount")
+        self.assertFalse(mount.success)
+        self.assertIn("Mount", mount.error)
+        self.assertIn("90", mount.error)
+        self.assertEqual(result.failed, ["Mount"])
+
+    async def test_connect_equipment_connects_devices_at_once(self):
+        """Connect requests overlap and both outcomes verify as connected."""
+        from nina_planner.tools.equipment import connect_equipment
+
         down = {
             "Mount": {"Connected": False, "Name": "TestMount"},
             "Camera": {"Connected": False, "Name": "TestCamera"},
@@ -1312,66 +1579,365 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
             "Mount": {"Connected": True, "Name": "TestMount"},
             "Camera": {"Connected": True, "Name": "TestCamera"},
         }
-        connects: list[str] = []
-        both_started = asyncio.Event()
+        connects: list[tuple[str, dict[str, Any]]] = []
+        event_log: list[tuple[str, str]] = []
+        in_flight = 0
+        max_in_flight = 0
 
         async def fake(path, **kwargs):
+            nonlocal in_flight, max_in_flight
             if path.endswith("/connect"):
-                connects.append(path)
-                if len(connects) == 2:
-                    both_started.set()
-                # A serialised implementation never gets past here: the first
-                # connect would wait for a second one that never starts.
-                await asyncio.wait_for(both_started.wait(), timeout=1)
+                connects.append((path, kwargs))
+                device = "Mount" if path.endswith("/mount/connect") else "Camera"
+                event_log.append(("start", device))
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                await asyncio.sleep(0)
+                event_log.append(("end", device))
+                in_flight -= 1
                 return {}
             return up if connects else down
 
-        with patch("nina_planner.client.api_get", side_effect=fake):
-            equipment = await _get_site_equipment_status(profile)
-
+        with (
+            patch("nina_planner.client.api_get", side_effect=fake),
+            patch("nina_planner.client.log_payload"),
+        ):
+            result = await connect_equipment()
         self.assertEqual(len(connects), 2)
-        self.assertTrue(equipment.mount.connected)
-        self.assertTrue(equipment.camera.connected)
-
-    async def test_get_site_equipment_status_names_a_failed_connect(self):
-        """A connect that fails is reported with the device and the reason."""
-        from nina_planner.tools.equipment import (
-            _get_site_equipment_status as _get_site_equipment_status,
+        self.assertTrue(all(kwargs.get("timeout") == 90.0 for _, kwargs in connects))
+        self.assertEqual(
+            event_log,
+            [
+                ("start", "Mount"),
+                ("start", "Camera"),
+                ("end", "Mount"),
+                ("end", "Camera"),
+            ],
         )
+        self.assertEqual(max_in_flight, 2)
+        self.assertEqual(result.succeeded, ["Mount", "Camera"])
+        self.assertEqual(result.failed, [])
+        self.assertTrue(result.all_connected)
+        self.assertTrue(all(item.success for item in result.results))
 
-        profile = self._minimal_profile().model_copy(
-            update={
-                "equipment": EquipmentConfig(
-                    has_mount=True,
-                    has_camera=False,
-                    has_focuser=False,
-                    has_filter_wheel=False,
-                    has_guider=False,
-                    has_rotator=False,
-                    has_dome=False,
-                    has_weather=False,
-                    has_safety_monitor=False,
-                    has_switch=False,
-                    has_flat_device=False,
-                )
-            }
+    async def test_connect_equipment_skips_already_connected_and_unreported(self):
+        """Connected and absent devices receive no connect request."""
+        from nina_planner.tools.equipment import connect_equipment
+
+        raw = {"Mount": {"Connected": True, "Name": "mount"}, "Camera": {}}
+        requested_paths: list[str] = []
+
+        async def fake(path, **kwargs):
+            requested_paths.append(path)
+            return raw
+
+        with (
+            patch("nina_planner.client.api_get", side_effect=fake),
+            patch("nina_planner.client.log_payload"),
+        ):
+            result = await connect_equipment()
+        self.assertFalse(any(path.endswith("/connect") for path in requested_paths))
+        self.assertEqual(result.already_connected, ["Mount"])
+        self.assertEqual(
+            result.not_reported,
+            [
+                "Camera",
+                "Focuser",
+                "Guider",
+                "SafetyMonitor",
+                "WeatherData",
+                "Dome",
+                "FilterWheel",
+                "FlatDevice",
+                "Rotator",
+                "Switch",
+            ],
         )
-        raw = {"Mount": {"Connected": False, "Name": "TestMount"}}
+        self.assertEqual(len(result.results), 1)
+        self.assertTrue(result.results[0].success)
+        self.assertTrue(result.all_connected)
+
+    async def test_connect_equipment_mixed_success_and_failure(self):
+        """One failed device does not prevent another from connecting."""
+        from nina_planner.tools.equipment import connect_equipment
+
+        initial = {
+            "Mount": {"Connected": False, "Name": "mount"},
+            "Camera": {"Connected": False, "Name": "camera"},
+        }
+        refreshed = {
+            "Mount": {"Connected": False, "Name": "mount"},
+            "Camera": {"Connected": True, "Name": "camera"},
+        }
+
+        info_reads = 0
+
+        async def fake(path, **kwargs):
+            nonlocal info_reads
+            if path == "/equipment/info":
+                info_reads += 1
+                return initial if info_reads == 1 else refreshed
+            if path.endswith("/mount/connect"):
+                raise RuntimeError("mount failed")
+            return {}
+
+        with (
+            patch("nina_planner.client.api_get", side_effect=fake),
+            patch("nina_planner.client.log_payload"),
+        ):
+            result = await connect_equipment()
+        self.assertEqual(result.succeeded, ["Camera"])
+        self.assertEqual(result.failed, ["Mount"])
+        self.assertFalse(result.all_connected)
+        mount = next(item for item in result.results if item.device == "Mount")
+        camera = next(item for item in result.results if item.device == "Camera")
+        self.assertFalse(mount.success)
+        self.assertIn("mount failed", mount.error)
+        self.assertTrue(camera.success)
+        self.assertTrue(camera.connected)
+
+    async def test_connect_equipment_captures_non_runtime_error(self):
+        """A ValueError from a device request becomes that device's outcome."""
+        from nina_planner.tools.equipment import connect_equipment
+
+        raw = {"Mount": {"Connected": False, "Name": "mount"}}
 
         async def fake(path, **kwargs):
             if path.endswith("/connect"):
-                raise RuntimeError(
-                    "GET /equipment/mount/connect got no response within 90s"
-                )
+                raise ValueError("boom")
             return raw
 
-        with patch("nina_planner.client.api_get", side_effect=fake):
-            with self.assertRaises(RuntimeError) as ctx:
-                await _get_site_equipment_status(profile)
+        with (
+            patch("nina_planner.client.api_get", side_effect=fake),
+            patch("nina_planner.client.log_payload"),
+        ):
+            result = await connect_equipment()
+        self.assertEqual(result.failed, ["Mount"])
+        self.assertIn("boom", result.results[0].error)
 
-        message = str(ctx.exception)
-        self.assertIn("Mount", message)
-        self.assertIn("90s", message)
+    async def test_connect_equipment_propagates_cancellation(self):
+        """Task cancellation is propagated rather than becoming a device error."""
+        from nina_planner.tools.equipment import connect_equipment
+
+        raw = {"Mount": {"Connected": False, "Name": "mount"}}
+        with (
+            patch("nina_planner.client.api_get", AsyncMock(return_value=raw)),
+            patch(
+                "nina_planner.tools.equipment._connect_device",
+                AsyncMock(side_effect=asyncio.CancelledError),
+            ) as connect_device,
+            patch("nina_planner.client.log_payload"),
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await connect_equipment()
+
+        connect_device.assert_awaited_once_with("Mount", "/equipment/mount")
+
+    async def test_connect_equipment_refresh_failure_returns_unverified_success(self):
+        """A successful call with a failed refresh is explicitly unverified."""
+        from nina_planner.tools.equipment import connect_equipment
+
+        raw = {"Mount": {"Connected": False, "Name": "mount"}}
+        info_reads = 0
+
+        async def fake(path, **kwargs):
+            nonlocal info_reads
+            if path.endswith("/connect"):
+                return {}
+            info_reads += 1
+            if info_reads == 2:
+                raise RuntimeError("refresh unavailable")
+            return raw
+
+        with (
+            patch("nina_planner.client.api_get", side_effect=fake),
+            patch("nina_planner.client.log_payload"),
+        ):
+            result = await connect_equipment()
+        mount = result.results[0]
+        self.assertTrue(mount.success)
+        self.assertIsNone(mount.connected)
+        self.assertTrue(any("refresh" in warning for warning in result.warnings))
+        self.assertFalse(result.all_connected)
+
+    async def test_connect_equipment_still_disconnected_fails_verification(self):
+        """An OK connect call is rejected when refresh remains disconnected."""
+        from nina_planner.tools.equipment import connect_equipment
+
+        raw = {"Mount": {"Connected": False, "Name": "mount"}}
+
+        async def fake(path, **kwargs):
+            if path == "/equipment/info":
+                return raw
+            return {}
+
+        with (
+            patch("nina_planner.client.api_get", side_effect=fake),
+            patch("nina_planner.client.log_payload"),
+        ):
+            result = await connect_equipment()
+        mount = result.results[0]
+        self.assertFalse(mount.success)
+        self.assertFalse(mount.connected)
+        self.assertIn("still disconnected", mount.error)
+        self.assertIn("90", mount.error)
+
+    async def test_connect_equipment_disappearing_candidate_fails_verification(self):
+        """A candidate omitted by refresh is treated as still disconnected."""
+        from nina_planner.tools.equipment import connect_equipment
+
+        initial = {"Mount": {"Connected": False, "Name": "mount"}}
+        info_reads = 0
+
+        async def fake(path, **kwargs):
+            nonlocal info_reads
+            if path == "/equipment/info":
+                info_reads += 1
+                return initial if info_reads == 1 else {}
+            return {}
+
+        with (
+            patch("nina_planner.client.api_get", side_effect=fake),
+            patch("nina_planner.client.log_payload"),
+        ):
+            result = await connect_equipment()
+
+        mount = result.results[0]
+        self.assertFalse(mount.success)
+        self.assertFalse(mount.connected)
+        self.assertIn("still disconnected", mount.error)
+        self.assertIn("90", mount.error)
+
+    async def test_connect_equipment_initial_read_failure_returns_error(self):
+        """An initial equipment read failure makes no connection attempts."""
+        from nina_planner.tools.equipment import connect_equipment
+
+        requested_paths: list[str] = []
+
+        async def fake(path, **kwargs):
+            requested_paths.append(path)
+            raise RuntimeError("equipment read failed")
+
+        with (
+            patch("nina_planner.client.api_get", side_effect=fake),
+            patch("nina_planner.client.log_payload"),
+        ):
+            result = await connect_equipment()
+        self.assertIn("equipment read failed", result.error)
+        self.assertEqual(result.results, [])
+        self.assertEqual(result.attempted, [])
+        self.assertFalse(result.all_connected)
+        self.assertFalse(any(path.endswith("/connect") for path in requested_paths))
+
+    async def test_connect_equipment_no_devices_reported_is_all_connected(self):
+        """An empty report is vacuously connected and has no attempts."""
+        from nina_planner.tools.equipment import connect_equipment
+
+        requested_paths: list[str] = []
+
+        async def fake(path, **kwargs):
+            requested_paths.append(path)
+            return {}
+
+        with (
+            patch("nina_planner.client.api_get", side_effect=fake),
+            patch("nina_planner.client.log_payload"),
+        ):
+            result = await connect_equipment()
+
+        self.assertTrue(result.all_connected)
+        self.assertEqual(
+            result.not_reported,
+            [
+                "Mount",
+                "Camera",
+                "Focuser",
+                "Guider",
+                "SafetyMonitor",
+                "WeatherData",
+                "Dome",
+                "FilterWheel",
+                "FlatDevice",
+                "Rotator",
+                "Switch",
+            ],
+        )
+        self.assertEqual(result.results, [])
+        self.assertFalse(any(path.endswith("/connect") for path in requested_paths))
+
+    async def test_connect_equipment_failed_call_and_refresh_failure_preserve_error(
+        self,
+    ):
+        """A refresh failure leaves connectivity unknown and keeps call error."""
+        from nina_planner.tools.equipment import connect_equipment
+
+        initial = {"Mount": {"Connected": False, "Name": "mount"}}
+        info_reads = 0
+
+        async def fake(path, **kwargs):
+            nonlocal info_reads
+            if path == "/equipment/info":
+                info_reads += 1
+                if info_reads == 1:
+                    return initial
+                raise RuntimeError("refresh unavailable")
+            raise RuntimeError("original connect failure")
+
+        with (
+            patch("nina_planner.client.api_get", side_effect=fake),
+            patch("nina_planner.client.log_payload"),
+        ):
+            result = await connect_equipment()
+
+        mount = result.results[0]
+        self.assertFalse(mount.success)
+        self.assertIsNone(mount.connected)
+        self.assertIn("original connect failure", mount.error)
+        self.assertTrue(any("refresh unavailable" in item for item in result.warnings))
+
+    async def test_connect_equipment_refresh_can_verify_raised_connect(self):
+        """A raised connect is successful if refresh confirms connectivity."""
+        from nina_planner.tools.equipment import connect_equipment
+
+        initial = {"Mount": {"Connected": False, "Name": "mount"}}
+        refreshed = {"Mount": {"Connected": True, "Name": "mount"}}
+        info_reads = 0
+
+        async def fake(path, **kwargs):
+            nonlocal info_reads
+            if path == "/equipment/info":
+                info_reads += 1
+                return initial if info_reads == 1 else refreshed
+            raise RuntimeError("connect timed out")
+
+        with (
+            patch("nina_planner.client.api_get", side_effect=fake),
+            patch("nina_planner.client.log_payload"),
+        ):
+            result = await connect_equipment()
+
+        mount = result.results[0]
+        self.assertTrue(mount.success)
+        self.assertTrue(mount.connected)
+        self.assertIn("connect timed out", mount.error)
+
+    async def test_connect_equipment_does_not_read_profile(self):
+        """The explicit connector selects devices using equipment info alone."""
+        from nina_planner.tools.equipment import connect_equipment
+
+        raw = {"Mount": {"Connected": True, "Name": "mount"}}
+        requested_paths: list[str] = []
+
+        async def fake(path, **kwargs):
+            requested_paths.append(path)
+            return raw
+
+        with (
+            patch("nina_planner.client.api_get", side_effect=fake),
+            patch("nina_planner.client.log_payload"),
+        ):
+            await connect_equipment()
+        self.assertFalse(any("/profile" in path for path in requested_paths))
 
     async def test_get_events_returns_filtered(self):
         """Events outside the `since` window drop; timestamps render local."""
@@ -3314,6 +3880,34 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("cannot park", str(ctx.exception))
         self.assertIn("nothing to park", str(ctx.exception))
 
+    async def test_load_sequence_rejects_reported_disconnected_mount_before_post(self):
+        """A disconnected reported mount requires an explicit connect first."""
+        from nina_planner.server import load_sequence
+
+        equipment = ObservatoryEquipment(
+            mount=MountDevice(connected=False, name="", can_park=True)
+        )
+        api_post = AsyncMock(return_value={})
+        with (
+            patch(
+                "nina_planner.tools.equipment.get_site_profile",
+                AsyncMock(return_value=self._full_profile()),
+            ),
+            patch(
+                "nina_planner.tools.equipment._get_site_equipment_status",
+                AsyncMock(return_value=equipment),
+            ),
+            patch("nina_planner.client.api_post", api_post),
+            self.assertRaises(ValueError) as ctx,
+        ):
+            await load_sequence([])
+
+        self.assertEqual(
+            str(ctx.exception),
+            "Mount is reported but disconnected — run connect_equipment first.",
+        )
+        api_post.assert_not_awaited()
+
     async def test_load_sequence_park_is_safe_gated_and_not_a_run(self):
         """The park is one safety-gated wait, with no RUN-* bracket.
 
@@ -3554,6 +4148,23 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("request[0]", message, "the entry is named")
         self.assertIn("plate solver", message)
         self.assertIn("slew/center", message)
+        api_post.assert_not_awaited()
+
+    async def test_load_sequence_surfaces_equipment_read_failure_before_park_guard(
+        self,
+    ):
+        """An unknown equipment read is not misreported as an unparkable rig."""
+        equipment = ObservatoryEquipment(error="boom")
+        outcome, api_post = await self._load_entry("light", equipment=equipment)
+
+        self.assertIsInstance(outcome, ValueError)
+        message = str(outcome)
+        self.assertIn("boom", message)
+        self.assertTrue(
+            "read" in message.lower() or "equipment" in message.lower(),
+            message,
+        )
+        self.assertNotIn("cannot park", message)
         api_post.assert_not_awaited()
 
     async def test_light_load_rejects_a_rig_without_a_guider(self):
@@ -4589,37 +5200,17 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Equipment:", content)
 
     async def test_get_site_equipment_status_missing_device_data(self):
-        """A has_X=True device with no raw entry builds as None.
-
-        _build returns None without trying to construct the model.
-        """
+        """Missing and empty sections both yield an absent device slot."""
         from nina_planner.tools.equipment import (
             _get_site_equipment_status as _get_site_equipment_status,
         )
 
-        profile = self._minimal_profile().model_copy(
-            update={
-                "equipment": EquipmentConfig(
-                    has_mount=True,
-                    has_camera=False,
-                    has_focuser=False,
-                    has_filter_wheel=False,
-                    has_guider=False,
-                    has_rotator=False,
-                    has_dome=False,
-                    has_weather=False,
-                    has_safety_monitor=False,
-                    has_switch=False,
-                    has_flat_device=False,
-                )
-            }
-        )
-        # Raw doesn't include "Mount" at all → _build returns None.
-        raw = {}
+        raw = {"Mount": {}, "Camera": None}
 
         with patch("nina_planner.client.api_get", AsyncMock(return_value=raw)):
-            equipment = await _get_site_equipment_status(profile)
+            equipment = await _get_site_equipment_status()
         self.assertIsNone(equipment.mount)
+        self.assertIsNone(equipment.camera)
 
     # flat device / camera shutter: the capabilities the dark variants check
 
@@ -4669,7 +5260,6 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
         """The FlatDevice block becomes a model; absent block means None."""
         from nina_planner.tools.equipment import _get_site_equipment_status
 
-        profile = self._full_profile(has_flat_device=True)
         # The live shape: N.I.N.A. always reports a FlatDevice block, and it
         # carries no Name at all when nothing is connected.
         raw = {
@@ -4683,7 +5273,7 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
             }
         }
         with patch("nina_planner.client.api_get", AsyncMock(return_value=raw)):
-            equipment = await _get_site_equipment_status(profile)
+            equipment = await _get_site_equipment_status()
         flat = equipment.flat_device
         self.assertIsNotNone(flat)
         self.assertTrue(flat.connected)
@@ -4694,17 +5284,16 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
         # No FlatDevice block at all → None, which the cover check rejects
         # rather than guessing.
         with patch("nina_planner.client.api_get", AsyncMock(return_value={})):
-            equipment = await _get_site_equipment_status(profile)
+            equipment = await _get_site_equipment_status()
         self.assertIsNone(equipment.flat_device)
 
     async def test_get_site_equipment_status_reads_camera_has_shutter(self):
         """The camera's HasShutter flag is reported on the camera device."""
         from nina_planner.tools.equipment import _get_site_equipment_status
 
-        profile = self._full_profile()
         raw = {"Camera": {"Connected": True, "Name": "cam", "HasShutter": False}}
         with patch("nina_planner.client.api_get", AsyncMock(return_value=raw)):
-            equipment = await _get_site_equipment_status(profile)
+            equipment = await _get_site_equipment_status()
         self.assertIsNotNone(equipment.camera)
         self.assertIs(equipment.camera.has_shutter, False)
 

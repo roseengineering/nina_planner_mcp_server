@@ -457,7 +457,7 @@ Top-level switch controller device as reported by `GET /equipment/info` (`Switch
 ### Classes, Data Models & Exceptions
 
 #### `FlatDevice(BaseModel)` (`flat_device.py:8-27`)
-Flat-field light panel or motorized flip-flat cover as reported by `GET /equipment/info`. Uniquely among all 11 device models, **every field on `FlatDevice` has a default** (`connected: bool = False`, `name: str = ""`) so a partial or empty payload gracefully constructs a disconnected, capability-free `FlatDevice()` that `dark_variant_reasons()` cleanly rejects rather than failing the equipment status call.
+Flat-field light panel or motorized flip-flat cover as reported by `GET /equipment/info`. Uniquely among all 11 device models, **every field on `FlatDevice` has a default** (`connected: bool = False`, `name: str = ""`), so a partial non-empty payload can construct a disconnected, capability-free `FlatDevice()` that `dark_variant_reasons()` cleanly rejects rather than failing the equipment status call. The status reader returns `None` for a missing or empty `/equipment/info` section; a non-empty unnamed disconnected section remains a model with `connected=False`. As with every device slot, `None` on a successful status read means N.I.N.A. did not report it unless `warnings` names it, in which case the reported section could not be modelled and is unknown, never absent or safe; a non-null aggregate `error` means the read failed and all slots are `None` with unknown/unsafe connectivity and safety.
 
 | Field | Type | Default | Lines | Purpose / Semantics |
 | :--- | :--- | :--- | :--- | :--- |

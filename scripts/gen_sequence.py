@@ -23,9 +23,10 @@ the sequence goes, never what is printed.
 
 The profile (filter-wheel positions, ``FilePattern``) and the equipment
 (mount park/home capabilities, camera) are read live from N.I.N.A., exactly
-as ``load_sequence`` reads them; reading the equipment status auto-connects
-any device that is present but disconnected. The endpoint comes from
-``NINA_ENDPOINT`` (default ``127.0.0.1:1888``).
+as ``load_sequence`` reads them. The equipment status read is read-only. A
+reported-but-disconnected mount fails generation with an instruction to run
+``connect_equipment``; invoke that MCP tool explicitly, then rerun this script.
+The endpoint comes from ``NINA_ENDPOINT`` (default ``127.0.0.1:1888``).
 
 Exit codes: 0 — the sequence was built (and accepted, with ``--load``);
 1 — the plan, the rig, or N.I.N.A. refused; 2 — bad arguments.
@@ -88,12 +89,19 @@ async def _fetch_profile() -> ObservatoryProfile:
         ) from exc
 
 
-async def _fetch_equipment(profile: ObservatoryProfile) -> ObservatoryEquipment:
-    """The connected equipment (auto-connecting what is present but down)."""
+async def _fetch_equipment() -> ObservatoryEquipment:
+    """Read equipment without connecting; disconnected mounts fail generation.
+
+    Invoke the MCP ``connect_equipment`` tool explicitly and rerun the script
+    when the status reports a disconnected mount.
+    """
     try:
-        return await _get_site_equipment_status(profile)
+        status = await _get_site_equipment_status()
     except Exception as exc:
         raise ScriptError(f"cannot read N.I.N.A.'s equipment status: {exc}") from exc
+    if status.error:
+        raise ScriptError(f"cannot read N.I.N.A.'s equipment status: {status.error}")
+    return status
 
 
 # --------------------------------------------------------------- building
@@ -141,7 +149,7 @@ async def _generate(args: argparse.Namespace) -> tuple[dict[str, Any] | None, st
     plan_utils.validate_position_angle(plan, profile)
     if action == "light":
         plan_utils.check_pointing_index(plan, pointing_index)
-    equipment = await _fetch_equipment(profile)
+    equipment = await _fetch_equipment()
     if action in ("dark", "bias"):
         # The default (`wheel`) passes through this check exactly as an
         # explicit variant does, so an omitted variant never silently picks

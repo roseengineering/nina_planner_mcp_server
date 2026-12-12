@@ -11,6 +11,8 @@ mcp = FastMCP(
     name="nina-planner",
     instructions="""Provides tools for controlling NINA (Nighttime Imaging 'N' Astronomy) software run observatories: inspect equipment, read the observatory setup, write observation plans, and load/start NINA sequences built from those plans. Plans are orchestrated at a high level through sequences; the individual commands inside them are NINA's own.
 
+`get_site_equipment_status` is a pure read, while `connect_equipment` is the explicit connect step; connecting is safe with the enclosure closed and neither unparks nor opens anything.
+
 Safety: the safety monitor's `is_safe` reflects whether the enclosure (roof/dome) is open and it is safe to unpark and expose. While `is_safe` is false the scope must remain parked and sky-dependent acquisition (lights, dawn/dusk sky flats) is gated until it clears. Weather conditions are a separate input, reported by the weather device. Darks and biases are NOT sky-dependent and are exempt: they may be loaded and started with the enclosure closed — the step parks the mount first and never unparks, cuts the light at the camera (Dark filter slot, cover, or shutter), and needs no open sky.
 
 Park is the only closing maneuver: sequences emit Park Scope whenever the mount reports can_park=true, and a mount that cannot park (or no mount at all) is rejected at load time. Find home is never a park fallback: it is emitted once per lights step, ahead of set_tracking, when can_find_home=true. Homing is a calibration — the mount drives its axes to a known reference point and re-syncs its sensors, about 30 seconds — restoring a trustworthy position readout after a lost sync (power outage, bump, driver restart); it does not close up the scope.

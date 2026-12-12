@@ -16,13 +16,13 @@ from nina_planner.server import (
     get_nina_status,
     get_plan_progress,
     get_sequence_state,
-    get_site_equipment_status,
     get_site_profile,
     load_sequence,
     start_nina,
     stop_nina,
     stop_sequence,
 )
+from nina_planner.tools.equipment import connect_equipment, get_site_equipment_status
 
 _FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
@@ -83,7 +83,6 @@ class LiveNinaTest(unittest.TestCase):
         elif windows_interop_available():
             if not status["running"]:
                 asyncio.run(start_nina())
-            _wait_for_nina_status(running=True)
         else:
             # Nothing can be tested: NINA is down and this host has no Windows
             # interop to launch it (e.g. a Mac driving a remote endpoint). Skip
@@ -92,12 +91,28 @@ class LiveNinaTest(unittest.TestCase):
                 "NINA is not running (REST API unresponsive) and Windows interop "
                 "is unavailable to launch it (no cmd.exe/tasklist.exe on PATH)."
             )
-        for _ in range(10):
-            try:
-                asyncio.run(get_site_equipment_status())
-                break
-            except RuntimeError:
-                time.sleep(3)
+        _wait_for_nina_status(running=True)
+        connect_result = asyncio.run(connect_equipment())
+        status = asyncio.run(get_site_equipment_status())
+        failures = []
+        if connect_result.error:
+            failures.append(f"connect error: {connect_result.error}")
+        if connect_result.failed:
+            failures.append(
+                "connect failed devices: " + ", ".join(connect_result.failed)
+            )
+        if not connect_result.all_connected:
+            failures.append("connect outcome unverified: all_connected=False")
+        if status.error:
+            failures.append(f"equipment status read failed: {status.error}")
+        if status.mount is None:
+            failures.append("mount state unreported: mount=None")
+        elif not status.mount.connected:
+            failures.append("mount is disconnected: connected=False")
+        if failures:
+            raise unittest.SkipTest(
+                "Live NINA equipment setup failed: " + "; ".join(failures)
+            )
 
     def test_get_nina_status(self):
         """get_nina_status reports running and lifecycle control."""

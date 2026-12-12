@@ -10,7 +10,7 @@ The root `nina_planner` package (`.opencode/local/mcps/nina_planner/nina_planner
 
 Unlike the higher-level MCP endpoint handlers in [`nina_planner/tools/`](../tools/README.md), the Pydantic schema layer in [`nina_planner/models/`](../models/README.md), or the N.I.N.A. Sequence AST compiler in [`nina_planner/sequence/`](../sequence/README.md), the root package modules provide:
 
-1. **Server Bootstrap & FastMCP Registry (`__init__.py`, `__main__.py`, `app.py`, `server.py`):** Instantiates the singleton `FastMCP("nina-planner")` server, embeds the authoritative safety/park/lifecycle/progress instructions contract sent to every connected MCP client during `initialize`, registers all 22 `@mcp.tool()` endpoints via module-import side effects, and starts the stdio JSON-RPC event loop.
+1. **Server Bootstrap & FastMCP Registry (`__init__.py`, `__main__.py`, `app.py`, `server.py`):** Instantiates the singleton `FastMCP("nina-planner")` server, embeds the authoritative safety/park/lifecycle/progress instructions contract sent to every connected MCP client during `initialize`, registers all 23 `@mcp.tool()` endpoints and exports 24 `server.__all__` symbols (23 tools plus `mcp`) via module-import side effects, and starts the stdio JSON-RPC event loop.
 2. **Environment & Path Configuration (`config.py`):** Resolves import-time settings (`NINA_ENDPOINT`, `NINA_API_URL`, sequence API paths, `NINA_PLANNER_LOG`, and `PROJECT_DIR`).
 3. **Async HTTP Transport & Sequencer Synchronization (`client.py`):** Wraps `httpx.AsyncClient` against `http://<NINA_ENDPOINT>/v2/api` with `10.0s` per-request timeouts, unwraps N.I.N.A.'s `{Success, Error, Response}` envelope while preserving N.I.N.A.'s refusal diagnostics, writes best-effort debug payloads to `NINA_PLANNER_LOG`, and implements deterministic polling barriers for sequence stop (`stop_running_sequence_and_wait`) and start (`wait_until_sequence_started`).
 4. **ASCOM & Cross-OS Normalization (`nina_utils.py`, `system_time.py`):** Coerces ASCOM sentinel values (`NaN`, `"NaN"`, `"N/A"`, `.NET DateTime.MinValue`), converts PascalCase keys to `snake_case`, formats timestamps in host-local ISO-8601 (`±HH:MM`), and manages Windows/WSL process interop (`taskkill.exe`, `schtasks.exe`, `cmd.exe`) for launching and stopping `NINA.exe` inside the interactive desktop session.
@@ -55,7 +55,7 @@ flowchart TB
     end
 
     subgraph Consumers["Inbound Subpackages & CLIs"]
-        TOOLS["nina_planner/tools/*.py\n(22 MCP tools)"]
+        TOOLS["nina_planner/tools/*.py\n(23 MCP tools)"]
         CLI["nina_planner/{archive,purge,pin_id}.py\n& scripts/gen_sequence.py"]
         MODELS["nina_planner/models/*.py\n(Pydantic schemas)"]
     end
@@ -84,7 +84,7 @@ Every module in the root `nina_planner/` package (excluding the CLI engines docu
 
 | Specification Document | Covered Source File(s) | Lines | Primary Symbols & Responsibilities |
 |---|---|---:|---|
-| **[`bootstrap-and-server.md`](./bootstrap-and-server.md)** | `nina_planner/__init__.py`<br>`nina_planner/__main__.py`<br>`nina_planner/app.py`<br>`nina_planner/server.py` | 1<br>12<br>21<br>61 | `main()`, `mcp` (`FastMCP` instance and client instructions contract), 22 tool registrations, and `__all__` export surface. |
+| **[`bootstrap-and-server.md`](./bootstrap-and-server.md)** | `nina_planner/__init__.py`<br>`nina_planner/__main__.py`<br>`nina_planner/app.py`<br>`nina_planner/server.py` | 1<br>12<br>21<br>approx. | `main()`, `mcp` (`FastMCP` instance and client instructions contract), 23 tool registrations, and 24 `__all__` exports. |
 | **[`config.md`](./config.md)** | `nina_planner/config.py` | 19 | `NINA_ENDPOINT`, `NINA_API_URL`, `SEQUENCE_START_PATH`, `SEQUENCE_STATE_PATH`, `SEQUENCE_JSON_PATH`, `NINA_PLANNER_LOG`, `PROJECT_DIR`. |
 | **[`client.md`](./client.md)** | `nina_planner/client.py` | 281 | `_log_file`, `log_payload`, `_error_detail`, `unwrap_response`, `api_get`, `api_post`, `_sequence_running`, `_sequence_is_running`, `stop_running_sequence_and_wait`, `SEQUENCE_START_TIMEOUT`, `_node_statuses`, `wait_until_sequence_started`, `load_sequence_payload`, `api_probe`, `nina_api_responsive`, `run_blocking`. |
 | **[`nina_utils.md`](./nina_utils.md)** | `nina_planner/nina_utils.py` | 123 | `to_snake`, `_missing_string`, `ascom_float`, `ascom_int`, `ascom_datetime`, `to_local_display`. |

@@ -151,7 +151,7 @@ def check_pointing_index(plan: ObservationPlan, pointing_index: int) -> None:
 
 
 def require_parkable(equipment: ObservatoryEquipment) -> None:
-    """Refuse a sequence the mount could not close at the end (``can_park``).
+    """Refuse a sequence without a connected, parkable mount.
 
     THE ONE AUTHORITY for the park guard: ``load_sequence`` and
     ``scripts/gen_sequence.py`` both call this, so the refusal — and its
@@ -160,11 +160,18 @@ def require_parkable(equipment: ObservatoryEquipment) -> None:
     cannot park would sit unparked around an announcement that does nothing.
     A park that silently does nothing is worse than an error.
 
+    A reported but disconnected mount is rejected with instructions to
+    connect it explicitly before retrying.
+
     The builders keep their own conditional emission (``sequence_park_scope``
     and friends return ``[]``) as a defensive default for callers that build
     payloads directly (tests, inspection): they never raise — raising is
     this function's job, at the boundary, before anything is sent.
     """
+    if equipment.mount is not None and not equipment.mount.connected:
+        raise ValueError(
+            "Mount is reported but disconnected — run connect_equipment first."
+        )
     can_park = bool(equipment.mount and equipment.mount.can_park)
     if can_park:
         return

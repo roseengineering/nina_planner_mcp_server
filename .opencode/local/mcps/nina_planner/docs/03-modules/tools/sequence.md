@@ -224,7 +224,7 @@ flowchart TD
 1. Loads each requested plan before step processing, preserving `request[i]: ...` errors, then calls `plan_utils.load_plan_token_inventory(extra_plans=all_loaded_plans)` once. If any request uses remaining mode, inventory discovery failure raises instead of allowing a current-plan-only acquisition decision; if all requests are full mode, failure only suppresses the advisory inventory.
 2. **Per-Call Lazy Memoization Closures:** Initializes `state: dict[str, Any] = {}` and defines four closures that populate `state` on first call:
    - `async def profile() -> ObservatoryProfile` (`lines 191-194`): Calls `await equipment_tools.get_site_profile()`.
-   - `async def equipment() -> ObservatoryEquipment` (`lines 196-201`): Calls `await equipment_tools._get_site_equipment_status(await profile())`.
+    - `async def equipment() -> ObservatoryEquipment` (`equipment()`): Calls `await equipment_tools._get_site_equipment_status()` as a read-only equipment snapshot. It issues no `/connect` request.
    - `async def rows() -> list[dict[str, Any]]` (`lines 203-212`): Calls `await metadata.read_metadata()`, wrapping `RuntimeError` or `FileNotFoundError` into `ValueError(f"Cannot compute remaining frames: {e}. Pass mode='full' to load the whole plan regardless.") from e`.
    - `async def now() -> datetime` (`lines 214-218`): Captures `datetime.now(UTC).replace(microsecond=0)` once so every step shares a single clock anchor.
 3. **Inner `async def step(request: SequenceRequest, plan: ObservationPlan | None)`:**
@@ -250,7 +250,7 @@ flowchart TD
 5. **Final Guards, Sequence Assembly & POST:**
    - Appends `""` to `lines` if `requests` is non-empty (`lines 376-377`).
    - If `any(payloads) or not requests` (`line 380`):
-     - Awaits `eq = await equipment()` and enforces `plan_utils.require_parkable(eq)` (`lines 388-389`).
+       - Awaits `eq = await equipment()`. The helper raises `ValueError("cannot read N.I.N.A.'s equipment status: ... Nothing was loaded.")` when `ObservatoryEquipment.error` is set, before `require_parkable` can emit a misleading park refusal. Otherwise it enforces `plan_utils.require_parkable(eq)`: a reported-but-disconnected mount is rejected before the sequence POST with `Mount is reported but disconnected — run connect_equipment first.`; call `connect_equipment()` and retry. Absent-mount and connected-but-unparkable messages remain distinct.
      - If any request with a non-empty `payload` has `request.action in ("light", "flat")` (`lines 394-397`), awaits `await _require_sequencer_plus()` (`line 398`).
      - Compiles the full sequence AST via `build_sequence_many(eq, payloads)` and POSTs it via `await client.load_sequence_payload(...)` (`line 400`).
      - Appends the loaded step count or `"park"` message to `lines` (`lines 401-410`).
@@ -260,7 +260,7 @@ flowchart TD
 #### 5. Side Effects & I/O
 - Reads plan JSON files from disk (`plan_utils.load_plan`).
 - Reads `ImageMetaData.csv` from the imaging root (`metadata.read_metadata`) when any step uses `mode="remaining"` or when a `light` step uses `mode="full"`.
-- Queries N.I.N.A. REST API: `/profile/show?active=true`, `/profile/horizon`, `/equipment/info` (and `/connect` if disconnected), optional `/application/plugins`, and `POST /sequence/load` (`client.load_sequence_payload`).
+- Queries N.I.N.A. REST API: `/profile/show?active=true`, `/profile/horizon`, read-only `/equipment/info`, optional `/application/plugins`, and `POST /sequence/load` (`client.load_sequence_payload`). `_load_many` never calls `/equipment/<device>/connect`; connection is explicit through `connect_equipment`.
 
 #### 6. Error Handling & Edge Cases
 - **0-Based Request Indexing (`lines 367-372`):** Both `ValueError` and `OSError` (including `FileNotFoundError` from `load_plan`) are wrapped with `request[{i}]: ...`.

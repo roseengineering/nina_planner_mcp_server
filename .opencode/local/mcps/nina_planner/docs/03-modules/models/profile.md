@@ -15,7 +15,7 @@
   - Internal: `from ..horizon import Horizon` (`line 10`), `from ..imaging import windows_to_local` (`line 11`)
 
 ### 1.1 Architectural Role & Key Invariants
-1. **Live Validation Authority (`ObservatoryProfile`):** Constructed fresh by `tools/equipment.py:get_site_profile()` (`equipment.py:179-289`) from `GET /v2/api/profile/show?active=true` and `GET /v2/api/profile/horizon`. Never cached across sessions (`profile.py:97-99`), because every sequence load and plan expansion validates filter names/slots, rotator presence, optical FOV, and custom horizon altitudes against the currently active N.I.N.A. profile.
+1. **Live Validation Authority (`ObservatoryProfile`):** Constructed fresh by `tools.equipment.get_site_profile()` (equipment-module source offsets approximate) from `GET /v2/api/profile/show?active=true` and `GET /v2/api/profile/horizon`. Never cached across sessions (`profile.py:97-99`), because every sequence load and plan expansion validates filter names/slots, rotator presence, optical FOV, and custom horizon altitudes against the currently active N.I.N.A. profile.
 2. **Single Source of Truth for FOV Trigonometry (`OpticalTrainInfo.fov_deg`):**
    - Computes the sensor's angular field of view in degrees using exact gnomonic tangent-plane trigonometry:
      $$\text{FOV}_x = 2 \cdot \operatorname{atan2}\!\left(\frac{\text{sensor\_width\_mm}}{2},\; f_{\text{mm}}\right), \quad \text{FOV}_y = 2 \cdot \operatorname{atan2}\!\left(\frac{\text{sensor\_height\_mm}}{2},\; f_{\text{mm}}\right)$$
@@ -162,7 +162,7 @@ flowchart TD
 | Field | Line | Type | Default | Units & Semantics |
 |---|---:|---|---|---|
 | `name` | `17` | `str` | *(required)* | Filter name configured in the N.I.N.A. profile (e.g. `"L"`, `"R"`, `"G"`, `"B"`, `"Ha"`, `"Dark"`). |
-| `position` | `18` | `int` | *(required)* | Wheel slot index read from N.I.N.A.'s `FilterWheelSettings.FilterWheelFilters` (`tools/equipment.py:224-251`) and emitted into `SwitchFilter` sequence instructions (`_position`). |
+| `position` | `18` | `int` | *(required)* | Wheel slot index read from N.I.N.A.'s `FilterWheelSettings.FilterWheelFilters` by `get_site_profile` (source offsets approximate) and emitted into `SwitchFilter` sequence instructions (`_position`). |
 | `focus_offset` | `19` | `int \| None` | `None` | Focuser step offset relative to the reference filter (`FocusOffset`), or `None`. |
 
 ---
@@ -186,21 +186,21 @@ flowchart TD
 - **Source Location:** `.opencode/local/mcps/nina_planner/nina_planner/models/profile.py:30-43`
 - **Base Class:** `pydantic.BaseModel`
 - **Docstring (`line 31`):** `"""Which device classes the profile declares — the capability guards read these."""`
-- **Role:** Populated by `tools/equipment.py:get_site_profile` (`equipment.py:257-269`) by checking whether each device's driver `Id` in the N.I.N.A. profile is neither `"No_Device"` nor empty. Read by `_get_site_equipment_status` (`equipment.py:82-167`), `plan_utils.require_light_capabilities` (`plan_utils.py:178-220`), `plan_utils.validate_position_angle` (`plan_utils.py:93-136`), and `sequence/variants.py:dark_variant_reasons` (`variants.py:23-86`).
+- **Role:** Populated by `tools/equipment.py:get_site_profile` by checking whether each device's driver `Id` in the N.I.N.A. profile is neither `"No_Device"` nor empty. Used by `plan_utils.require_light_capabilities`, `plan_utils.validate_position_angle`, and `sequence/variants.py:dark_variant_reasons`; equipment status and `connect_equipment` select reported devices from `/equipment/info` and do not use these profile flags.
 
-| Field | Line | Type | Default | N.I.N.A. Profile Source (`tools/equipment.py:257-269`) | Capability Gate Consumers |
+| Field | Line | Type | Default | N.I.N.A. Profile Source (`get_site_profile`; source offsets approximate) | Capability Gate Consumers |
 |---|---:|---|---|---|---|
-| `has_mount` | `33` | `bool` | *(required)* | `TelescopeSettings.Id != "No_Device"` | `require_light_capabilities`, `_get_site_equipment_status` |
-| `has_camera` | `34` | `bool` | *(required)* | `CameraSettings.Id != "No_Device"` | `require_light_capabilities`, `_get_site_equipment_status` |
-| `has_focuser` | `35` | `bool` | *(required)* | `FocuserSettings.Id != "No_Device"` | `require_light_capabilities`, `_get_site_equipment_status` |
-| `has_guider` | `36` | `bool` | *(required)* | `GuiderSettings.GuiderName != "No_Guider"` | `require_light_capabilities`, `_get_site_equipment_status` |
-| `has_filter_wheel` | `37` | `bool` | *(required)* | `FilterWheelSettings.Id != "No_Device"` | `require_light_capabilities`, `dark_variant_reasons("wheel")`, `_get_site_equipment_status` |
-| `has_flat_device` | `38` | `bool` | *(required)* | `FlatDeviceSettings.Id != "No_Device"` | `dark_variant_reasons("cover")`, `_get_site_equipment_status` |
-| `has_rotator` | `39` | `bool` | *(required)* | `RotatorSettings.Id != "No_Device"` | `validate_position_angle`, `_get_site_equipment_status` |
-| `has_dome` | `40` | `bool` | *(required)* | `DomeSettings.Id != "No_Device"` | `_get_site_equipment_status` |
-| `has_weather` | `41` | `bool` | *(required)* | `WeatherDataSettings.Id != "No_Device"` | `_get_site_equipment_status` |
-| `has_safety_monitor` | `42` | `bool` | *(required)* | `SafetyMonitorSettings.Id != "No_Device"` | `_get_site_equipment_status` |
-| `has_switch` | `43` | `bool` | *(required)* | `SwitchSettings.Id != "No_Device"` | `_get_site_equipment_status` |
+| `has_mount` | `33` | `bool` | *(required)* | `TelescopeSettings.Id != "No_Device"` | `require_light_capabilities` |
+| `has_camera` | `34` | `bool` | *(required)* | `CameraSettings.Id != "No_Device"` | `require_light_capabilities` |
+| `has_focuser` | `35` | `bool` | *(required)* | `FocuserSettings.Id != "No_Device"` | `require_light_capabilities` |
+| `has_guider` | `36` | `bool` | *(required)* | `GuiderSettings.GuiderName != "No_Guider"` | `require_light_capabilities` |
+| `has_filter_wheel` | `37` | `bool` | *(required)* | `FilterWheelSettings.Id != "No_Device"` | `require_light_capabilities`, `dark_variant_reasons("wheel")` |
+| `has_flat_device` | `38` | `bool` | *(required)* | `FlatDeviceSettings.Id != "No_Device"` | `dark_variant_reasons("cover")` |
+| `has_rotator` | `39` | `bool` | *(required)* | `RotatorSettings.Id != "No_Device"` | `validate_position_angle` |
+| `has_dome` | `40` | `bool` | *(required)* | `DomeSettings.Id != "No_Device"` | Profile capability data |
+| `has_weather` | `41` | `bool` | *(required)* | `WeatherDataSettings.Id != "No_Device"` | Profile capability data |
+| `has_safety_monitor` | `42` | `bool` | *(required)* | `SafetyMonitorSettings.Id != "No_Device"` | Profile capability data |
+| `has_switch` | `43` | `bool` | *(required)* | `SwitchSettings.Id != "No_Device"` | Profile capability data |
 
 ---
 
@@ -295,7 +295,7 @@ flowchart TD
    - **Lines 89-90:** `if fov is not None: self.field_of_view_deg = (round(fov[0], 4), round(fov[1], 4))`.
    - **Line 91:** `return self`.
 7. **Callers & Test Coverage:**
-   - Executed automatically by Pydantic upon every `OpticalTrainInfo` construction (`tools/equipment.py:214-222`).
+    - Executed automatically by Pydantic upon every `OpticalTrainInfo` construction in `get_site_profile` (equipment-module source offsets approximate).
    - Tested in `tests/test_profile.py:34-65`.
 
 ---
@@ -358,7 +358,7 @@ flowchart TD
 | Consumer Module | Imported Symbol(s) | Exact Lines | Usage Context |
 |---|---|---|---|
 | `nina_planner/models/__init__.py` | `FilterInfo`, `ObservatoryProfile`, `OpticalTrainInfo`, `SiteLocationInfo` | `23-28`, `39`, `50`, `52`, `60` | Re-exported in `nina_planner.models.__all__`. |
-| `nina_planner/tools/equipment.py` | `EquipmentConfig`, `FilterInfo`, `ObservatoryProfile`, `OpticalTrainInfo`, `SiteLocationInfo` | `13-17`, `83`, `180`, `208-271` | Constructed in `get_site_profile()` from `/profile/show?active=true` + `/profile/horizon`, and passed to `_get_site_equipment_status(profile)`. |
+| `nina_planner/tools/equipment.py` | `EquipmentConfig`, `FilterInfo`, `ObservatoryProfile`, `OpticalTrainInfo`, `SiteLocationInfo` | Symbols only | Constructed in `get_site_profile()` from `/profile/show?active=true` + `/profile/horizon`; status and connect use `/equipment/info` directly. |
 | `nina_planner/mosaic.py` | `OpticalTrainInfo` | `24`, `29`, `39` | `pane_fov_arcmins(optics: OpticalTrainInfo)` calls `optics.fov_deg()`. |
 | `nina_planner/metadata.py` | `ObservatoryProfile.local_image_save_path` | `19` | `resolve_imaging_root()` reads `Path(profile.local_image_save_path)`. |
 | `nina_planner/plan_utils.py` | `ObservatoryProfile` | `23`, `65`, `93`, `178` | `validate_filters`, `validate_position_angle`, `require_light_capabilities`. |
