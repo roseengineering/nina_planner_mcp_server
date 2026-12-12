@@ -9,7 +9,6 @@ if [ "$1" = "list" ]; then
   launchctl list | grep 'local\.' | grep --color=always -E "$service|\$" 
 
 elif [ "$1" = "restart" ]; then
-  cat ~/Library/LaunchAgents/$service.plist
   launchctl kickstart -k gui/$(id -u)/$service
   launchctl list | grep 'local\.' | grep --color=always -E "$service|\$" 
 

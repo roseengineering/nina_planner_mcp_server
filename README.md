@@ -433,7 +433,7 @@ A small serializing HTTP proxy that sits between N.I.N.A. and a ZWO Seestar's Al
 uv run --with httpx scripts/alpacaproxy.py --seestar-ip 10.0.0.1 --listen-port 32323
 ```
 
-Defaults: Seestar at `10.0.0.1:32323`, listens on `0.0.0.0:32323`, 300 ms cooldown, 2 s cache TTL, and an 11 s status TTL — deliberately longer than N.I.N.A.'s ~10 s poll cycle. `scripts/alpacaproxy_install.sh` installs it as a macOS LaunchAgent (`local.alpacaproxy`) and can log, restart or uninstall that service.
+Defaults: Seestar at `10.0.0.1:32323`, listens on `0.0.0.0:32323`, 200 ms cooldown, 2 s cache TTL, and an 11 s status TTL — deliberately longer than N.I.N.A.'s ~10 s poll cycle. `scripts/alpacaproxy_install.sh` installs it as a macOS LaunchAgent (`local.alpacaproxy`) and can log, restart or uninstall that service.
 
 ## 📌 Notes
 
