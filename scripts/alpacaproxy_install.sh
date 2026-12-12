@@ -1,31 +1,52 @@
+#!/bin/bash
 # Sample Script I use to install a background service for
 # my alapcaproxy.py code on macOS
 # This sets up a LaunchAgent plist for the service and ensures it runs at load
 # It also configures environment variables and program arguments for the service
 
 service=local.alpacaproxy
+plist="$HOME/Library/LaunchAgents/$service.plist"
+domain="gui/$(id -u)"
 
 if [ "$1" = "list" ]; then
-  launchctl list | grep 'local\.' | grep --color=always -E "$service|\$" 
+  launchctl list | grep 'local\.' | grep --color=always -E "$service|\$"
 
 elif [ "$1" = "restart" ]; then
-  launchctl kickstart -k gui/$(id -u)/$service
-  launchctl list | grep 'local\.' | grep --color=always -E "$service|\$" 
+  launchctl kickstart -k "$domain/$service"
+  launchctl list | grep 'local\.' | grep --color=always -E "$service|\$"
 
 elif [ "$1" = "uninstall" ]; then
-  launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/$service.plist
-  launchctl list | grep 'local\.' | grep --color=always -E "$service|\$" 
-  rm -f ~/Library/LaunchAgents/$service.plist
-  rm -f /tmp/$service.log
+  # stop the job, then wait for it to leave the domain so a later
+  # bootstrap can't race a terminating job or a KeepAlive respawn
+  launchctl bootout "$domain/$service" 2>/dev/null || true
+  i=0
+  while launchctl print "$domain/$service" >/dev/null 2>&1 && [ "$i" -lt 50 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  rm -f "$plist"
+  rm -rf "$HOME/.local/share/alpacaproxy"
+  rm -f "/tmp/${service}.log"
+  launchctl list | grep 'local\.' | grep --color=always -E "$service|\$"
 
 elif [ "$1" = "log" ]; then
-  cat /tmp/$service.log
+  cat "/tmp/${service}.log"
 
 elif [ "$1" = "install" ]; then
-  rm -rf ~/.local/share/alpacaproxy
-  mkdir -p ~/.local/share/alpacaproxy
-  cp alpacaproxy.py ~/.local/share/alpacaproxy
-  cat <<EOF > ~/Library/LaunchAgents/$service.plist
+  # uninstall any prior version first (same teardown as above)
+  launchctl bootout "$domain/$service" 2>/dev/null || true
+  i=0
+  while launchctl print "$domain/$service" >/dev/null 2>&1 && [ "$i" -lt 50 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  rm -f "$plist"
+  rm -rf "$HOME/.local/share/alpacaproxy"
+  rm -f "/tmp/${service}.log"
+
+  mkdir -p "$HOME/.local/share/alpacaproxy"
+  cp alpacaproxy.py "$HOME/.local/share/alpacaproxy"
+  cat <<EOF > "$plist"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -37,7 +58,7 @@ elif [ "$1" = "install" ]; then
     <key>StandardErrorPath</key>
     <string>/tmp/${service}.log</string>
     <key>WorkingDirectory</key>
-    <string>${HOME}/.local/share/alpacaproxy</string> 
+    <string>${HOME}/.local/share/alpacaproxy</string>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
@@ -60,14 +81,10 @@ elif [ "$1" = "install" ]; then
 </dict>
 </plist>
 EOF
-  sudo rm -f /tmp/${service}.log
-  cat ~/Library/LaunchAgents/$service.plist
-  plutil -lint ~/Library/LaunchAgents/$service.plist
-  launchctl bootout   gui/$(id -u) ~/Library/LaunchAgents/$service.plist
-  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/$service.plist
-  launchctl list | grep 'local\.' | grep --color=always -E "$service|\$" 
+  cat "$plist"
+  plutil -lint "$plist"
+  launchctl bootstrap "$domain" "$plist"
+  launchctl list | grep 'local\.' | grep --color=always -E "$service|\$"
 else
   echo 'accepts: list restart uninstall install log'
 fi
-
-
