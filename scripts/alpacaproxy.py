@@ -352,7 +352,7 @@ def main():
     parser.add_argument(
         "--cooldown-ms",
         type=int,
-        default=300,
+        default=200,
         help="Minimum delay in ms between upstream requests",
     )
     parser.add_argument(
