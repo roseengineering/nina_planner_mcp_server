@@ -18,7 +18,7 @@
 `plan_utils.py` centralizes observation-plan validation rules, atomic file persistence, filename sanitization, quality-threshold argument unpacking, recursive plan file discovery, and collision-aware plan-token inventory loading across MCP tools (`write_plan_file`, `load_sequence`, `get_plan_progress`, `audit_plans`, `list_plans`) and CLI utilities (`nina-archive`, `nina-purge`, `nina-pin-id`, `scripts/gen_sequence.py`).
 
 Three architectural invariants govern this module:
-1. **Fail-Before-Transmit Pre-Flight Guards (`validate_*` / `require_*` / `check_*`):** Every validation guard raises `ValueError` with an actionable, operator-facing message before any sequence payload is POSTed to N.I.N.A., preventing partial loads or unintended hardware auto-connections on invalid plans.
+1. **Fail-Before-Transmit Pre-Flight Guards (`validate_*` / `require_*` / `check_*`):** Every validation guard raises `ValueError` with an actionable, operator-facing message before any sequence payload is POSTed to N.I.N.A., preventing partial loads on invalid plans. Equipment preflight is a pure read; connection is a separate explicit operation through `connect_equipment`.
 2. **Pruned, Shallowest-First Plan Discovery (`plan_files`):** Recursive discovery traverses only visible, non-tool directories, prunes caller-specified excluded trees before descent, and sorts results by `(depth, filename)` so top-level live plans deterministically outrank deeper archived copies (`archive/`) sharing the same `plan_id`. Its default uses `imaging._walk_visible`; strict inventory discovery uses `os.walk` with the same pruning rule and raises traversal errors.
 3. **Deterministic Token Inventory (`load_plan_token_inventory`):** Explicitly supplied plans/files take precedence in caller order, then loadable project plans follow `plan_files()` order. Resolved paths are deduplicated, destination trees can be excluded from discovery, and the first plan for a base ID supplies its pointing count.
 
@@ -79,7 +79,7 @@ Three architectural invariants govern this module:
 | [`validate_filters`](#33-validate_filters) | `async def` | `66-91` | Verifies every filter referenced by light, flat, and autofocus blocks exists in `ObservatoryProfile.filters`. |
 | [`validate_position_angle`](#34-validate_position_angle) | `def` | `94-137` | Enforces all-or-none `position_angle_deg` across pointings and requires `profile.equipment.has_rotator` for nonzero rotation. |
 | [`check_pointing_index`](#35-check_pointing_index) | `def` | `140-150` | Bounds-checks a 1-based `pointing_index` against `1..len(plan.pointings)`. |
-| [`require_parkable`](#36-require_parkable) | `def` | `153-176` | Single authoritative guard requiring `equipment.mount.can_park == True` before sequence emission/load. |
+| [`require_parkable`](#36-require_parkable) | `def` | `~153-183` | Single authoritative guard requiring a connected mount with `can_park == True` before sequence emission/load; a reported-but-disconnected mount is rejected with a `connect_equipment` instruction. |
 | [`require_light_capabilities`](#37-require_light_capabilities) | `def` | `179-221` | Rejects `action='light'` when the profile lacks a plate solver, guider, or focuser. |
 | [`resolve_plan_dir`](#38-resolve_plan_dir) | `def` | `224-233` | Resolves an optional `project_dir` path against `config.PROJECT_DIR` without performing disk I/O. |
 | [`plan_files`](#39-plan_files) | `def` | `236-298` | Recursively discovers `*.json` files under `plan_dir`, optionally pruning excluded trees and surfacing traversal errors, sorted shallowest-first `(depth, name)`. |
@@ -297,10 +297,10 @@ def check_pointing_index(plan: ObservationPlan, pointing_index: int) -> None:
 
 ### 3.6 `require_parkable`
 
-**Location:** `nina_planner/plan_utils.py:152-175`
+**Location:** `nina_planner.plan_utils.require_parkable` (source offsets approximate)
 
 #### 1. Purpose & Architectural Role
-**The single authoritative park capability guard** in the codebase (`plan_utils.py:155-160`). Both `load_sequence` (`tools/sequence.py:389`) and `scripts/gen_sequence.py` (`246`) call this function before transmitting or emitting a sequence. Because every sequence ends with an End-area park instruction (`sequence_end`) and wait stages park before waiting (`sequence_safetynet`, `sequence_wait_until_*`), a mount with `can_park=False` (or `mount=None`) would cause `sequence_park_scope` to emit `[]` while still firing `PARK-STARTING` and `PARK-FINISHED` WebSocket announcements around a no-op instruction list—leaving the telescope unparked while claiming it parked.
+**The single authoritative park capability guard** in the codebase (`plan_utils.require_parkable`). Both `load_sequence` and `scripts/gen_sequence.py` call this function before transmitting or emitting a sequence. A reported-but-disconnected mount is rejected with `Mount is reported but disconnected — run connect_equipment first.`; the caller can explicitly connect, refresh equipment status, and rerun. Missing mounts and connected-but-unparkable mounts retain the existing `cannot park` / `nothing to park` refusal. Because every sequence ends with an End-area park instruction (`sequence_end`) and wait stages park before waiting (`sequence_safetynet`, `sequence_wait_until_*`), a mount with `can_park=False` (or `mount=None`) would cause `sequence_park_scope` to emit `[]` while still firing `PARK-STARTING` and `PARK-FINISHED` WebSocket announcements around a no-op instruction list—leaving the telescope unparked while claiming it parked.
 
 #### 2. Signature, Decorators & Inputs
 ```python
@@ -309,19 +309,19 @@ def require_parkable(equipment: ObservatoryEquipment) -> None:
 - **`equipment` (`ObservatoryEquipment`):** Current equipment state containing `equipment.mount: MountDevice | None`.
 
 #### 3. Outputs & Return Semantics
-- Returns `None` if `bool(equipment.mount and equipment.mount.can_park)` is `True`.
-- Raises `ValueError` if `equipment.mount` is `None` or `equipment.mount.can_park` is falsy.
+- Returns `None` when a present mount is connected and reports `can_park=True`.
+- Raises the exact D8 `ValueError` for a present-but-disconnected mount; raises the existing parkability refusal for an absent mount or connected mount whose `can_park` is falsy.
 
 #### 4. Step-by-Step Internal Logic
-1. **Evaluate park capability (`167`):** Computes `can_park = bool(equipment.mount and equipment.mount.can_park)`.
-2. **Return if parkable (`168-169`):** If `can_park` is `True`, returns `None`.
-3. **Raise descriptive refusal (`170-175`):** Raises `ValueError` stating `Mount cannot park (can_park=False) — nothing to park: the End area would announce PARK-STARTING/PARK-FINISHED around an instruction list that does nothing. Nothing was loaded.`
+1. If a mount is reported and `not equipment.mount.connected`, raises `ValueError("Mount is reported but disconnected — run connect_equipment first.")`.
+2. Evaluates whether the mount is present and `can_park=True`; if so, returns `None`.
+3. For an absent mount or connected but unparkable mount, raises the existing `Mount cannot park (can_park=False) — nothing to park: ... Nothing was loaded.` refusal.
 
 #### 5. Side Effects & I/O
 - Pure in-memory check; no I/O.
 
 #### 6. Error Handling & Edge Cases
-- **Placement in `load_sequence` (`tools/sequence.py:380-389`):** Intentionally called *after* filtering out already-complete `remaining`-mode steps so an all-complete request list returns `"Nothing to load"` without failing on an unparkable/disconnected mount.
+- **Placement in `load_sequence`:** Intentionally called *after* filtering out already-complete `remaining`-mode steps so an all-complete request list returns `"Nothing to load"` without failing on an unparkable/disconnected mount.
 - **Direct builder callers:** Low-level builders (`sequence_park_scope`) still return `[]` rather than raising so unit tests inspecting isolated AST fragments can run without a parkable mount fixture (`plan_utils.py:162-165`).
 
 #### 7. Complexity & Risk Notes

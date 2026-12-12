@@ -6,12 +6,14 @@
 
 ## 1. Package Layering Architecture
 
+> Source line references for `server.py` and `tools/equipment.py` are approximate during concurrent implementation; symbols and contracts are authoritative.
+
 The `nina_planner` codebase (`.opencode/local/mcps/nina_planner/nina_planner/`, **51 Python modules** totaling **12,114 lines**, plus `scripts/gen_sequence.py` at **409 lines**) is structured into a **5-layer architectural hierarchy**. Dependencies flow overwhelmingly downward from Layer 1 (Entrypoints) to Layer 5 (Foundation / Leaf Utilities), with a small set of deliberate cross-layer seams analyzed in [Section 5](#5-coupling-cross-layer--deferred-import-analysis).
 
 | Layer | Architectural Role | Modules Included | Module Count | Total Lines |
 |---|---|---|---|---:|
 | **Layer 1: Entrypoints, Registries & CLI Engines** | Process startup, FastMCP singleton & tool registration facade, standalone CLI workflows (`nina-archive`, `nina-purge`, `nina-pin-id`), and offline sequence generation (`scripts/gen_sequence.py`). | `__init__.py`, `__main__.py`, `app.py`, `server.py`, `archive.py`, `purge.py`, `pin_id.py`, `scripts/gen_sequence.py` | 8 | 2,965 |
-| **Layer 2: MCP Tool Controllers (`nina_planner/tools/`)** | The 22 `@mcp.tool()` endpoints and their domain-specific orchestration helpers (`lifecycle`, `equipment`, `sky`, `sequence`, `plans`). | `tools/__init__.py`, `tools/lifecycle.py`, `tools/equipment.py`, `tools/sky.py`, `tools/sequence.py`, `tools/plans.py` | 6 | 3,096 |
+| **Layer 2: MCP Tool Controllers (`nina_planner/tools/`)** | The 23 `@mcp.tool()` endpoints and their domain-specific orchestration helpers (`lifecycle`, `equipment`, `sky`, `sequence`, `plans`). | `tools/__init__.py`, `tools/lifecycle.py`, `tools/equipment.py`, `tools/sky.py`, `tools/sequence.py`, `tools/plans.py` | 6 | 3,096 |
 | **Layer 3: Domain Services & Sequence Compiler** | Plan validation & discovery (`plan_utils.py`), frame attribution & remaining-count math (`progress.py`), imaging root & CSV readers (`metadata.py`, `imaging.py`), spherical mosaic math (`mosaic.py`), custom skyline interpolation (`horizon.py`), offline DSO catalog (`dso_catalog.py`), sequence state projection (`sequence_state.py`), and the 4-layer JSON.NET sequence compiler (`sequence/*.py`). | `plan_utils.py`, `progress.py`, `metadata.py`, `imaging.py`, `mosaic.py`, `horizon.py`, `dso_catalog.py`, `sequence_state.py`, `sequence/__init__.py`, `sequence/targets.py`, `sequence/variants.py`, `sequence/builders.py`, `sequence/instructions.py`, `sequence/nodes.py` | 14 | 4,110 |
 | **Layer 4: Schemas & Data Models (`nina_planner/models/`)** | Strict caller/plan-file Pydantic schemas (`StrictModel`, `ObservationPlan`, `SequenceRequest`, `Pointing`) and tolerant N.I.N.A. REST API normalizers (`ObservatoryProfile`, `ObservatoryEquipment`, `FrameStats`, and 11 device models). | `models/__init__.py`, `models/strict.py`, `models/plan.py`, `models/pointing.py`, `models/frame.py`, `models/request.py`, `models/profile.py`, `models/observatory.py`, `models/camera.py`, `models/mount.py`, `models/meridian.py`, `models/focuser.py`, `models/filter_wheel.py`, `models/guider.py`, `models/rotator.py`, `models/dome.py`, `models/switch.py`, `models/flat_device.py`, `models/weather.py`, `models/safety_monitor.py` | 20 | 1,750 |
 | **Layer 5: Foundation / Leaf Utilities** | Import-time environment configuration (`config.py`), async HTTP client & sequence start/stop barriers (`client.py`), ASCOM sentinel & timestamp coercions (`nina_utils.py`), and Windows/WSL process interop (`system_time.py`). | `config.py`, `client.py`, `nina_utils.py`, `system_time.py` | 4 | 597 |
@@ -19,7 +21,7 @@ The `nina_planner` codebase (`.opencode/local/mcps/nina_planner/nina_planner/`, 
 ### 1.1 Architectural Layering Rules
 
 1. **Acyclic Tool Registration (`server.py` -> `tools/*` -> `app.py`):**
-   `app.py` (`lines 10-21`) defines the `mcp = FastMCP(name="nina-planner", ...)` singleton with **zero internal imports**. All five `tools/*.py` modules import `from ..app import mcp` to register their `@mcp.tool()` functions, while `server.py` imports `mcp` and the 22 tool functions to trigger registration and re-export `__all__`. No module in `tools/` ever imports `server.py`.
+   `app.py` defines the `mcp = FastMCP(name="nina-planner", ...)` singleton with **zero internal imports**. All five `tools/*.py` modules import `from ..app import mcp` to register their `@mcp.tool()` functions, while `server.py` imports `mcp` and all 23 tool functions to trigger registration and re-export 24 symbols in `__all__`. No module in `tools/` ever imports `server.py`.
 2. **CLI Independence from MCP Server Startup (`__init__.py`):**
    `nina_planner/__init__.py` (`line 1`) contains only a package docstring and performs no imports. Consequently, invoking `nina-archive` (`nina_planner.archive:main`), `nina-purge` (`nina_planner.purge:main`), or `nina-pin-id` (`nina_planner.pin_id:main`) imports only the modules required by that CLI without importing `server.py`, `tools/sky.py` (Astropy/NumPy), or `sequence/*`.
 3. **Pure In-Memory Sequence Compiler (`sequence/*`):**
@@ -46,11 +48,11 @@ Every `.py` module in `nina_planner/` (plus `scripts/gen_sequence.py`) is catalo
 | `nina_planner/__init__.py` | 1 | *(none)* | *(none)* | Implicit package parent for all `nina_planner.*` imports |
 | `nina_planner/__main__.py` | 12 | `.server` (`mcp` at `3`) | *(none)* | Console script `nina-planner = "nina_planner.__main__:main"` (`pyproject.toml:59`) |
 | `nina_planner/app.py` | 21 | *(none)* | **3rd-party:** `mcp.server.fastmcp.FastMCP` (`8`) | `server.py` (`3`), `tools/equipment.py` (`9`), `tools/lifecycle.py` (`10`), `tools/plans.py` (`14`), `tools/sequence.py` (`7`), `tools/sky.py` (`23`) |
-| `nina_planner/server.py` | 61 | `.app` (`mcp` at `3`), `.tools.equipment` (`get_events`, `get_logs`, `get_site_equipment_status`, `get_site_profile` at `4-9`), `.tools.lifecycle` (`get_nina_status`, `start_nina`, `stop_nina` at `10`), `.tools.plans` (`audit_plans`, `get_frame_stats`, `get_nina_settings`, `get_plan_progress`, `list_plans`, `write_plan_file` at `11-18`), `.tools.sequence` (`get_sequence_state`, `load_sequence`, `start_sequence`, `stop_sequence` at `19-24`), `.tools.sky` (`best_targets`, `moon_times`, `resolve_target`, `sun_times`, `target_altitudes` at `25-31`) | *(none)* | `__main__.py` (`3`) |
+| `nina_planner/server.py` | approximate | `.app.mcp`; `.tools.equipment` (`connect_equipment`, `get_events`, `get_logs`, `get_site_equipment_status`, `get_site_profile`); `.tools.lifecycle`; `.tools.plans`; `.tools.sequence`; `.tools.sky` | *(none)* | `__main__.py` |
 | `nina_planner/archive.py` | 2,070 | `.config` (`90`), `.metadata` (`90`), `.plan_utils` (`90`), `.imaging` (`read_imaging_csv`, `read_weather_rows` at `91`), `.models.plan` (`ObservationPlan` at `92`), `.progress` (`filter_metadata_rows`, `is_junk_row`, `path_has_id`, `plan_progress`, `progress_verdict` at `93-99`) | **Stdlib:** `__future__.annotations` (`77`), `argparse` (`79`), `asyncio` (`80`), `csv` (`81`), `hashlib` (`82`), `json` (`83`), `shutil` (`84`), `sys` (`85`), `datetime` (`UTC`, `datetime` at `86`), `pathlib.Path` (`87`), `typing.Any` (`88`) | `purge.py` (`107-116`), console script `nina-archive = "nina_planner.archive:main"` (`pyproject.toml:60`) |
 | `nina_planner/purge.py` | 2,016 | `.config` (`95`), `.metadata` (`95`), `.plan_utils` (`95`), `.archive` (`_MANIFEST_NAME`, `ArchiveError`, `_folder_name`, `_human_bytes`, `_inside`, `_looks_like_plan_file`, and `_select_frames` at `107-116` (plus `completion.plan_done` from `.completion` at `118`)), `.client` (`_sequence_is_running` at `117`), `.imaging` (`_prunable_dir`, `read_imaging_csv` at `118`), `.models.plan` (`ObservationPlan` at `119`) | **Stdlib:** `__future__.annotations` (`84`), `argparse` (`86`), `asyncio` (`87`), `json` (`88`), `shutil` (`89`), `sys` (`90`), `datetime` (`UTC`, `datetime` at `91`), `pathlib.Path` (`92`), `typing.Any` (`93`) | Console script `nina-purge = "nina_planner.purge:main"` (`pyproject.toml:62`) |
 | `nina_planner/pin_id.py` | 166 | `.config` (`36`), `.plan_utils` (`36`) | **Stdlib:** `__future__.annotations` (`27`), `argparse` (`29`), `asyncio` (`30`), `sys` (`31`), `pathlib.Path` (`32`)<br>**3rd-party:** `anyio` (`34`) | Console script `nina-pin-id = "nina_planner.pin_id:main"` (`pyproject.toml:61`) |
-| `scripts/gen_sequence.py` | 409 | `nina_planner` (`client`, `config`, `metadata`, `plan_utils` at `44`), `nina_planner.models.observatory` (`ObservatoryEquipment` at `45`), `nina_planner.models.profile` (`ObservatoryProfile` at `46`), `nina_planner.progress` (`group_verdict`, `plan_progress`, `plan_with_remaining` at `47-51`), `nina_planner.sequence` (`build_sequence_many`, `target_payload_darks`, `target_payload_flats`, `target_payload_lights`, `validate_dark_variant` at `52-58`), `nina_planner.tools.equipment` (`_get_site_equipment_status`, `get_site_profile` at `59-62`), `nina_planner.tools.sequence` (`_full_mode_note` at `63`) | **Stdlib:** `__future__.annotations` (`34`), `argparse` (`36`), `asyncio` (`37`), `json` (`38`), `sys` (`39`), `datetime` (`UTC`, `datetime` at `40`), `typing.Any` (`41`) | Standalone CLI script |
+| `scripts/gen_sequence.py` | 409 | `nina_planner` (`client`, `config`, `metadata`, `plan_utils`), `nina_planner.models.observatory` (`ObservatoryEquipment`), `nina_planner.models.profile` (`ObservatoryProfile`), `nina_planner.progress`, `nina_planner.sequence`, `nina_planner.tools.equipment` (`_get_site_equipment_status`, `get_site_profile`), `nina_planner.tools.sequence` (`_full_mode_note`) | **Stdlib:** `__future__`, `argparse`, `asyncio`, `json`, `sys`, `datetime`, `typing.Any` | Standalone CLI script |
 
 ### 2.2 Layer 2: MCP Tool Controllers (`nina_planner/tools/`)
 
@@ -58,7 +60,7 @@ Every `.py` module in `nina_planner/` (plus `scripts/gen_sequence.py`) is catalo
 |---|---:|---|---|---|
 | `nina_planner/tools/__init__.py` | 1 | *(none)* | *(none)* | Implicit subpackage parent for `nina_planner.tools.*` |
 | `nina_planner/tools/lifecycle.py` | 231 | `..client` (`9`), `..app` (`mcp` at `10`), `..system_time` (`kill_nina_command`, `nina_exe_path`, `schtasks_create_command`, `schtasks_delete_command`, `schtasks_run_command`, `windows_interop_available`, `write_nina_launcher` at `11-19`) | **Stdlib:** `subprocess` (`3`), `collections.abc` (`Awaitable`, `Callable` at `4`), `typing.Any` (`5`)<br>**3rd-party:** `anyio` (`7`) | `server.py` (`10`) |
-| `nina_planner/tools/equipment.py` | 310 | **Top-level:** `..client` (`8`), `..app` (`mcp` at `9`), `..horizon` (`fetch_horizon` at `10`), `..models.observatory` (`ObservatoryEquipment` at `11`), `..models.profile` (`EquipmentConfig`, `FilterInfo`, `ObservatoryProfile`, `OpticalTrainInfo`, `SiteLocationInfo` at `12-18`), `..nina_utils` (`ascom_float`, `ascom_int`, `to_local_display`, `to_snake` at `19`)<br>**Function-scoped (`_get_site_equipment_status` at `85-95`):** `..models.camera` (`CameraDevice` at `85`), `..models.dome` (`DomeDevice` at `86`), `..models.filter_wheel` (`FilterWheelDevice` at `87`), `..models.flat_device` (`FlatDevice` at `88`), `..models.focuser` (`FocuserDevice` at `89`), `..models.guider` (`GuiderDevice` at `90`), `..models.mount` (`MountDevice` at `91`), `..models.rotator` (`RotatorDevice` at `92`), `..models.safety_monitor` (`SafetyMonitorDevice` at `93`), `..models.switch` (`Switch` at `94`), `..models.weather` (`Weather` at `95`) | **Stdlib:** `json` (`3`), `collections.abc` (`Set as AbstractSet` at `4`), `datetime.datetime` (`5`), `typing` (`Any`, `cast` at `6`) | `server.py` (`4-9`), `metadata.py` (`9`), `tools/plans.py` (`31`), `tools/sequence.py` (`21`), `tools/sky.py` (`25`), `scripts/gen_sequence.py` (`59-62`) |
+| `nina_planner/tools/equipment.py` | approximate | Top-level dependencies: `client`, `app.mcp`, `horizon.fetch_horizon`, observatory/profile models, `nina_utils`; `_device_map()` lazily imports the 11 device models. | **Stdlib:** `json`, `collections.abc.Set`, `datetime`, `typing` | `server.py` imports all five equipment tools; `metadata.py`, `tools/plans.py`, `tools/sequence.py`, `tools/sky.py`, `scripts/gen_sequence.py` import equipment symbols (source offsets approximate) |
 | `nina_planner/tools/sky.py` | 862 | `..dso_catalog` (`22`), `..app` (`mcp` at `23`), `..horizon` (`Horizon` at `24`), `.equipment` (`as equipment_tools` at `25`) | **Stdlib:** `math` (`3`), `re` (`4`), `datetime` (`datetime`, `timezone` at `5`), `typing.Any` (`6`)<br>**3rd-party:** `anyio` (`8`), `httpx` (`9`), `numpy as np` (`10`), `astropy.units as u` (`11`), `astropy.coordinates` (`AltAz`, `EarthLocation`, `GeocentricTrueEcliptic`, `SkyCoord`, `get_body`, `get_sun` at `12-19`), `astropy.time.Time` (`20`) | `server.py` (`25-31`) |
 | `nina_planner/tools/sequence.py` | 454 | `..client` (`6`), `..config` (`6`), `..metadata` (`6`), `..plan_utils` (`6`), `..app` (`mcp` at `7`), `..models.observatory` (`ObservatoryEquipment` at `8`), `..models.plan` (`ObservationPlan` at `9`), `..models.profile` (`ObservatoryProfile` at `10`), `..models.request` (`SequenceRequest` at `11`), `..progress` (`group_verdict`, `plan_progress`, `plan_with_remaining` at `12`), `..sequence` (`build_sequence_many`, `target_payload_darks`, `target_payload_flats`, `target_payload_lights`, `validate_dark_variant` at `13-19`), `..sequence_state` (`project_sequence_state` at `20`), `.equipment` (`as equipment_tools` at `21`) | **Stdlib:** `datetime` (`UTC`, `datetime` at `3`), `typing` (`Any`, `cast` at `4`) | `server.py` (`19-24`), `scripts/gen_sequence.py` (`63`) |
 | `nina_planner/tools/plans.py` | 1,410 | `..client` (`13`), `..config` (`13`), `..metadata` (`13`), `..plan_utils` (`13`), `..app` (`mcp` at `14`), `..imaging` (`_prunable_dir`, `_walk_visible` at `15-18`), `..models.frame` (`FrameStats` at `19`), `..models.plan` (`ObservationPlan` at `20`), `..models.profile` (`ObservatoryProfile` at `21`), `..mosaic` (`grid_size`, `pane_fov_arcmins`, `plan_mosaic` at `22`), `..progress` (`_light_target_matches`, `group_verdict`, `is_junk_row`, `path_has_id`, `plan_progress`, `progress_verdict` at `23-30`), `.equipment` (`as equipment_tools` at `31`) | **Stdlib:** `json` (`3`), `os` (`4`), `re` (`5`), `datetime` (`UTC`, `datetime` at `6`), `pathlib.Path` (`7`), `typing.Any` (`8`)<br>**3rd-party:** `anyio` (`10`), `pydantic.ConfigDict` (`11`) | `server.py` (`11-18`) |
@@ -353,7 +355,7 @@ flowchart TD
 
     subgraph ToolsPkg["nina_planner/tools/"]
         TLIFE["tools/lifecycle.py\nstop_nina, start_nina, get_nina_status"]
-        TEQ["tools/equipment.py\nget_site_profile, get_site_equipment_status,\n_get_site_equipment_status, get_events, get_logs"]
+        TEQ["tools/equipment.py\nget_site_profile, get_site_equipment_status,\nconnect_equipment, _get_site_equipment_status,\nget_events, get_logs"]
         TSKY["tools/sky.py\nresolve_target, target_altitudes,\nbest_targets, sun_times, moon_times"]
         TSEQ["tools/sequence.py\nload_sequence, start_sequence,\nstop_sequence, get_sequence_state"]
         TPLANS["tools/plans.py\nget_frame_stats, write_plan_file,\nget_plan_progress, audit_plans,\nlist_plans, get_nina_settings"]
@@ -393,7 +395,7 @@ flowchart TD
         IMG["imaging.py\n(read_imaging_csv, read_weather_rows,\n_prunable_dir)"]
         PROG["progress.py\n(filter_metadata_rows, is_junk_row,\npath_has_id, plan_progress, progress_verdict,\ngroup_verdict, plan_with_remaining)"]
         MPLAN["models/plan.py\n(ObservationPlan)"]
-        TEQ["tools/equipment.py\n(get_site_profile, _get_site_equipment_status)"]
+        TEQ["tools/equipment.py\n(get_site_profile, _get_site_equipment_status,\nconnect_equipment)"]
         TSEQ["tools/sequence.py\n(_full_mode_note)"]
         SEQ["sequence/\n(build_sequence_many, target_payload_*,\nvalidate_dark_variant)"]
     end
@@ -411,30 +413,12 @@ flowchart TD
 
 While the dependency graph is 100% acyclic, four specific import patterns warrant detailed architectural documentation for maintainers and reviewers:
 
-### 5.1 Function-Scoped Device Model Imports in `tools/equipment.py:85-95`
+### 5.1 Lazy Device Model Map in `tools/equipment.py`
 
-Inside `nina_planner/tools/equipment.py`, the private helper `async def _get_site_equipment_status(profile: ObservatoryProfile) -> ObservatoryEquipment` (`lines 82-167`) contains the **only function-scoped `import` statements in the entire codebase** (`lines 85-95`):
+`tools.equipment._device_map()` lazily imports the 11 device-model classes and returns their shared ordered mapping. Both `_get_site_equipment_status()` and `connect_equipment()` use it; importing the tool module does not add the device-model imports at module scope. Source line offsets are approximate during the concurrent implementation.
 
-```python
-async def _get_site_equipment_status(
-    profile: ObservatoryProfile,
-) -> ObservatoryEquipment:
-    from ..models.camera import CameraDevice
-    from ..models.dome import DomeDevice
-    from ..models.filter_wheel import FilterWheelDevice
-    from ..models.flat_device import FlatDevice
-    from ..models.focuser import FocuserDevice
-    from ..models.guider import GuiderDevice
-    from ..models.mount import MountDevice
-    from ..models.rotator import RotatorDevice
-    from ..models.safety_monitor import SafetyMonitorDevice
-    from ..models.switch import Switch
-    from ..models.weather import Weather
-```
-
-- **Why they are function-scoped:**
-  1. **Namespace Locality:** Those 11 device model classes are referenced exclusively to construct the local `DEVICE_MAP` dictionary (`equipment.py:99-111`) inside `_get_site_equipment_status`. Keeping them inside `_get_site_equipment_status` keeps `tools/equipment.py`'s module-level imports (`lines 11-18`) restricted to the types that appear in public `@mcp.tool()` signatures (`ObservatoryEquipment` and `ObservatoryProfile` + its sub-models).
-  2. **Note on Runtime Import Timing:** These function-scoped imports are **not** needed to break a circular import (none of the 11 device models import `tools/*`), nor do they defer loading those 11 modules at startup: `tools/equipment.py:11` already executes `from ..models.observatory import ObservatoryEquipment` at module import time, and `models/observatory.py:7-17` imports all 11 device classes at the top level. Thus, when `_get_site_equipment_status` runs, lines `85-95` are fast $O(1)$ `sys.modules` attribute bindings.
+- **Namespace Locality:** The device model classes are needed to construct equipment models and connect paths, while the tool module's public signatures use the aggregate model (`ObservatoryEquipment`).
+- **Import Timing:** The lazy provider preserves function-scoped model imports while giving the read and explicit connector one consistent device-map ordering. The status helper itself takes no profile argument, reads only `/equipment/info`, and issues no `/connect` request.
 
 ### 5.2 Upward Cross-Layer Import: `metadata.py:9` -> `tools/equipment.py`
 

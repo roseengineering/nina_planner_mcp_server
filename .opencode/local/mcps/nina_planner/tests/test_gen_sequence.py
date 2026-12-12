@@ -135,7 +135,7 @@ class GenSequenceScriptTest(unittest.TestCase):
         async def fake_profile():
             return profile
 
-        async def fake_equipment(_profile_arg):
+        async def fake_equipment():
             return equipment
 
         out, err = io.StringIO(), io.StringIO()
@@ -420,6 +420,42 @@ class GenSequenceScriptTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(out, "")
         self.assertIn("cannot park", err)
+
+    def test_reported_disconnected_mount_requires_explicit_connect(self):
+        """A disconnected mount gets the connect instruction, not park error."""
+        equipment = ObservatoryEquipment(
+            mount=MountDevice(connected=False, name="m", can_park=True),
+            camera=CameraDevice(connected=True, name="cam"),
+        )
+        api_get = AsyncMock()
+        with patch.object(self.script.client, "api_get", api_get):
+            code, out, err = self._run(str(self.plan), equipment=equipment)
+
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn(
+            "Mount is reported but disconnected — run connect_equipment first.",
+            err,
+        )
+        self.assertFalse(
+            any(
+                call.args and call.args[0].endswith("/connect")
+                for call in api_get.await_args_list
+            )
+        )
+
+    def test_equipment_read_failure_is_refused(self):
+        """An unknown equipment read is surfaced instead of a park refusal."""
+        equipment = ObservatoryEquipment(error="equipment endpoint unavailable")
+        code, out, err = self._run(str(self.plan), equipment=equipment)
+
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("equipment endpoint unavailable", err)
+        self.assertTrue(
+            "read" in err.lower() or "equipment" in err.lower(),
+            err,
+        )
 
     # ------------------------------------------------------- remaining mode
 

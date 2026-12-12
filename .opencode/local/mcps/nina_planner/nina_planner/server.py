@@ -2,6 +2,7 @@
 
 from .app import mcp
 from .tools.equipment import (
+    connect_equipment,
     get_events,
     get_logs,
     get_site_equipment_status,
@@ -33,6 +34,7 @@ from .tools.sky import (
 __all__ = [
     "audit_plans",
     "best_targets",
+    "connect_equipment",
     "get_events",
     "get_frame_stats",
     "get_logs",

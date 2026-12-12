@@ -7,14 +7,16 @@
 ## 1. All Entrypoints Matrix
 
 The repository exposes **8 executable Python entrypoints** spanning three distinct operational roles:
-1. **Long-Lived MCP Server Process (`nina-planner`):** Runs over standard input/output (`stdio`) under the OpenCode host, serving 22 `@mcp.tool()` functions.
+1. **Long-Lived MCP Server Process (`nina-planner`):** Runs over standard input/output (`stdio`) under the OpenCode host, serving 23 `@mcp.tool()` functions and exporting 24 symbols (23 tools plus `mcp`).
 2. **Packaged Console Script CLIs (`nina-archive`, `nina-purge`, `nina-pin-id`):** Installed into `.opencode/local/mcps/nina_planner/.venv/bin/` via `pyproject.toml:58-63` (`[project.scripts]`) to manage offline plan identity pinning, frame archival, and report-only/staged imaging-root retirement.
 3. **Standalone Repository & Skill Scripts (`scripts/*.py` and `.agents/skills/site-conditions/fetch_conditions.py`):** Invoked directly via a Python interpreter for sequence inspection/loading, `README.md` code-fence synchronization, test fixture capture, and advisory 7-day astronomical weather forecasting.
 
+> `server.py` line references in this document are approximate during concurrent implementation; the imported/exported symbol names and the 23-tool / 24-symbol counts are authoritative.
+
 | # | CLI / Script Name | Invocation Forms | Entrypoint Location (`file:lines`) | `pyproject.toml` Script Binding | Event Loop / Runtime Model | Exit Codes | Primary Responsibility |
 |---:|---|---|---|---|---|---|---|
-| **1a** | **`nina-planner`** (Package Main) | `nina-planner`<br/>`python -m nina_planner` | `.opencode/local/mcps/nina_planner/nina_planner/__main__.py:6-8` (`main`), `11-12` (`__main__` guard) | `nina-planner = "nina_planner.__main__:main"` (`pyproject.toml:59`) | `FastMCP.run()` (`stdio` JSON-RPC 2.0 over AnyIO/asyncio loop) | `0` on clean `stdin` EOF; non-zero on unhandled startup/transport exception | Boots the `nina-planner` MCP server after importing `nina_planner.server` to register all 22 tools on `mcp`. |
-| **1b** | **`nina_planner.server`** (Direct Server Module) | `python -m nina_planner.server` | `.opencode/local/mcps/nina_planner/nina_planner/server.py:60-61` (`if __name__ == "__main__": mcp.run()`) | *(module execution)* | `FastMCP.run()` (`stdio` transport) | `0` on clean `stdin` EOF | Imports `.app.mcp` and all 5 tool modules, exports `__all__` (22 tools + `mcp`, `lines 33-57`), and runs `mcp.run()` when executed directly. |
+| **1a** | **`nina-planner`** (Package Main) | `nina-planner`<br/>`python -m nina_planner` | `.opencode/local/mcps/nina_planner/nina_planner/__main__.py:6-8` (`main`), `11-12` (`__main__` guard) | `nina-planner = "nina_planner.__main__:main"` (`pyproject.toml:59`) | `FastMCP.run()` (`stdio` JSON-RPC 2.0 over AnyIO/asyncio loop) | `0` on clean `stdin` EOF; non-zero on unhandled startup/transport exception | Boots the `nina-planner` MCP server after importing `nina_planner.server` to register all 23 tools on `mcp`. |
+| **1b** | **`nina_planner.server`** (Direct Server Module) | `python -m nina_planner.server` | `.opencode/local/mcps/nina_planner/nina_planner/server.py` (`__main__` guard; source line range approximate) | *(module execution)* | `FastMCP.run()` (`stdio` transport) | `0` on clean `stdin` EOF | Imports `.app.mcp` and all 5 tool modules, exports 24 `__all__` symbols (23 tools plus `mcp`), and runs `mcp.run()` when executed directly. |
 | **2** | **`nina-archive`** | `nina-archive [FLAGS] [PLAN.json ...]`<br/>`python -m nina_planner.archive` | `.opencode/local/mcps/nina_planner/nina_planner/archive.py:1191-1204` (`main` at `1191-1200`, `__main__` at `1203-1204`, `run` at `924-1188`) | `nina-archive = "nina_planner.archive:main"` (`pyproject.toml:60`) | `asyncio.run(run(args))` (`line 1200`) | `0` = $\ge 1$ plan archived or already archived (`1188`)<br/>`1` = any error (`1184`) or 0 archivable plans (`1185-1187`)<br/>`2` = `argparse` CLI usage error | Copies completed plans, attributed lights, pooled calibration frames, joined `WeatherData.csv` + `ImageMetaData.csv` sidecars, diverted own-token `junk/` frames, and a current v3 manifest (v2 remains readable) into `<dest>/<stem>__<plan_id>/`. |
 | **3** | **`nina-purge`** | `nina-purge [FLAGS]`<br/>`python -m nina_planner.purge` | `.opencode/local/mcps/nina_planner/nina_planner/purge.py:1671-1682` (`main` at `1671-1678`, `__main__` at `1681-1682`, `run` at `1246-1668`) | `nina-purge = "nina_planner.purge:main"` (`pyproject.toml:62`) | `asyncio.run(run(args))` (`line 1678`) | `0` = actionable work completed/found (or idempotent `--purge` with nothing left, `1667-1668`)<br/>`1` = errors/refusals (`1659-1660`) or nothing to act on in report-only/`--apply` (`1661-1667`)<br/>`2` = `argparse` CLI usage error | Provides report-only, `--apply`, and `--purge` CLI phases; the CLI never prompts, while the archive-lifecycle skill asks for confirmations before the mutating steps. `--apply --purge` can be combined. `--apply` moves eligible directories into `<root>/.quarantine/`; `--purge` applies the three plan-file gates, calibration-retention gate for physical deletion, and retention-receipt checks for quarantine children. Retained shared calibration does not block plan-file removal. Preserved, released ordinary pooled `DARK/BIAS/FLAT` sources are reclaimed by default after the 365-day minimum age; `--no-purge-calibration` opts out, and `--calibration-retention-days N` changes the age.
 | **4** | **`nina-pin-id`** | `nina-pin-id [--dry-run] PLAN.json [...]`<br/>`python -m nina_planner.pin_id` | `.opencode/local/mcps/nina_planner/nina_planner/pin_id.py:154-166` (`main` at `154-162`, `__main__` at `165-166`, `run` at `126-151`) | `nina-pin-id = "nina_planner.pin_id:main"` (`pyproject.toml:61`) | `asyncio.run(run(args))` (`line 162`) | `0` = all named plans pinned, already pinned, or dry-run (`151`)<br/>`1` = any plan missing, unloadable, or unwritable (`151`)<br/>`2` = `argparse` CLI usage error | Freezes a plan's content-derived hash ID (`plan._base_plan_id()`, `plan-<hex12>`) into its explicit `plan_id` JSON field via `write_text_atomic` before the user edits the plan. |
@@ -52,10 +54,10 @@ sequenceDiagram
 
     rect rgb(235, 245, 255)
         Note over Server,Tools: Step 1: Import `tools/equipment.py` (server.py:4-9)
-        Server->>Tools: `from .tools.equipment import get_events, get_logs, get_site_equipment_status, get_site_profile`
+    Server->>Tools: `from .tools.equipment import connect_equipment, get_events, get_logs, get_site_equipment_status, get_site_profile`
         Tools->>Config: `from .. import client` -> `from . import config` (client.py:22)
         Config->>Config: Evaluate `NINA_ENDPOINT`, `NINA_API_URL`,<br/>`SEQUENCE_START_PATH`, `SEQUENCE_STATE_PATH`, `SEQUENCE_JSON_PATH`,<br/>`NINA_PLANNER_LOG`, `PROJECT_DIR = Path.cwd()` (config.py:10-19)
-        Tools->>App: Register 4 tools via `@mcp.tool()` (equipment.py:170, 179, 292, 301)
+        Tools->>App: Register 5 tools via `@mcp.tool()` (`get_site_equipment_status`, `connect_equipment`, `get_site_profile`, `get_events`, `get_logs`; source offsets approximate)
     end
 
     rect rgb(240, 255, 240)
@@ -88,8 +90,8 @@ sequenceDiagram
         Tools->>App: Register 5 tools via `@mcp.tool()` (sky.py:107, 172, 777, 837, 849)
     end
 
-    Server->>Server: Bind `__all__` (22 tools + `"mcp"`, server.py:33-57)
-    Server-->>Main: Return `mcp` with all 22 tools registered
+    Server->>Server: Bind `__all__` (24 symbols: 23 tools + `"mcp"`)
+    Server-->>Main: Return `mcp` with all 23 tools registered
     Main->>Main: `main()` -> `mcp.run()` (__main__.py:6-8)
     Main<<->>Host: Serve MCP JSON-RPC 2.0 over stdio until EOF
 ```
@@ -114,8 +116,8 @@ sequenceDiagram
      - `NINA_PLANNER_LOG = os.environ.get("NINA_PLANNER_LOG")` (`line 15`)
      - `PROJECT_DIR = Path.cwd()` (`line 19`)
 4. **Tool Module Registration Across 5 Domain Modules (`nina_planner/server.py:4-31`):**
-   - `server.py` imports all 22 `@mcp.tool()` functions in deterministic module order:
-     1. **`tools/equipment.py` (`server.py:4-9`):** Registers `get_site_equipment_status` (`170`), `get_site_profile` (`179`), `get_events` (`292`), and `get_logs` (`301`).
+    - `server.py` imports all 23 `@mcp.tool()` functions in deterministic module order:
+      1. **`tools/equipment.py` (`server.py` source ranges approximate):** Registers `connect_equipment`, `get_site_equipment_status`, `get_site_profile`, `get_events`, and `get_logs`.
      2. **`tools/lifecycle.py` (`server.py:10`):** Registers `stop_nina` (`93`), `start_nina` (`158`), and `get_nina_status` (`191`).
      3. **`tools/plans.py` (`server.py:11-18`):** Registers `get_frame_stats` (`34`), `write_plan_file` (`164`), `get_plan_progress` (`202`), `audit_plans` (`759`), `list_plans` (`1168`), and `get_nina_settings` (`1215`).
      4. **`tools/sequence.py` (`server.py:19-24`):** Registers `load_sequence` (`24`), `stop_sequence` (`419`), `start_sequence` (`426`), and `get_sequence_state` (`437`).

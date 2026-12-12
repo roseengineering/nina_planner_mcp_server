@@ -4,6 +4,8 @@
 
 ---
 
+> **Note:** Source line numbers and ranges in this document are approximate and drift as the module changes; use the named symbols/headings as the authoritative reference.
+
 ## Overview
 
 The sequence subsystem translates declarative `SequenceRequest` entries (`light`, `dark`, `bias`, `flat`) and `ObservationPlan` JSON files into a single runnable N.I.N.A. Advanced Sequencer AST (`SequenceRootContainer`), validates every hardware/plugin/attribution guardrail **before** transmitting the sequence to N.I.N.A., and synchronizes sequence start/stop transitions against N.I.N.A.'s live state endpoints (`/sequence/state` and `/sequence/json`).
@@ -17,14 +19,14 @@ This document traces the three core execution workflows:
 
 ## Workflow 1: Multi-Step Sequence Compilation & Loading (`load_sequence`)
 
-### 1.1 End-to-End Sequence Diagram (`tools/sequence.py:24-416`)
+### 1.1 End-to-End Sequence Diagram (approximate source offsets)
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor Caller as MCP Caller / Night-Loop
-    participant Tool as tools.sequence.load_sequence<br/>(sequence.py:24-63)
-    participant LoadMany as tools.sequence._load_many<br/>(sequence.py:176-416)
+    participant Tool as tools.sequence.load_sequence<br/>(sequence.py, approximate)
+    participant LoadMany as tools.sequence._load_many<br/>(sequence.py, approximate)
     participant ReqModel as SequenceRequest<br/>(models/request.py:38-124)
     participant PlanUtils as plan_utils<br/>(plan_utils.py:65-309)
     participant Variants as sequence.variants<br/>(variants.py:23-114)
@@ -50,19 +52,28 @@ sequenceDiagram
     end
 
     Tool->>LoadMany: await _load_many(requests) (line 63)
-    Note over LoadMany: Initialize lazy per-call memoization dict state = {}<br/>Closures: profile(), equipment(), rows(), now() (lines 189-218)
+    Note over LoadMany: Initialize lazy per-call memoization dict state = {}<br/>Closures: profile(), equipment(), rows(), now()
 
     alt Path A: Empty Request List (requests == []) — Standalone Park / Teardown
         Note over LoadMany: Loop over enumerate(requests) (line 364) does not execute;<br/>payloads = [], lines = []
         Note over LoadMany: Check `if any(payloads) or not requests:` -> True (line 380)
-        LoadMany->>EqTools: eq = await equipment() (line 388 -> profile() -> _get_site_equipment_status)
-        EqTools->>Client: GET /profile/show?active=true, /profile/horizon, /equipment/info
+        LoadMany->>EqTools: eq = await equipment() -> _get_site_equipment_status()
+        EqTools->>Client: GET /equipment/info (read-only; no /connect)
         Client->>NINA: HTTP GETs
-        NINA-->>EqTools: Profile & Equipment JSON
-        LoadMany->>PlanUtils: require_parkable(eq) (line 389; plan_utils.py:152-175)
-        alt not (eq.mount and eq.mount.can_park)
-            PlanUtils-->>Caller: raise ValueError("Mount cannot park (can_park=False)...")
+        NINA-->>EqTools: Equipment JSON
+        alt equipment status has non-null error
+            LoadMany-->>Caller: raise ValueError("cannot read N.I.N.A.'s equipment status: ... Nothing was loaded.")
+            Note over LoadMany: equipment() surfaces the read failure before require_parkable
+        else status read succeeds
+            LoadMany->>PlanUtils: require_parkable(eq) (plan_utils.require_parkable)
+            alt reported mount and not eq.mount.connected
+                PlanUtils-->>Caller: raise ValueError("Mount is reported but disconnected — run connect_equipment first.")
+                Note over Caller: Call connect_equipment(), then retry load_sequence
+            else not (eq.mount and eq.mount.can_park)
+                PlanUtils-->>Caller: raise ValueError("Mount cannot park (can_park=False)...")
+            end
         end
+        Note over LoadMany: Only a successful equipment read continues to compile and load the park sequence
         Note over LoadMany: Sequencer+ check skipped (requests is empty, lines 394-398)
         LoadMany->>Targets: build_sequence_many(eq, []) (line 400; targets.py:85-102)
         Targets->>Targets: _sequence_with_steps(eq, steps=[], step_count=0) (builders.py:474-494)
@@ -85,6 +96,10 @@ sequenceDiagram
                 LoadMany->>PlanUtils: check_pointing_index(plan, pointing_index) (plan_utils.py:139-149)
             end
             LoadMany->>EqTools: eq = await equipment() (line 256, memoized in state["equipment"])
+            opt First equipment() read has non-null status.error
+                LoadMany-->>Caller: raise ValueError("request[i]: cannot read N.I.N.A.'s equipment status: ... Nothing was loaded.")
+                Note over LoadMany: Read-failure branch exits before a park guard can misreport "Mount cannot park"
+            end
             opt action in ("dark", "bias") (lines 264-265)
                 LoadMany->>Variants: validate_dark_variant(request.variant or "wheel", eq, site_profile) (variants.py:89-114)
             end
@@ -120,8 +135,15 @@ sequenceDiagram
         end
 
         alt any(payloads) is True (lines 380-405)
-            LoadMany->>EqTools: eq = await equipment() (line 388)
-            LoadMany->>PlanUtils: require_parkable(eq) (line 389; plan_utils.py:152-175)
+            LoadMany->>EqTools: eq = await equipment() (memoized in state["equipment"])
+            Note over LoadMany: Any status.error already raised from the first equipment() call above; only a successful cached read reaches this guard
+            LoadMany->>PlanUtils: require_parkable(eq) (plan_utils.require_parkable)
+            alt reported mount and not eq.mount.connected
+                PlanUtils-->>Caller: raise ValueError("Mount is reported but disconnected — run connect_equipment first.")
+                Note over Caller: Call connect_equipment(), then retry load_sequence
+            else mount absent or connected but cannot park
+                PlanUtils-->>Caller: existing absent-mount or cannot-park refusal
+            end
             opt Any non-empty payload has action in ("light", "flat") (lines 394-398)
                 LoadMany->>LoadMany: await _require_sequencer_plus() (lines 126-173)
                 LoadMany->>Client: GET /application/plugins (line 145)
@@ -145,7 +167,7 @@ sequenceDiagram
 
 ### 1.2 Detailed Walkthrough of `load_sequence` & `_load_many`
 
-#### Entrypoint & Input Normalization (`tools/sequence.py:24-63`)
+#### Entrypoint & Input Normalization (approximate source offsets)
 1. **List Type Check (`lines 49-53`):** `load_sequence(request: list[SequenceRequest] = [])` verifies `isinstance(request, list)`. Passing a single dict or non-list raises `ValueError` immediately.
 2. **Per-Item Schema & Variant Validation (`lines 54-62`):** Iterates `for i, item in enumerate(request):`. Each item not already a `SequenceRequest` is validated through `SequenceRequest.model_validate(item)` (`models/request.py:38-124`):
    - **Strict Extra-Field Refusal (`models/strict.py:6-16`):** `SequenceRequest` inherits from `StrictModel` (`ConfigDict(extra="forbid")`), rejecting unknown fields (such as passing `max_hfr` on the request instead of in the plan's `quality` block).
@@ -156,12 +178,12 @@ sequenceDiagram
    - Any `ValueError` / `ValidationError` is re-raised as `ValueError(f"request[{i}]: not a valid SequenceRequest: {e}")`.
 3. **Delegation (`line 63`):** Calls `return await _load_many(requests)`.
 
-#### Per-Call Lazy Memoization (`tools/sequence.py:189-218`)
+#### Per-Call Lazy Memoization (approximate source offsets)
 Inside `_load_many(requests)`, a local dictionary `state: dict[str, Any] = {}` backs four async closures so external resources are fetched at most once across all entries in `requests`:
-- `profile()` (`lines 191-194`): Fetches `ObservatoryProfile` via `await equipment_tools.get_site_profile()`.
-- `equipment()` (`lines 196-200`): Fetches `ObservatoryEquipment` via `await equipment_tools._get_site_equipment_status(await profile())`.
-- `rows()` (`lines 202-212`): Reads `ImageMetaData.csv` via `await metadata.read_metadata()`, converting `RuntimeError` or `FileNotFoundError` into a `ValueError` advising the caller to pass `mode='full'` if the imaging root is unavailable.
-- `now()` (`lines 214-218`): Captures `datetime.now(UTC).replace(microsecond=0)` once so every step in the sequence evaluates calibration windows against the same UTC timestamp.
+- `profile()`: Fetches `ObservatoryProfile` via `await equipment_tools.get_site_profile()`.
+- `equipment()` (`equipment()`): Fetches a read-only `ObservatoryEquipment` snapshot via `await equipment_tools._get_site_equipment_status()`. The equipment preflight does not connect devices and surfaces `equipment.error` as a read failure.
+- `rows()`: Reads `ImageMetaData.csv` via `await metadata.read_metadata()`, converting `RuntimeError` or `FileNotFoundError` into a `ValueError` advising the caller to pass `mode='full'` if the imaging root is unavailable.
+- `now()`: Captures `datetime.now(UTC).replace(microsecond=0)` once so every step in the sequence evaluates calibration windows against the same UTC timestamp.
 
 ---
 
@@ -169,7 +191,7 @@ Inside `_load_many(requests)`, a local dictionary `state: dict[str, Any] = {}` b
 When `load_sequence()` or `load_sequence([])` is called:
 1. The per-request `for i, request in enumerate(requests):` loop (`line 364`) does not execute (`payloads = []`, `lines = []`).
 2. The condition `if any(payloads) or not requests:` (`line 380`) evaluates to `True` because `not requests` is `True`.
-3. **Park Capability Gate (`lines 388-389`):** Fetches `eq = await equipment()` and calls `plan_utils.require_parkable(eq)` (`plan_utils.py:152-175`), which verifies `bool(eq.mount and eq.mount.can_park)`. If `False`, raises `ValueError("Mount cannot park (can_park=False) — nothing to park...")` before sending anything to N.I.N.A.
+3. **Park Capability Gate (`plan_utils.require_parkable`):** Fetches `eq = await equipment()` and calls `plan_utils.require_parkable(eq)`. A reported-but-disconnected mount raises `ValueError("Mount is reported but disconnected — run connect_equipment first.")` before any POST. A missing mount or a connected-but-unparkable mount retains the existing `cannot park` / `nothing to park` refusal.
 4. **Plugin Check Skipped (`lines 394-398`):** Because `requests` is empty, `_require_sequencer_plus()` is not called.
 5. **Teardown AST Assembly (`line 400`):** Calls `build_sequence_many(eq, [])` (`sequence/targets.py:85-102`):
    - Computes `steps = []` and `step_count = 0` (`targets.py:100-101`).
@@ -228,7 +250,7 @@ For each entry `(i, request)` in `enumerate(requests)` (`lines 364-375`), `_load
    - `action == "dark"`: `target_payload_darks(plan, eq, site_profile, variant=request.variant or "wheel")` (`sequence/targets.py:108-190`).
    - `action == "flat"`: `target_payload_flats(plan, eq, site_profile, dusk=request.variant == "dusk")` (`sequence/targets.py:196-258`).
 
-7. **Late Guards, Root AST Assembly & POST (`lines 380-416`):**
+7. **Late Guards, Root AST Assembly & POST (approximate source offsets):**
    - If every step in `requests` returned `[]` (all complete or expired in `remaining` mode), `any(payloads) or not requests` is `False` (`line 380`): `_load_many` skips `require_parkable`, `_require_sequencer_plus`, and `load_sequence_payload`, returning `"Nothing to load — every step is already complete; no sequence was sent to N.I.N.A."` (`lines 411-416`).
    - When at least one step produced a non-empty payload:
      1. Calls `plan_utils.require_parkable(eq)` (`lines 388-389`).

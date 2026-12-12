@@ -274,7 +274,7 @@ async def start_nina() -> dict[str, Any]:
 
 #### 3. Outputs & Return Semantics
 - **Returns:** `dict[str, Any]` with a single key:
-  - `"summary": str` — Always `"start_nina: launched NINA into interactive desktop session. Poll get_site_equipment_status() to confirm readiness."` (`lines 183-188`).
+  - `"summary": str` — Reports that N.I.N.A. was launched into the interactive desktop session. The follow-up liveness poll is `get_nina_status()`; once running, call `connect_equipment()` and then `get_site_equipment_status()` for equipment/safety state.
 
 #### 4. Step-by-Step Internal Logic
 
@@ -311,14 +311,14 @@ flowchart TD
 - **Task Scheduler Failures (`line 182`):** Any timeout or nonzero exit in `schtasks /Create` or `schtasks /Run` propagates as a `RuntimeError` from `_launch_nina_interactive`.
 
 #### 7. Complexity & Risk Notes
-- Does **not** block waiting for N.I.N.A.'s GUI and REST API plugin to finish booting; the caller is instructed in `summary` (`line 185`) to poll `get_site_equipment_status()` (or `get_nina_status()`) to confirm readiness.
+- Does **not** block waiting for N.I.N.A.'s GUI and REST API plugin to finish booting. After `start_nina()`, poll `get_nina_status()` for REST liveness; do not use equipment status as the liveness poll. Then call `connect_equipment()` followed by `get_site_equipment_status()`.
 
 ---
 
 ### 2.7 `get_nina_status` (`nina_planner/tools/lifecycle.py:191-231`)
 
 #### 1. Purpose & Architectural Role
-Lightweight, non-throwing MCP tool that probes N.I.N.A.'s REST API liveness (`GET /time`) and local host lifecycle capability (`windows_interop_available()`). Designed as the first check on any wake or recovery flow because it never raises when N.I.N.A. is down and performs zero ASCOM device probes (unlike `get_site_equipment_status`).
+Lightweight, non-throwing MCP tool that probes N.I.N.A.'s REST API liveness (`GET /time`) and local host lifecycle capability (`windows_interop_available()`). Designed as the first check on any wake or recovery flow because it never raises when N.I.N.A. is down and performs zero ASCOM device probes. Operational order is `get_nina_status()` for liveness, `connect_equipment()` for explicit connection, then `get_site_equipment_status()` for current equipment and safety state; status itself is a pure, non-raising `/equipment/info` read and never connects.
 
 #### 2. Signature, Decorators & Inputs
 ```python

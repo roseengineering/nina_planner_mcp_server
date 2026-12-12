@@ -53,7 +53,7 @@
     - `from nina_planner.models.profile import ObservatoryProfile` (`46`)
     - `from nina_planner.progress import group_verdict, plan_progress, plan_with_remaining` (`47-51`)
     - `from nina_planner.sequence import build_sequence_many, target_payload_darks, target_payload_flats, target_payload_lights, validate_dark_variant` (`52-58`)
-    - `from nina_planner.tools.equipment import _get_site_equipment_status, get_site_profile` (`59-62`)
+     - `from nina_planner.tools.equipment import _get_site_equipment_status, get_site_profile` (source offsets approximate)
     - `from nina_planner.tools.sequence import _full_mode_note` (`63`)
 - **Constants & Module-Level Guards:**
   - Import guard (`64-70`): If `nina_planner` cannot be imported from the active Python interpreter, raises `SystemExit` with an actionable error message instructing the user to run via `uv run --project .opencode/local/mcps/nina_planner python scripts/gen_sequence.py <plan.json>`.
@@ -70,7 +70,7 @@ class ScriptError(Exception):
 ```
 
 - **Inheritance:** `builtins.Exception`
-- **Role:** Domain/operational refusal exception raised when N.I.N.A. cannot be reached (`_fetch_profile`, `_fetch_equipment`), the plan file fails to load (`_generate`), imaging metadata cannot be read in `--mode remaining` (`_generate`), the `FilePattern` lacks `$$TARGETNAME$$` (`_generate`), or N.I.N.A. rejects the POSTed sequence under `--load` (`_run`). Caught alongside `ValueError` in `main()` (`400-402`) to print `✗ <message>` to `stderr` and return exit code `1`.
+- **Role:** Domain/operational refusal exception raised when the profile cannot be fetched (`_fetch_profile`), `_fetch_equipment` converts a non-null equipment-status error (the status helper itself never raises for a read failure), a genuine exception escapes `_fetch_equipment`, the plan file fails to load (`_generate`), imaging metadata cannot be read in `--mode remaining` (`_generate`), the `FilePattern` lacks `$$TARGETNAME$$` (`_generate`), or N.I.N.A. rejects the POSTed sequence under `--load` (`_run`). Caught alongside `ValueError` in `main()` (`400-402`) to print `✗ <message>` to `stderr` and return exit code `1`.
 
 ---
 
@@ -102,28 +102,28 @@ class ScriptError(Exception):
 
 ---
 
-#### 1.3.2 `_fetch_equipment` at `scripts/gen_sequence.py:91-96`
+#### 1.3.2 `_fetch_equipment` (`scripts/gen_sequence.py:_fetch_equipment`; source offsets approximate)
 
 1. **Purpose & Architectural Role:**
-   Asynchronously probes N.I.N.A.'s equipment status using the active `ObservatoryProfile`, auto-connecting any configured hardware device that is present in the profile but currently disconnected.
+   Asynchronously obtains a read-only equipment snapshot from `/equipment/info`. It does not connect devices and takes no profile argument.
 2. **Signature, Decorators & Inputs:**
    ```python
-   async def _fetch_equipment(profile: ObservatoryProfile) -> ObservatoryEquipment:
+    async def _fetch_equipment() -> ObservatoryEquipment:
    ```
    - **Decorators:** None.
    - **Parameters:**
-     - `profile: ObservatoryProfile` — The active observatory profile fetched by `_fetch_profile()`, used by `_get_site_equipment_status` to determine which devices are configured (`profile.equipment`).
+      - None.
 3. **Outputs & Return Semantics:**
    - **Returns:** `ObservatoryEquipment` — The aggregated equipment snapshot across all 11 N.I.N.A. hardware endpoints.
 4. **Step-by-Step Internal Logic:**
-   1. Enters `try` block (`93`) and awaits `_get_site_equipment_status(profile)` (`94`).
-   2. On any `Exception as exc` (`95`), raises `ScriptError(f"cannot read N.I.N.A.'s equipment status: {exc}") from exc` (`96`).
+    1. Enters the existing `try` block and awaits `_get_site_equipment_status()`.
+    2. The helper returns `/equipment/info` read failures in `ObservatoryEquipment.error` and never raises for them. If `status.error` is non-null, `_fetch_equipment` raises `ScriptError("cannot read N.I.N.A.'s equipment status: ...")`; its `except` wrapper separately converts genuine exceptions escaping the helper to `ScriptError` too.
 5. **Side Effects & I/O:**
-   - Queries N.I.N.A. equipment endpoints over HTTP and **auto-connects** present-but-disconnected devices (issuing `/connect` calls inside `_get_site_equipment_status`). Because of this hardware side effect, `_generate` deliberately delays calling `_fetch_equipment` until after cheap plan and profile validations pass (`126-132`).
+    - Performs a pure `GET /equipment/info` snapshot and never calls `/equipment/<device>/connect`. A successful-read `None` slot means N.I.N.A. did not report that device unless `warnings` names it—in that case the reported section could not be modelled and its state is unknown, never absent or safe; a non-null `error` means the read failed, every slot is `None`, and connectivity/safety are unknown and unsafe.
 6. **Error Handling & Edge Cases:**
-   - Wraps any downstream HTTP or validation exception into `ScriptError`.
+     - Wraps genuine exceptions escaping the helper into `ScriptError`; read failures are converted from the helper's returned `ObservatoryEquipment.error` as described above.
 7. **Complexity & Risk Notes:**
-   - $O(D)$ sequential/concurrent device HTTP probes inside `_get_site_equipment_status` ($D = 11$ device categories).
+    - One `/equipment/info` request and model construction over up to 11 device categories.
 
 ---
 
@@ -155,7 +155,8 @@ class ScriptError(Exception):
       - Calls `plan_utils.validate_position_angle(plan, profile)` (`129`) to ensure rotation requests match rotator presence in the profile.
       - If `action == "light"`, calls `plan_utils.check_pointing_index(plan, pointing_index)` (`130-131`) to verify `1 <= pointing_index <= len(plan.pointings)`.
    4. **Equipment Fetch & Capability Validations (`132-143`):**
-      - Awaits `equipment = await _fetch_equipment(profile)` (`132`).
+       - Awaits `equipment = await _fetch_equipment()` after cheap plan/profile validations.
+        - `_fetch_equipment` never connects and surfaces `ObservatoryEquipment.error` as a read-failure `ScriptError` before the park guard, so a failed equipment read cannot become a misleading `Mount cannot park` refusal. If the mount is reported but disconnected, `require_parkable` rejects with `Mount is reported but disconnected — run connect_equipment first.` Call the `connect_equipment` tool explicitly, then rerun the CLI.
       - If `action in ("dark", "bias")`, calls `validate_dark_variant(variant or "wheel", equipment, profile)` (`133-137`) so even the default `"wheel"` variant is verified against the hardware/profile.
       - If `action == "light"`, calls `plan_utils.require_light_capabilities(profile)` (`138-143`) to ensure plate solver, guider, and focuser are configured in the profile.
    5. **Mode Branching (`145-206`):**
@@ -188,7 +189,7 @@ flowchart TD
     Start(["_generate(args)"]) --> Init["Extract action, group, variant,\npointing_index (default 1), where, label\n(lines 110-118)"]
     Init --> FetchProf["profile = await _fetch_profile()\nplan = await plan_utils.load_plan(args.plan)\n(lines 120-124)"]
     FetchProf --> PreVal["validate_filters(plan, profile)\nvalidate_position_angle(plan, profile)\nIf light: check_pointing_index(plan, pointing_index)\n(lines 128-131)"]
-    PreVal --> FetchEq["equipment = await _fetch_equipment(profile)\n(line 132)"]
+    PreVal --> FetchEq["equipment = await _fetch_equipment()\nread-only /equipment/info snapshot"]
     FetchEq --> ActionVal{"action?"}
     ActionVal -->|dark / bias| ValDark["validate_dark_variant(variant or 'wheel', equipment, profile)\n(lines 133-137)"]
     ActionVal -->|light| ValLight["require_light_capabilities(profile)\n(lines 138-143)"]
@@ -224,10 +225,10 @@ flowchart TD
 
 5. **Side Effects & I/O:**
    - Reads the plan JSON file from disk (`plan_utils.load_plan`).
-   - Performs HTTP GETs to N.I.N.A. (`_fetch_profile`, `_fetch_equipment`) and may auto-connect disconnected hardware via `_fetch_equipment`.
+    - Performs HTTP GETs to N.I.N.A. (`_fetch_profile`, `_fetch_equipment`); equipment status is read-only and no connection request is issued.
    - Reads `ImageMetaData.csv` / `AcquisitionDetails.csv` from the imaging root on disk when `args.mode == "remaining"` (`metadata.read_metadata`) or inside `_full_mode_note` when `args.mode == "full"`.
 6. **Error Handling & Edge Cases:**
-   - **Fail-Fast Ordering (`126-132`):** Filter, position-angle, and pointing-index validations run *before* `_fetch_equipment(profile)` so a malformed plan never triggers hardware auto-connection on the way to failing.
+    - **Fail-Fast Ordering:** Filter, position-angle, and pointing-index validations run before the read-only `_fetch_equipment()` snapshot. Neither it nor `_generate` connects hardware.
    - **Expired Calibration Window (`165-181`):** Distinguishes `remaining_count == 0` caused by `expired_with_deficit` from genuine completion via `group_verdict(item)`, returning `sequence = None` with a diagnostic note rather than falsely claiming completion or raising an error.
    - **Validation Exceptions:** Downstream helpers (`validate_filters`, `validate_position_angle`, `check_pointing_index`, `validate_dark_variant`, `require_light_capabilities`, `require_parkable`, `target_payload_*`) raise `ValueError` on refusal, which propagates out of `_generate` and is caught alongside `ScriptError` in `main()` (`400`).
 7. **Complexity & Risk Notes:**

@@ -10,7 +10,7 @@ The equipment, safety, and lifecycle subsystem forms the operational bridge betw
 
 1. **Workflow 1: N.I.N.A. Application Lifecycle (`get_nina_status`, `start_nina`, `stop_nina`)** — Probes N.I.N.A.'s REST API (`GET /time`) as the authoritative liveness oracle, checks host Windows process interop (`windows_interop_available`), launches `NINA.exe` into the interactive Windows desktop session via a sanitized `.cmd` launcher and one-shot Task Scheduler task (`schtasks.exe /Create ... /IT`), and terminates `NINA.exe` via `taskkill.exe /F /IM NINA.exe` with post-kill REST API shutdown verification.
 2. **Workflow 2: Profile & Custom Horizon Discovery (`get_site_profile`)** — Reads N.I.N.A.'s active profile (`GET /profile/show?active=true`) and custom horizon (`GET /profile/horizon`), validates filter-wheel slot indices, computes optical train field of view (`OpticalTrainInfo._compute_fov`), and maps Windows save paths onto the local host filesystem (`ObservatoryProfile.local_image_save_path` via `imaging.windows_to_local`).
-3. **Workflow 3: Equipment Auto-Connect & Safety Gate (`get_site_equipment_status`)** — Cross-references live `/equipment/info` telemetry against `profile.equipment` (`has_*` flags), triggers `GET /equipment/<device>/connect` for any configured-but-disconnected device (raising a retryable `RuntimeError("Equipment connecting: ...")`), normalizes ASCOM sentinels (`"NaN"`, `"N/A"`, `.NET DateTime.MinValue`, `24.0h` flip countdown) into typed Pydantic device models, and exposes the canonical safety/park/home invariants (`safety_monitor.is_safe`, `mount.can_park`, `mount.can_find_home`, `mount.is_parked`).
+3. **Workflow 3: Equipment Status Read, Explicit Connection & Safety Gate** — `get_site_equipment_status` is a non-raising, hardware-pure read of `/equipment/info` and never calls `/equipment/<device>/connect`. `connect_equipment` is the explicit mutator: it concurrently connects reported present-but-disconnected devices with a 90 s per-device budget and structured per-device results. The read normalizes ASCOM sentinels (`"NaN"`, `"N/A"`, `.NET DateTime.MinValue`, `24.0h` flip countdown) into typed Pydantic device models and exposes safety/park/home invariants.
 4. **Workflow 4: Event History & Application Log Reconstruction (`get_events` & `get_logs`)** — Retrieves N.I.N.A.'s `/event-history` and `/application/logs?lineCount=1000`, normalizes timestamps and keys via `_convert_to_met`, filters records to a `since`-second lookback window against host-local time, formats surviving timestamps via `nina_utils.to_local_display`, and bridges quiet-gap wake windows (`[get_events(since=N) · M routine events waiting]`) from the `nina_notify` plugin.
 
 ---
@@ -167,7 +167,7 @@ stateDiagram-v2
     }
 
     DownLocal --> Launching : start_nina() (lines 181-182)
-    Launching --> UpLocal : Poll get_site_equipment_status() /\nget_nina_status() until GET /time succeeds
+    Launching --> UpLocal : Poll get_nina_status() until GET /time succeeds
 
     state "Terminating & Verifying Shutdown\n(stop_nina, lines 122-155)" as Stopping {
         direction LR
@@ -229,13 +229,15 @@ stateDiagram-v2
 
 ## Workflow 2: Profile & Custom Horizon Discovery (`get_site_profile`)
 
-### 2.1 End-to-End Sequence Diagram (`tools/equipment.py:179-289`)
+### 2.1 End-to-End Sequence Diagram (`get_site_profile`; source offsets approximate)
+
+Equipment-module line references in the following traces are approximate; symbol names identify the current behavior.
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor Caller as MCP Caller / Internal Tool<br/>(equipment, sequence, sky, plans, metadata)
-    participant EqTool as tools.equipment.get_site_profile<br/>(equipment.py:179-289)
+    participant EqTool as tools.equipment.get_site_profile<br/>(source offsets approximate)
     participant Client as client<br/>(client.py:118-134)
     participant NINA as N.I.N.A. REST API<br/>(/v2/api)
     participant Utils as nina_utils<br/>(nina_utils.py:33-71)
@@ -249,32 +251,32 @@ sequenceDiagram
     NINA-->>Client: {"Success": true, "Response": {AstrometrySettings, TelescopeSettings, CameraSettings, ...}}
     Client-->>EqTool: raw profile dict
 
-    EqTool->>EqTool: Extract 15 settings sub-dicts (lines 184-202)
-    EqTool->>Utils: ascom_float(camera.get("PixelSize")) or 0 (line 203)
-    EqTool->>Utils: ascom_int(camera.get("Gain")) or 0 (line 204)
-    EqTool->>ProfModel: SiteLocationInfo(latitude_deg, longitude_deg, elevation_m) (lines 208-212)
+    EqTool->>EqTool: Extract 15 settings sub-dicts (source offsets approximate)
+    EqTool->>Utils: ascom_float(camera.get("PixelSize")) or 0 (source offsets approximate)
+    EqTool->>Utils: ascom_int(camera.get("Gain")) or 0 (source offsets approximate)
+    EqTool->>ProfModel: SiteLocationInfo(latitude_deg, longitude_deg, elevation_m) (source offsets approximate)
 
-    EqTool->>ProfModel: OpticalTrainInfo(telescope_name, focal_length_mm, focal_ratio,<br/>pixel_size_microns, default_gain, camera_xsize_px, camera_ysize_px) (lines 214-222)
+    EqTool->>ProfModel: OpticalTrainInfo(telescope_name, focal_length_mm, focal_ratio,<br/>pixel_size_microns, default_gain, camera_xsize_px, camera_ysize_px) (source offsets approximate)
     activate ProfModel
     ProfModel->>ProfModel: _compute_fov() (@model_validator mode="after", profile.py:86-91)
     ProfModel->>ProfModel: fov_deg() (profile.py:58-84)<br/>sensor_mm = px * microns / 1000.0<br/>fov = degrees(2 * atan2(sensor_mm / 2, focal_length_mm))
     ProfModel->>ProfModel: self.field_of_view_deg = (round(fov[0], 4), round(fov[1], 4))
     deactivate ProfModel
 
-    loop For each f in filter_wheel.get("FilterWheelFilters", []) (lines 225-249)
-        EqTool->>Utils: position = ascom_int(f.get("Position")) (line 230)
-        alt position is None or TypeError/ValueError (lines 231-241)
-            EqTool->>Client: log_payload("get_site_profile: skipping filter", ...) (lines 237-240)
+    loop For each f in filter_wheel.get("FilterWheelFilters", []) (source offsets approximate)
+        EqTool->>Utils: position = ascom_int(f.get("Position")) (source offsets approximate)
+        alt position is None or TypeError/ValueError (source offsets approximate)
+            EqTool->>Client: log_payload("get_site_profile: skipping filter", ...) (source offsets approximate)
             Note over EqTool: Drop filter so validate_filters fails cleanly by name
-        else valid integer position (lines 242-249)
-            EqTool->>Utils: focus_offset = ascom_int(f.get("FocusOffset")) (line 243, None on error)
-            EqTool->>ProfModel: FilterInfo(name=name, position=position, focus_offset=focus_offset) (line 248)
+        else valid integer position (source offsets approximate)
+            EqTool->>Utils: focus_offset = ascom_int(f.get("FocusOffset")) (source offsets approximate; None on error)
+            EqTool->>ProfModel: FilterInfo(name=name, position=position, focus_offset=focus_offset) (source offsets approximate)
         end
     end
 
-    EqTool->>ProfModel: EquipmentConfig(has_mount, has_guider, has_camera, has_focuser,<br/>has_filter_wheel, has_flat_device, has_rotator, has_dome, has_weather,<br/>has_safety_monitor, has_switch) via _exists() (lines 251-269)
+    EqTool->>ProfModel: EquipmentConfig(has_mount, has_guider, has_camera, has_focuser,<br/>has_filter_wheel, has_flat_device, has_rotator, has_dome, has_weather,<br/>has_safety_monitor, has_switch) via _exists() (source offsets approximate)
 
-    EqTool->>HorizonMod: fetch_horizon(str(astrometry.get("HorizonFilePath") or "")) (line 286 -> horizon.py:123-136)
+    EqTool->>HorizonMod: fetch_horizon(str(astrometry.get("HorizonFilePath") or "")) (get_site_profile -> horizon.py:123-136)
     activate HorizonMod
     HorizonMod->>Client: api_get("/profile/horizon") (horizon.py:132)
     Client->>NINA: GET /profile/horizon
@@ -291,50 +293,50 @@ sequenceDiagram
     HorizonMod-->>EqTool: Horizon instance (is_custom = len(points) >= 2)
     deactivate HorizonMod
 
-    EqTool->>ProfModel: ObservatoryProfile(..., image_save_path, equipment, horizon) (lines 271-287)
-    EqTool->>ProfModel: profile.model_dump_json(indent=2) (line 288)
+    EqTool->>ProfModel: ObservatoryProfile(..., image_save_path, equipment, horizon) (source offsets approximate)
+    EqTool->>ProfModel: profile.model_dump_json(indent=2) (source offsets approximate)
     activate ProfModel
     ProfModel->>ProfModel: local_image_save_path (@computed_field, profile.py:119-128)
     ProfModel->>Imaging: windows_to_local(self.image_save_path) (imaging.py:65-81)
     Imaging-->>ProfModel: Path mapped via NINA_DRIVE_MOUNT or /mnt/<drive> (unchanged on win32)
     deactivate ProfModel
-    EqTool->>Client: log_payload("Profile:", ...) (line 288)
-    EqTool-->>Caller: ObservatoryProfile (line 289)
+    EqTool->>Client: log_payload("Profile:", ...) (source offsets approximate)
+    EqTool-->>Caller: ObservatoryProfile
 ```
 
 ---
 
 ### 2.2 Step-by-Step Trace & Key Model Derivations
 
-1. **Active Profile Fetch & Sub-Section Extraction (`tools/equipment.py:182-206`):**
-   - Calls `raw = await client.api_get("/profile/show?active=true")` (`line 182`) and extracts 15 settings dictionaries (`AstrometrySettings`, `TelescopeSettings`, `CameraSettings`, `FilterWheelSettings`, `ImageFileSettings`, `PlateSolveSettings`, `FramingAssistantSettings`, `GuiderSettings`, `RotatorSettings`, `DomeSettings`, `WeatherDataSettings`, `SafetyMonitorSettings`, `FocuserSettings`, `SwitchSettings`, `FlatDeviceSettings`).
-   - Coerces `pixel_size = ascom_float(camera.get("PixelSize")) or 0` (`line 203`) and `gain = ascom_int(camera.get("Gain")) or 0` (`line 204`) so ASCOM `"NaN"` sentinels normalize cleanly to `0` rather than raising `ValueError`.
+1. **Active Profile Fetch & Sub-Section Extraction (`get_site_profile`; source offsets approximate):**
+   - Calls `raw = await client.api_get("/profile/show?active=true")` and extracts 15 settings dictionaries (`AstrometrySettings`, `TelescopeSettings`, `CameraSettings`, `FilterWheelSettings`, `ImageFileSettings`, `PlateSolveSettings`, `FramingAssistantSettings`, `GuiderSettings`, `RotatorSettings`, `DomeSettings`, `WeatherDataSettings`, `SafetyMonitorSettings`, `FocuserSettings`, `SwitchSettings`, `FlatDeviceSettings`).
+   - Coerces `pixel_size = ascom_float(camera.get("PixelSize")) or 0` and `gain = ascom_int(camera.get("Gain")) or 0` so ASCOM `"NaN"` sentinels normalize cleanly to `0` rather than raising `ValueError`.
 2. **Optical Train & Exact FOV Trigonometry (`models/profile.py:46-91`):**
-   - `OpticalTrainInfo` runs `_compute_fov()` (`@model_validator(mode="after")` at `models/profile.py:86-91`) upon construction (`tools/equipment.py:214-222`).
+   - `OpticalTrainInfo` runs `_compute_fov()` (`@model_validator(mode="after")` at `models/profile.py:86-91`) upon construction by `get_site_profile`.
    - `_compute_fov()` delegates to `fov_deg()` (`models/profile.py:58-84`), the single source of truth for FOV trigonometry shared with `mosaic.pane_fov_arcmins` (`mosaic.py:29-55`):
      - If any of `focal_length_mm`, `pixel_size_microns`, `camera_xsize_px`, or `camera_ysize_px` is `None` or `<= 0`, `fov_deg()` returns `None` (`lines 69-79`), preventing division by zero or a bogus `180.0°` FOV when `focal_length_mm == 0`.
      - Otherwise computes physical sensor dimensions in millimetres (`sensor_width_mm = xsize * pixel_size / 1000.0`, `sensor_height_mm = ysize * pixel_size / 1000.0`) and gnomonic angular FOV:
        $$\text{fov\_x} = \operatorname{degrees}\!\left(2.0 \cdot \operatorname{atan2}\!\left(\frac{\text{sensor\_width\_mm}}{2.0},\; \text{focal\_length}\right)\right)$$
        $$\text{fov\_y} = \operatorname{degrees}\!\left(2.0 \cdot \operatorname{atan2}\!\left(\frac{\text{sensor\_height\_mm}}{2.0},\; \text{focal\_length}\right)\right)$$
      - `_compute_fov()` stores `(round(fov[0], 4), round(fov[1], 4))` on `self.field_of_view_deg` (`lines 89-90`).
-3. **Filter Slot Validation (`tools/equipment.py:224-249`) & `ObservatoryProfile.filter_position` (`models/profile.py:130-143`):**
+3. **Filter Slot Validation (`get_site_profile`; source offsets approximate) & `ObservatoryProfile.filter_position` (`models/profile.py:130-143`):**
    - Iterates over `filter_wheel.get("FilterWheelFilters", [])`.
-   - Each filter's `"Position"` is parsed via `ascom_int(f.get("Position"))` (`line 230`). If `position is None` or raises `(TypeError, ValueError)`, the filter is **dropped** and logged via `client.log_payload("get_site_profile: skipping filter", ...)` (`lines 233-241`). Dropping a filter with a corrupt slot ensures `plan_utils.validate_filters` rejects any plan naming that filter at validation time instead of driving the physical filter wheel to slot `0` mid-sequence.
-   - By contrast, `"FocusOffset"` is metadata: if `ascom_int(f.get("FocusOffset"))` fails, `focus_offset` defaults to `None` and the filter is kept (`lines 242-246`).
-4. **Profile Equipment Capability Flags (`_exists`, `tools/equipment.py:251-269`):**
+   - Each filter's `"Position"` is parsed via `ascom_int(f.get("Position"))`. If `position is None` or raises `(TypeError, ValueError)`, the filter is **dropped** and logged via `client.log_payload("get_site_profile: skipping filter", ...)`. Dropping a filter with a corrupt slot ensures `plan_utils.validate_filters` rejects any plan naming that filter at validation time instead of driving the physical filter wheel to slot `0` mid-sequence.
+   - By contrast, `"FocusOffset"` is metadata: if `ascom_int(f.get("FocusOffset"))` fails, `focus_offset` defaults to `None` and the filter is kept.
+4. **Profile Equipment Capability Flags (`_exists` inside `get_site_profile`; source offsets approximate):**
    - `_exists(section, field, skip=frozenset({"No_Device"}))` returns `True` iff `section.get(field)` is not `None`, not in `skip`, and `!= ""`.
    - Builds `EquipmentConfig` (`models/profile.py:30-43`):
-     - `has_mount`: `_exists(telescope, "MountName") or _exists(telescope, "Name")` (`line 258`)
-     - `has_guider`: `_exists(guider, "GuiderName", {"No_Guider", "No_Device"})` (`line 259`)
-     - `has_camera`, `has_focuser`, `has_filter_wheel`, `has_flat_device`, `has_rotator`, `has_dome`, `has_weather`, `has_safety_monitor`, `has_switch`: `_exists(<section>, "Id")` (`lines 260-268`).
+     - `has_mount`: `_exists(telescope, "MountName") or _exists(telescope, "Name")`
+     - `has_guider`: `_exists(guider, "GuiderName", {"No_Guider", "No_Device"})`
+     - `has_camera`, `has_focuser`, `has_filter_wheel`, `has_flat_device`, `has_rotator`, `has_dome`, `has_weather`, `has_safety_monitor`, `has_switch`: `_exists(<section>, "Id")`.
 5. **Best-Effort Custom Horizon Discovery & Interpolation (`horizon.py:32-136`):**
-   - `get_site_profile` awaits `fetch_horizon(str(astrometry.get("HorizonFilePath") or ""))` (`tools/equipment.py:286`).
+   - `get_site_profile` awaits `fetch_horizon(str(astrometry.get("HorizonFilePath") or ""))`.
    - `fetch_horizon` (`horizon.py:123-136`) calls `await client.api_get("/profile/horizon")` (`line 132`). If the call raises any `Exception`, it logs `"fetch_horizon: flat horizon (...)"` and returns a flat `Horizon(file_path=file_path)` (`lines 133-135`).
    - `parse_horizon` (`horizon.py:103-120`) zips `"Azimuths"` and `"Altitudes"` (`zip(azs, alts, strict=False)`) into `Horizon(file_path=file_path, points=...)`.
    - `Horizon._sort_and_wrap` (`@field_validator("points", mode="before")` at `horizon.py:38-60`) drops non-numeric or non-finite (`math.isfinite`) pairs, wraps azimuths via `az_f % 360.0` into $[0.0, 360.0)$ (so a closing `360°` knot merges onto `0°` with the later entry winning), and returns `sorted(merged.items())`.
    - `Horizon.is_custom` (`@computed_field` at `horizon.py:62-71`) is `True` when `len(self.points) >= 2`. `Horizon.altitude_at(az_deg)` (`horizon.py:73-96`) linearly interpolates between adjacent knots, wrapping across the $360^\circ \rightarrow 0^\circ$ north seam (`lines 93-96`) and clamping to $[-90.0^\circ, 90.0^\circ]$ (`_clamp`, `lines 99-100`).
 6. **Cross-OS Save Path Translation (`ObservatoryProfile.local_image_save_path`, `models/profile.py:119-128` -> `imaging.py:65-81`):**
-   - `ObservatoryProfile.image_save_path` stores the raw Windows path from `ImageFileSettings.FilePath` (`tools/equipment.py:281`).
+   - `ObservatoryProfile.image_save_path` stores the raw Windows path from `ImageFileSettings.FilePath` via `get_site_profile`.
    - `ObservatoryProfile.local_image_save_path` (`@computed_field` at `models/profile.py:119-128`) calls `str(windows_to_local(self.image_save_path))`.
    - `windows_to_local(windows_path, drive_mount=None)` (`imaging.py:65-81`):
      - On Windows (`sys.platform == "win32"`, `lines 73-74`), returns `Path(windows_path)` unchanged.
@@ -342,97 +344,111 @@ sequenceDiagram
 
 ---
 
-## Workflow 3: Equipment Auto-Connect & Safety Gate (`get_site_equipment_status`)
+## Workflow 3: Equipment Status Read, Explicit Connection & Safety Gate
 
-### 3.1 End-to-End Sequence Diagram (`tools/equipment.py:82-176`)
+### 3.1 End-to-End Sequence Diagram (equipment tool symbols; source offsets approximate)
 
 ```mermaid
 sequenceDiagram
     autonumber
-    actor Caller as MCP Caller / Sequence Loader
-    participant Tool as tools.equipment.get_site_equipment_status<br/>(equipment.py:170-176)
-    participant Prof as tools.equipment.get_site_profile<br/>(equipment.py:179-289)
-    participant Inner as tools.equipment._get_site_equipment_status<br/>(equipment.py:82-167)
+    actor Caller as MCP Caller / Controller
+    participant Live as tools.lifecycle.get_nina_status
+    participant Start as tools.lifecycle.start_nina
+    participant Connect as tools.equipment.connect_equipment
+    participant Status as tools.equipment.get_site_equipment_status
+    participant Inner as tools.equipment._get_site_equipment_status
     participant Client as client<br/>(client.py:118-134)
     participant NINA as N.I.N.A. REST API<br/>(/v2/api)
-    participant Conv as _convert_keys & to_snake<br/>(equipment.py:22-27, nina_utils.py:16-23)
+    participant Conv as _convert_keys & to_snake<br/>(equipment.py offsets approximate; nina_utils.py:16-23)
     participant Models as Pydantic Device Models<br/>(models/*.py)
 
-    Caller->>Tool: get_site_equipment_status() (line 171)
-    Tool->>Prof: await get_site_profile() (line 173)
-    Prof-->>Tool: profile (ObservatoryProfile with profile.equipment.has_*)
-    Tool->>Inner: await _get_site_equipment_status(profile) (line 174)
-
-    Inner->>Client: api_get("/equipment/info") (line 97)
-    Client->>NINA: GET /equipment/info (timeout=10.0s)
-    NINA-->>Client: {"Success": true, "Response": {"Mount": {...}, "Camera": {...}, ...}}
-    Client-->>Inner: raw dict (11 device sections)
-
-    Inner->>Inner: Build DEVICE_MAP (lines 99-111) & EXISTS from profile.equipment.has_* (lines 113-125)
-
-    loop Auto-connect check for key, (_, path) in DEVICE_MAP.items() (lines 129-135)
-        alt EXISTS[key] is True AND raw.get(key) non-empty AND not raw[key].get("Connected") (lines 130-133)
-            Inner->>Client: api_get(f"{path}/connect") (line 134)
-            Client->>NINA: GET /equipment/<device>/connect
-            NINA-->>Client: {"Success": true, "Response": "..."}
-            Inner->>Inner: devices_connecting.append(key) (line 135)
+    Caller->>Live: get_nina_status() (REST liveness via GET /time)
+    alt N.I.N.A. is down and local lifecycle control is available
+        Caller->>Start: start_nina()
+        loop Poll get_nina_status() until REST API responds (up to ~30 s)
+            Caller->>Live: get_nina_status()
+        end
+    else N.I.N.A. is already running
+        Note over Caller: Continue only when get_nina_status().running is true
+    else N.I.N.A. is remote and down
+        Live-->>Caller: running=false, lifecycle_control_available=false
+        Note over Caller: Cannot start remotely; stop and ask the operator to start N.I.N.A. on its host
+        break REST API is not live
+            Note over Caller: Do not connect equipment or infer equipment state
         end
     end
 
-    alt devices_connecting is non-empty (lines 137-141)
-        Inner-->>Caller: raise RuntimeError("Equipment connecting: <keys>. Please try again in a few seconds.")
+    Caller->>Connect: connect_equipment()
+    Connect->>Client: GET /equipment/info (classify reported devices)
+    Client->>NINA: GET /equipment/info
+    NINA-->>Connect: Device sections
+    par One request per reported disconnected candidate
+        Connect->>Client: GET /equipment/<device>/connect (timeout=90s)
+        Client->>NINA: GET /equipment/<device>/connect
+    and Concurrent candidate requests
+        Connect->>Connect: asyncio.gather(..., return_exceptions=True)
     end
+    opt At least one connect attempted
+        Connect->>Client: GET /equipment/info (verify post-batch state)
+        Client->>NINA: GET /equipment/info
+        NINA-->>Connect: Refreshed device sections
+    end
+    Connect-->>Caller: per-device outcomes + aggregate fields (no per-device raises)
 
-    loop _build(raw.get(key, {}), model_cls) for all 11 device slots (lines 143-167)
-        alt not data OR (not Connected and not Name/DisplayName) (lines 144-149)
-            Inner->>Inner: Slot set to None
-        else Device present (lines 150-153)
-            Inner->>Conv: converted = _convert_keys(data) (line 150)
-            Conv-->>Inner: Recursively snake_cased dict (+ default name="", description="")
-            Inner->>Models: model_cls(**converted) (line 153)
-            Note over Models: Runs @model_validator(mode="before") _derive_fields<br/>and @computed_field properties (ascom_float, ascom_int, ascom_datetime)
-            Models-->>Inner: Validated Device Instance
+    Caller->>Status: get_site_equipment_status()
+    Status->>Inner: _get_site_equipment_status() (pure read)
+    Inner->>Client: GET /equipment/info
+    Client->>NINA: GET /equipment/info
+    alt Read succeeds
+        NINA-->>Inner: 11 device sections
+        loop Normalize each non-empty reported section
+            Inner->>Conv: _convert_keys(data), parse connected fail-closed
+            Note over Conv: true only for boolean true, numeric 1/1.0, or trimmed case-insensitive strings true/1/yes/on;<br/>all other values (false, 0, any other number, null, junk) are false
+            Conv-->>Inner: snake_case data with connected=true|false
+            Inner->>Models: Build the corresponding device model
+            Models-->>Inner: Device model (including unnamed disconnected)
         end
+        Inner-->>Status: ObservatoryEquipment + per-device warnings
+        Note over Status: A warning naming a device means its reported section could not be modelled;<br/>state is unknown, never absent or safe
+        Status-->>Caller: Equipment and safety snapshot
+    else /equipment/info read fails
+        NINA-->>Inner: Error
+        Inner-->>Status: error set; all device slots None
+        Status-->>Caller: Unknown connectivity/safety; treat as unsafe
     end
-
-    Inner-->>Tool: ObservatoryEquipment(mount, camera, focuser, guider, safety_monitor,<br/>weather, dome, filter_wheel, flat_device, rotator, switch) (lines 155-167)
-    Tool->>Client: log_payload("Equipment:", equipment.model_dump_json(indent=2)) (line 175)
-    Tool-->>Caller: ObservatoryEquipment (line 176)
 ```
 
 ---
 
-### 3.2 Auto-Connect Loop & Device Normalization Pipeline
+### 3.2 Explicit Connect Contract & Device Normalization Pipeline
 
-#### 1. Profile-Guided Auto-Connect Gate (`tools/equipment.py:99-141`)
-`_get_site_equipment_status(profile)` maps all 11 N.I.N.A. `/equipment/info` keys to their Pydantic model classes, connect endpoints, and `profile.equipment` presence flags:
+#### 1. `/equipment/info` Device Map
+The shared ordered device map relates the 11 N.I.N.A. `/equipment/info` keys to the model class and, for the explicit connector only, a base connection path:
 
-| `/equipment/info` Key | `profile.equipment` Flag (`EXISTS`) | Auto-Connect Endpoint (`DEVICE_MAP`) | Pydantic Model Class (`ObservatoryEquipment` Field) |
+| `/equipment/info` Key | `connect_equipment` Path | Pydantic Model Class (`ObservatoryEquipment` Field) |
 |---|---|---|---|
-| `"Mount"` | `has_mount` | `GET /equipment/mount/connect` | `MountDevice` (`mount`) |
-| `"Camera"` | `has_camera` | `GET /equipment/camera/connect` | `CameraDevice` (`camera`) |
-| `"Focuser"` | `has_focuser` | `GET /equipment/focuser/connect` | `FocuserDevice` (`focuser`) |
-| `"Guider"` | `has_guider` | `GET /equipment/guider/connect` | `GuiderDevice` (`guider`) |
-| `"SafetyMonitor"` | `has_safety_monitor` | `GET /equipment/safetymonitor/connect` | `SafetyMonitorDevice` (`safety_monitor`) |
-| `"WeatherData"` | `has_weather` | `GET /equipment/weather/connect` | `Weather` (`weather`) |
-| `"Dome"` | `has_dome` | `GET /equipment/dome/connect` | `DomeDevice` (`dome`) |
-| `"FilterWheel"` | `has_filter_wheel` | `GET /equipment/filterwheel/connect` | `FilterWheelDevice` (`filter_wheel`) |
-| `"FlatDevice"` | `has_flat_device` | `GET /equipment/flatdevice/connect` | `FlatDevice` (`flat_device`) |
-| `"Rotator"` | `has_rotator` | `GET /equipment/rotator/connect` | `RotatorDevice` (`rotator`) |
-| `"Switch"` | `has_switch` | `GET /equipment/switch/connect` | `Switch` (`switch`) |
+| `"Mount"` | `/equipment/mount` | `MountDevice` (`mount`) |
+| `"Camera"` | `/equipment/camera` | `CameraDevice` (`camera`) |
+| `"Focuser"` | `/equipment/focuser` | `FocuserDevice` (`focuser`) |
+| `"Guider"` | `/equipment/guider` | `GuiderDevice` (`guider`) |
+| `"SafetyMonitor"` | `/equipment/safetymonitor` | `SafetyMonitorDevice` (`safety_monitor`) |
+| `"WeatherData"` | `/equipment/weather` | `Weather` (`weather`) |
+| `"Dome"` | `/equipment/dome` | `DomeDevice` (`dome`) |
+| `"FilterWheel"` | `/equipment/filterwheel` | `FilterWheelDevice` (`filter_wheel`) |
+| `"FlatDevice"` | `/equipment/flatdevice` | `FlatDevice` (`flat_device`) |
+| `"Rotator"` | `/equipment/rotator` | `RotatorDevice` (`rotator`) |
+| `"Switch"` | `/equipment/switch` | `Switch` (`switch`) |
 
-- **Why Auto-Connect Raises Instead of Returning Stale Telemetry (`lines 129-141`):** For every slot where `EXISTS[key]` is `True` and `raw.get(key)` has `Connected == False`, `_get_site_equipment_status` issues `await client.api_get(path + "/connect")` (`line 134`) and appends `key` to `devices_connecting` (`line 135`). If `devices_connecting` is non-empty after scanning all 11 slots, it raises:
-  ```python
-  RuntimeError(
-      f"Equipment connecting: {', '.join(devices_connecting)}. "
-      "Please try again in a few seconds."
-  )
-  ```
-  Because `raw` was fetched *before* the `/connect` commands were issued and ASCOM drivers take several seconds to initialize, returning `raw` immediately would hand the caller disconnected/uninitialized device capabilities (such as `can_park=None` or `is_safe=None`). Raising forces the caller to retry after a few seconds once the drivers report `Connected=True`.
+- `get_site_equipment_status` uses the device map only to build a read-only snapshot. It does not call any path in the second column.
+- `connect_equipment` selects candidates from `/equipment/info` alone (no profile gate) and concurrently calls `<path>/connect` for each reported, present-but-disconnected device. It uses a 90 s per-device budget; batch wall-clock duration is approximately the slowest device.
+- **Per-device result fields (exact):** `device`, `path`, `attempted`, `success`, `connected`, `error`, `note`.
+- **Aggregate result fields (exact):** `attempted`, `succeeded`, `failed`, `already_connected`, `not_reported`, `all_connected`, `error`, `warnings`.
+- Already-connected devices are not requested, and missing/empty sections are recorded as `not_reported`. Candidate selection and post-refresh verification use the same fail-closed `Connected` parsing: true only for boolean `true`, numeric `1`/`1.0`, or trimmed case-insensitive strings `true`/`1`/`yes`/`on`; all else is false. Individual exceptions become per-device outcomes. After an attempted batch, one `/equipment/info` refresh verifies final state; if the refresh fails, `connected=None` marks an unverified outcome. Initial read failure returns top-level `error`, empty results/lists, no attempts, and `all_connected=False`.
+- Connecting hardware does not unpark, open the enclosure, expose, or start imaging; it is safe with the enclosure closed. Call `get_site_equipment_status()` afterwards for the current state and safety.
 
-#### 2. Key Conversion & Model Normalization (`_convert_keys` & `_build`, `tools/equipment.py:22-27, 143-167`)
-- **Presence Filter in `_build` (`lines 144-149`):** If `data` is empty (`{}`), or if both `connected` (`data.get("Connected", data.get("connected", False))`) and `name` (`data.get("Name") or data.get("name") or data.get("DisplayName")`) are falsy, `_build` returns `None`.
-- **Recursive `snake_case` Conversion (`_convert_keys`, `lines 22-27`):** Applies `nina_utils.to_snake` (`nina_utils.py:16-23`) across every nested dict and list via two regex passes (`(.)([A-Z][a-z]+)` -> `\1_\2` and `([a-z0-9])([A-Z])` -> `\1_\2`, then `.lower()`).
+#### 2. Key Conversion & Model Normalization (`_convert_keys` and device model construction)
+- **Presence Semantics:** If a section is missing or empty, the status slot is `None`; if a warning names that slot, its section was reported but could not be modelled and its state is unknown, never absent or safe. Every MODELABLE non-empty section becomes a model, including unnamed disconnected devices; a malformed section yields `None` plus a warning. A warning-named `None` is reported-but-unknown, not absent. `connected` is true only for boolean `true`, numeric `1`/`1.0`, or the trimmed, case-insensitive strings `true`/`1`/`yes`/`on`; all other values are false.
+- **Recursive `snake_case` Conversion (`_convert_keys`; equipment.py source offsets approximate):** Applies `nina_utils.to_snake` (`nina_utils.py:16-23`) across every nested dict and list via two regex passes (`(.)([A-Z][a-z]+)` -> `\1_\2` and `([a-z0-9])([A-Z])` -> `\1_\2`, then `.lower()`).
 - **Pydantic Device Model Normalization (`models/*.py`):**
   - **`MountDevice` (`models/mount.py:12-77`):** When `connected=True`, `_derive_fields` maps `at_park` -> `is_parked`, `at_home` -> `is_homed`, derives `mount_status` (`"SLEWING"` > `"TRACKING"` > `"IDLE"`, `lines 43-50`), builds `PointingInfo` (`ra_hours`, `dec_deg`, `epoch`, `azimuth_deg`, `altitude_deg`, falling back to top-level `right_ascension`/`declination` only when both `coords.ra` and `coords.dec` are `None`, `lines 52-65`), and builds `MeridianInfo` (`models/meridian.py:8-12`), normalizing N.I.N.A.'s `24.0` hour sentinel (`hours_to_flip == 24.0`) to `None` (`lines 67-75`).
   - **`CameraDevice` (`models/camera.py:100-220`):** When `connected=True`, `_derive_fields` maps `camera_state` -> `state`, preserves `has_shutter`, and constructs 7 sub-models: `SensorInfo`, `ExposureInfo` (parsing `exposure_end_time` via `ascom_datetime`, which normalizes `.NET DateTime.MinValue` `0001-01-01T00:00:00` to `None`), `GainInfo`, `OffsetInfo`, `BinningInfo`, `ThermalInfo` (`has_cooler = bool(can_set_temperature)`), and `ReadoutInfo`.
@@ -449,9 +465,9 @@ The canonical policy is defined in `nina_planner/sequence/builders.py:210-273` a
 
 | Invariant | Source Field(s) | Code Authority & Enforcement | Operational Semantics |
 |---|---|---|---|
-| **Enclosure Safety Gate (`is_safe`)** | `equipment.safety_monitor.is_safe` (`models/safety_monitor.py:19`) | `sequence/builders.py:233-240`, `app.py:12-21`, `AGENTS.md` | `is_safe=True` means the observatory roof/dome is open and sky-dependent work (`light`, `dawn`/`dusk` sky `flat`) may unpark and expose. `is_safe=False` (or `None`) means the enclosure is closed: the scope must be parked immediately and all sky-dependent acquisition is gated until `is_safe=True`. **Exemption:** `dark` and `bias` sequences are not sky-dependent — they park the scope first (`target_payload_darks` in `sequence/targets.py:163`), never unpark, and block light at the camera (`wheel`, `cover`, or `shutter` in `sequence/variants.py:23-86`), so they may be loaded and run while `is_safe=False`. |
-| **Weather Separation** | `equipment.weather.*` (`models/weather.py:21-31`) | `sequence/builders.py:239-240`, `AGENTS.md` | Weather telemetry (`rain_rate_mm_per_hr`, `wind_speed_mps`, `cloud_cover_pct`, `humidity_pct`) is reported separately from `safety_monitor.is_safe` by the weather device. Either `is_safe=False` or a weather violation requires parking and halting sky-dependent acquisition. |
-| **Park Is the Only Closing Maneuver (`can_park`)** | `equipment.mount.can_park` (`models/mount.py:25`) | `plan_utils.require_parkable` (`plan_utils.py:152-175`), `sequence_park_scope` (`sequence/builders.py:244-247`) | Every sequence loaded via `load_sequence` or `scripts/gen_sequence.py` calls `require_parkable(equipment)` before sending anything to N.I.N.A. If `not (equipment.mount and equipment.mount.can_park)`, `require_parkable` raises `ValueError("Mount cannot park (can_park=False) — nothing to park: ...")`. `can_park` is also used by `sequence_unpark_scope` (`builders.py:261-272`) as the deliberate proxy for unpark capability because neither ASCOM nor N.I.N.A. exposes a separate `CanUnpark` flag. |
+| **Enclosure Safety Gate (`is_safe`)** | `equipment.safety_monitor.is_safe` (`models/safety_monitor.py:19`) and `ObservatoryEquipment.error` | `sequence/builders.py:233-240`, `app.py`, `AGENTS.md` | Sky-dependent work (`light`, `dawn`/`dusk` sky `flat`) may unpark and expose only when `is_safe == true` and live weather is acceptable. `is_safe=false`, unknown `is_safe`, a warning naming `SafetyMonitor`, or a non-null status `error` (failed `/equipment/info` read, all slots `None`) means safety is unknown/unsafe: keep the scope parked and gate sky-dependent work. **Exemption:** `dark` and `bias` sequences are not sky-dependent — they park the scope first (`target_payload_darks`), never unpark, and block light at the camera (`wheel`, `cover`, or `shutter`), so they may be loaded and run while `is_safe=false`. |
+| **Weather Separation** | `equipment.weather.*` (`models/weather.py:21-31`) | `sequence/builders.py:239-240`, `AGENTS.md` | Weather telemetry (`rain_rate_mm_per_hr`, `wind_speed_mps`, `cloud_cover_pct`, `humidity_pct`) is reported separately from `safety_monitor.is_safe` by the weather device. A warning naming `WeatherData` means its reported section could not be modelled and weather is unknown, never absent or safe; either `is_safe=False` or a weather violation requires parking and halting sky-dependent acquisition. |
+| **Park Is the Only Closing Maneuver (`can_park`)** | `equipment.mount.connected`, `equipment.mount.can_park` | `plan_utils.require_parkable`, `sequence_park_scope` (`sequence/builders.py:244-247`) | Before any sequence POST, a reported-but-disconnected mount is rejected with `Mount is reported but disconnected — run connect_equipment first.`; absent mounts and connected-but-unparkable mounts retain their existing refusals. `can_park` is also used by `sequence_unpark_scope` as the deliberate proxy for unpark capability because neither ASCOM nor N.I.N.A. exposes a separate `CanUnpark` flag. |
 | **Find Home Is a Sensor Calibration, Never a Park Fallback (`can_find_home`)** | `equipment.mount.can_find_home` (`models/mount.py:26`) | `sequence_home_scope` (`sequence/builders.py:250-258`) | Emitted once per `light` step (`target_payload_lights` in `sequence/targets.py:375`), **after** `sequence_unpark_scope` (since `GET /equipment/mount/home` returns HTTP 409 if parked) and **ahead** of `set_tracking(0)`. Drives the mount axes to its physical home index (~30s) to restore position sync after a power cycle or slip; never used in place of `park_scope()`. |
 | **Live Parked State (`is_parked`)** | `equipment.mount.is_parked` (`models/mount.py:27`, mapped from `at_park` at `line 40`) | `MountDevice._derive_fields` (`models/mount.py:33-41`) | Reflects whether the mount is currently at its park position (`True`/`False` when connected, `None` when disconnected). Note that `stop_sequence()` only stops the sequencer (`client.stop_running_sequence_and_wait`); to park an unparked mount when no sequence is running, the controller loads and starts the empty teardown sequence `load_sequence(request=[])` + `start_sequence()`. |
 
@@ -459,7 +475,9 @@ The canonical policy is defined in `nina_planner/sequence/builders.py:210-273` a
 
 ## Workflow 4: Event History & Application Log Reconstruction (`get_events` & `get_logs`)
 
-### 4.1 End-to-End Sequence Diagram (`tools/equipment.py:30-79, 292-310`)
+### 4.1 End-to-End Sequence Diagram (`get_events`, `get_logs`, `_convert_to_met`; equipment.py source offsets approximate)
+
+The equipment-module line labels and ranges in this event/log trace and its deep dive are approximate; the function symbols are authoritative.
 
 ```mermaid
 sequenceDiagram
@@ -467,9 +485,9 @@ sequenceDiagram
     participant NINAWs as N.I.N.A. WebSocket & API<br/>(/v2/socket, /v2/api)
     participant Notify as nina_notify Plugin<br/>(plugins/nina_notify/index.ts)
     actor Agent as Observatory Controller Agent
-    participant EqTool as tools.equipment<br/>(equipment.py:292-310)
+    participant EqTool as tools.equipment.get_events / get_logs<br/>(source offsets approximate)
     participant Client as client<br/>(client.py:118-134)
-    participant Met as _convert_to_met & _convert_keys<br/>(equipment.py:22-79)
+    participant Met as _convert_to_met & _convert_keys<br/>(source offsets approximate)
     participant Utils as nina_utils.to_local_display<br/>(nina_utils.py:107-123)
 
     rect rgb(245, 240, 255)
@@ -480,7 +498,7 @@ sequenceDiagram
     end
 
     rect rgb(235, 248, 255)
-        Note over Agent,Utils: 2. Event History Reconstruction — get_events(since=N) (equipment.py:292-298)
+        Note over Agent,Utils: 2. Event History Reconstruction — get_events(since=N) (source offsets approximate)
         alt M > 0 routine events waiting (or fault investigation)
             Agent->>EqTool: get_events(since=N) (line 293, default since=300)
             EqTool->>Client: api_get("/event-history") (line 295)
@@ -516,7 +534,7 @@ sequenceDiagram
     end
 
     rect rgb(255, 248, 235)
-        Note over Agent,Utils: 3. Application Log Reconstruction — get_logs(since=N) (equipment.py:301-310)
+        Note over Agent,Utils: 3. Application Log Reconstruction — get_logs(since=N) (source offsets approximate)
         Agent->>EqTool: get_logs(since=N) (line 302, default since=300)
         EqTool->>Client: api_get("/application/logs?lineCount=1000") (line 304)
         Client->>NINAWs: GET /v2/api/application/logs?lineCount=1000
@@ -547,7 +565,7 @@ sequenceDiagram
   - When the footer explicitly reports `0 routine events waiting`, nothing unread occurred in `/event-history` during the window and the controller skips the `get_events` call.
   - If `nina_notify_check` reports `staleWhileSequenceRunning: true` (indicating the WebSocket dropped silently while a sequence was active), the controller calls `get_events` directly to verify recent activity rather than trusting the quiet socket.
 
-#### 2. Timestamp Normalization & Window Filtering in `_convert_to_met` (`tools/equipment.py:30-79`)
+#### 2. Timestamp Normalization & Window Filtering in `_convert_to_met` (equipment.py source offsets approximate)
 Both `get_events` (`name="Time"`, `line 296`) and `get_logs` (`name="Timestamp"`, `line 305`) pass their raw N.I.N.A. array through `_convert_to_met(data, since, name, now=None)`:
 1. **Reference Clock Resolution (`lines 37-43`):**
    - Sets `now = now or datetime.now().astimezone()`.
@@ -565,5 +583,5 @@ Both `get_events` (`name="Time"`, `line 296`) and `get_logs` (`name="Timestamp"`
      - If `dt.tzinfo is None` (`line 121`), returns `dt.isoformat(timespec="seconds")`.
      - If `dt.tzinfo is not None` (`line 123`), converts the instant to the host's local timezone via `dt.astimezone().isoformat(timespec="seconds")`, producing `YYYY-MM-DDTHH:MM:SS±HH:MM` (for example, `2026-11-19T21:14:05-05:00`).
    - This matches the exact host-local ISO-8601 format required for `PROGRESS.md` headers and `nina_notify` logs, ensuring timestamps quoted from `get_events` and `get_logs` never suffer from bare-wall-clock ambiguity or UTC-vs-local confusion.
-5. **Log Call-Site Stripping in `get_logs` (`tools/equipment.py:306-308`):**
+5. **Log Call-Site Stripping in `get_logs` (equipment.py source offsets approximate):**
    - After `_convert_to_met` returns, `get_logs` removes C# internal source-location keys (`"line"`, `"member"`, `"source"`) from each log dictionary (`d.pop(key, None)`), leaving compact diagnostic fields (`"timestamp"`, `"level"`, `"message"`).

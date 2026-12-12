@@ -204,22 +204,24 @@ classDiagram
 
 ### Classes, Data Models & Exceptions
 
-#### `ObservatoryEquipment(BaseModel)` (`observatory.py:20-38`)
-Aggregate root model representing all connected/configured devices returned by `GET /equipment/info`. Every field defaults to `None` when a device is omitted from the active profile or fails the connection/name presence guard in `_get_site_equipment_status._build()` (`tools/equipment.py:143-153`), enabling downstream capability guards to check `equipment.mount is None` rather than checking both existence and connection state separately.
+#### `ObservatoryEquipment(BaseModel)` (`observatory.py:ObservatoryEquipment`)
+Aggregate root model representing devices reported by `GET /equipment/info`, with `error` and `warnings` diagnostics. On a successful read, a `None` device slot means N.I.N.A. did not report that device (not configured / absent), unless `warnings` names it—in that case its section was reported but could not be modelled and its state is unknown, never absent or safe. Every reported device is returned as a model carrying a real `connected: true|false`, including an unnamed disconnected device. If `error` is non-null, the read failed, every device slot is `None`, and connectivity/safety are unknown and must be treated as unsafe. Downstream capability guards can then distinguish absent devices from reported-but-disconnected devices.
 
 | Field | Type | Default | Lines | Purpose / Semantics |
 | :--- | :--- | :--- | :--- | :--- |
-| `mount` | `MountDevice \| None` | `None` | 28 | Equatorial or alt-az telescope mount (`GET /equipment/info` -> `Mount`). |
-| `camera` | `CameraDevice \| None` | `None` | 29 | Primary imaging camera (`GET /equipment/info` -> `Camera`). |
-| `focuser` | `FocuserDevice \| None` | `None` | 30 | Electronic focuser (`GET /equipment/info` -> `Focuser`). |
-| `guider` | `GuiderDevice \| None` | `None` | 31 | Autoguider / PHD2 interface (`GET /equipment/info` -> `Guider`). |
-| `filter_wheel` | `FilterWheelDevice \| None` | `None` | 32 | Motorized filter wheel (`GET /equipment/info` -> `FilterWheel`). |
-| `flat_device` | `FlatDevice \| None` | `None` | 33 | Flat panel / motorized flip-flat cover (`GET /equipment/info` -> `FlatDevice`). |
-| `rotator` | `RotatorDevice \| None` | `None` | 34 | Camera rotator (`GET /equipment/info` -> `Rotator`). |
-| `dome` | `DomeDevice \| None` | `None` | 35 | Observatory dome or roll-off roof controller (`GET /equipment/info` -> `Dome`). |
-| `weather` | `Weather \| None` | `None` | 36 | Weather station telemetry (`GET /equipment/info` -> `WeatherData`). |
-| `safety_monitor` | `SafetyMonitorDevice \| None` | `None` | 37 | Enclosure/sky safety monitor (`GET /equipment/info` -> `SafetyMonitor`). |
-| `switch` | `Switch \| None` | `None` | 38 | Power/dew/relay switch hub (`GET /equipment/info` -> `Switch`). |
+| `mount` | `MountDevice \| None` | `None` | 31 | Equatorial or alt-az telescope mount (`GET /equipment/info` -> `Mount`). |
+| `camera` | `CameraDevice \| None` | `None` | 32 | Primary imaging camera (`GET /equipment/info` -> `Camera`). |
+| `focuser` | `FocuserDevice \| None` | `None` | 33 | Electronic focuser (`GET /equipment/info` -> `Focuser`). |
+| `guider` | `GuiderDevice \| None` | `None` | 34 | Autoguider / PHD2 interface (`GET /equipment/info` -> `Guider`). |
+| `filter_wheel` | `FilterWheelDevice \| None` | `None` | 35 | Motorized filter wheel (`GET /equipment/info` -> `FilterWheel`). |
+| `flat_device` | `FlatDevice \| None` | `None` | 36 | Flat panel / motorized flip-flat cover (`GET /equipment/info` -> `FlatDevice`). |
+| `rotator` | `RotatorDevice \| None` | `None` | 37 | Camera rotator (`GET /equipment/info` -> `Rotator`). |
+| `dome` | `DomeDevice \| None` | `None` | 38 | Observatory dome or roll-off roof controller (`GET /equipment/info` -> `Dome`). |
+| `weather` | `Weather \| None` | `None` | 39 | Weather station telemetry (`GET /equipment/info` -> `WeatherData`). |
+| `safety_monitor` | `SafetyMonitorDevice \| None` | `None` | 40 | Enclosure/sky safety monitor (`GET /equipment/info` -> `SafetyMonitor`). |
+| `switch` | `Switch \| None` | `None` | 41 | Power/dew/relay switch hub (`GET /equipment/info` -> `Switch`). |
+| `error` | `str \| None` | `None` | 42 | Aggregate `/equipment/info` read failure; when set, every device slot is `None` and connectivity/safety are unknown and unsafe. |
+| `warnings` | `list[str]` | `[]` | 43 | Per-device model-construction diagnostics; a named device section was reported but could not be modelled, so its state is unknown rather than absent or safe. |
 
 ### Function & Method Reference
 `observatory.py` defines no standalone functions, custom methods, or validators; all validation is delegated to the constituent device models.

@@ -7,7 +7,7 @@
 ## 1. High-Level Purpose & Design Philosophy
 
 The **N.I.N.A. Observatory Control Plane** automates unattended astronomical imaging nights by pairing an OpenCode autonomous agent with two tightly coordinated local extensions:
-1. **`nina-planner` (`.opencode/local/mcps/nina_planner/`):** A Python `FastMCP` server (`nina_planner/app.py:10-21`) exposing **22 MCP tools** (`nina_planner/server.py:33-57`) and **3 standalone CLI lifecycle engines** (`nina-archive`, `nina-purge`, `nina-pin-id` in `pyproject.toml:58-63`).
+1. **`nina-planner` (`.opencode/local/mcps/nina_planner/`):** A Python `FastMCP` server exposing **23 MCP tools** and **24 `server.__all__` symbols** (the tools plus `mcp`), alongside **3 standalone CLI lifecycle engines** (`nina-archive`, `nina-purge`, `nina-pin-id` in `pyproject.toml:58-63`).
 2. **`nina_notify` (`.opencode/local/plugins/nina_notify/index.ts`):** A TypeScript OpenCode host plugin that subscribes to N.I.N.A.'s WebSocket event stream (`ws://<NINA_ENDPOINT>/v2/socket`), monitors live per-frame image statistics (`GET /v2/api/image-history`), reconciles plugin-eviction gaps (`GET /v2/api/event-history`), and injects targeted wake prompts into the pinned controller session.
 
 The architecture is governed by three core design pillars codified in `nina_planner/app.py:12-20`, `nina_planner/sequence/builders.py:210-241`, and `.opencode/rules/AGENTS.md`:
@@ -17,7 +17,7 @@ The architecture is governed by three core design pillars codified in `nina_plan
 Rather than issuing imperative, fragile, step-by-step hardware commands (`slew`, `focus`, `expose`, `dither`) over HTTP from an LLM loop—where a single dropped prompt or network hiccup at 3:00 AM could leave the telescope tracking into the pier or the camera exposing through dawn—`nina-planner` elevates the control boundary to **declarative observation plans (`ObservationPlan`) compiled into self-contained N.I.N.A. Advanced Sequencer ASTs**:
 
 - **Declarative Intent (`models/plan.py:238-455`):** The agent writes an `ObservationPlan` JSON file specifying *what* to capture (`target`, `intent`, `pointings` or `mosaic`, `light_frames`, `flat_frames`, `dark_frames`, `bias_frames`, `cooler`, `autofocus`, `guiding`, `constraints`, `quality`, `batch_size`, `calibration_window_days`).
-- **Deterministic Sequence Compilation (`sequence/*.py`):** When `load_sequence(request=[...])` (`tools/sequence.py:24-63`) is called, `nina-planner` reads the active N.I.N.A. profile (`get_site_profile`), verifies and auto-connects required hardware (`_get_site_equipment_status`), subtracts already-acquired frames from `ImageMetaData.csv` (`progress.plan_with_remaining`), and compiles the entire multi-step night into a single JSON.NET sequence graph (`sequence/targets.py:85-102`).
+- **Deterministic Sequence Compilation (`sequence/*.py`):** When `load_sequence(request=[...])` is called, `nina-planner` reads the active N.I.N.A. profile and a pure `/equipment/info` snapshot, subtracts already-acquired frames from `ImageMetaData.csv` (`progress.plan_with_remaining`), and compiles the entire multi-step night into a single JSON.NET sequence graph. It never connects hardware; a reported-but-disconnected mount is rejected with `Mount is reported but disconnected — run connect_equipment first.`
 - **Autonomous Real-Time Execution Inside N.I.N.A.:** Once started via `start_sequence()` (`tools/sequence.py:426-434`), N.I.N.A.'s own internal sequencer executes leaf instructions and real-time triggers—meridian flips (`trigger_meridian_flip`), autofocus on filter/temperature/HFR/exposure cadence (`trigger_autofocus_*`), PHD2 dithering (`dither_after_exposures`), plate-solve drift recentering (`trigger_center_after_drift`), and safety-monitor loop conditions (`loop_while_safe`, `wait_until_safe`)—without requiring agent intervention on every frame.
 
 | Control Concern | Owner | Mechanism & Source Location |
@@ -201,7 +201,7 @@ flowchart TB
     end
 
     subgraph NinaPlannerSystem["nina-planner Python Package (.opencode/local/mcps/nina_planner)"]
-        MCPServer["🧰 nina-planner FastMCP Server\n(22 MCP Tools over stdio)"]
+        MCPServer["🧰 nina-planner FastMCP Server\n(23 MCP Tools over stdio)"]
         CLITools["📦 Standalone CLI Engines\nnina-archive · nina-purge · nina-pin-id\n+ scripts/gen_sequence.py"]
     end
 
@@ -227,7 +227,7 @@ flowchart TB
     Agent <-->|"Code-mode plugin calls\n(arm, disarm, check, test)"| Notify
     Notify -->|"Injects coalesced wake prompts\n(IMMEDIATE_EVENT, QUALITY-WATCHDOG,\nRECOVERY, interval)"| Agent
 
-    Agent <-->|"MCP JSON-RPC over stdio\n(22 tools)"| MCPServer
+    Agent <-->|"MCP JSON-RPC over stdio\n(23 tools)"| MCPServer
     Agent -->|"Invokes via shell tool"| CondSkill
     Agent -->|"Invokes via shell tool"| CLITools
     Agent <-->|"Reads PLAN.md, appends PROGRESS.md"| WorkspaceFiles
@@ -257,7 +257,7 @@ Inside `.opencode/local/mcps/nina_planner/`, the Python package is organized int
 flowchart TB
     subgraph Entrypoints["Layer 1: Entrypoints & Registries"]
         Main["__main__.py\nmain() -> mcp.run()"]
-        Server["server.py\nRegisters & re-exports 22 tools"]
+        Server["server.py\nRegisters 23 tools; exports 24 symbols"]
         App["app.py\nmcp = FastMCP('nina-planner', instructions=...)"]
         CLI_Arch["archive.py\n(nina-archive CLI)"]
         CLI_Purge["purge.py\n(nina-purge CLI)"]
@@ -267,7 +267,7 @@ flowchart TB
 
     subgraph ToolsLayer["Layer 2: MCP Tool Controllers (nina_planner/tools/)"]
         T_Life["tools/lifecycle.py\nget_nina_status, start_nina, stop_nina"]
-        T_Equip["tools/equipment.py\nget_site_profile, get_site_equipment_status,\nget_events, get_logs"]
+        T_Equip["tools/equipment.py\nget_site_profile, get_site_equipment_status,\nconnect_equipment, get_events, get_logs"]
         T_Sky["tools/sky.py\nbest_targets, target_altitudes,\nsun_times, moon_times, resolve_target"]
         T_Seq["tools/sequence.py\nload_sequence, start_sequence,\nstop_sequence, get_sequence_state"]
         T_Plans["tools/plans.py\nwrite_plan_file, list_plans, get_plan_progress,\naudit_plans, get_frame_stats, get_nina_settings"]

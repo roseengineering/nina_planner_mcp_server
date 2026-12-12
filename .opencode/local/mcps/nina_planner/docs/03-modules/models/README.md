@@ -6,7 +6,7 @@
 
 ## 1. Package Purpose & Architectural Role
 
-The `nina_planner.models` package (`.opencode/local/mcps/nina_planner/nina_planner/models/`, 20 Python modules totaling 1,750 lines) defines every Pydantic v2 schema used across the `nina-planner` MCP server, the N.I.N.A. Sequence AST compiler (`nina_planner/sequence/`), and the standalone CLI utilities (`nina-archive`, `nina-purge`, `nina-pin-id`, `scripts/gen_sequence.py`).
+The `nina_planner.models` package (`.opencode/local/mcps/nina_planner/nina_planner/models/`, 21 Python modules totaling 1,750 lines in the documented snapshot) defines every Pydantic v2 schema used across the `nina-planner` MCP server, the N.I.N.A. Sequence AST compiler (`nina_planner/sequence/`), and the standalone CLI utilities (`nina-archive`, `nina-purge`, `nina-pin-id`, `scripts/gen_sequence.py`).
 
 The package serves two distinct boundary roles:
 1. **Strict Caller-Input & Plan-File Contracts (`StrictModel`, `extra="forbid"`):** Validates observation plan JSON files (`ObservationPlan` and its 11 constituent models) and sequence load instructions (`SequenceRequest`). Any unrecognized key is rejected at parse time so typos in exposure keys, quality thresholds, or mosaic options never fail open or silently drop user intent.
@@ -18,7 +18,7 @@ The package serves two distinct boundary roles:
 
 A foundational invariant of `nina_planner/models/` is the deliberate split between `StrictModel` (`models/strict.py:6-16`) and Pydantic's standard `BaseModel`:
 
-| Dimension | `StrictModel` Subclasses (13 classes) | Direct `BaseModel` Subclasses (29 classes) |
+| Dimension | `StrictModel` Subclasses (13 classes) | Direct `BaseModel` Subclasses (31 classes) |
 |---|---|---|
 | **Base Class** | `nina_planner.models.strict.StrictModel` (`models/strict.py:6-16`) | `pydantic.BaseModel` |
 | **`model_config`** | `ConfigDict(extra="forbid")` (`models/strict.py:16`) | Default Pydantic v2 (`extra="ignore"`) |
@@ -50,10 +50,12 @@ flowchart LR
         PROF["ObservatoryProfile & 4 Sub-Models\n(models/profile.py:14-143)\n+ Horizon (horizon.py:32-96)"]
         FRAME["FrameStats\n(models/frame.py:53-109)"]
         EQ["ObservatoryEquipment\n(models/observatory.py:20-38)"]
+        CONNECT["ConnectEquipmentResult & DeviceConnectResult\n(models/connect.py)"]
         DEV["11 Device Models & 11 Sub-Models\n(camera, mount, meridian, pointing.PointingInfo,\nfocuser, filter_wheel, guider, rotator,\ndome, switch, flat_device, weather, safety_monitor)"]
         BM --> PROF
         BM --> FRAME
         BM --> EQ
+        BM --> CONNECT
         BM --> DEV
         EQ *-- DEV
     end
@@ -61,7 +63,7 @@ flowchart LR
 
 ---
 
-## 3. Complete 20-Module Inventory (`nina_planner/models/`)
+## 3. Complete 21-Module Inventory (`nina_planner/models/`)
 
 | # | Module File | Lines | Classes (`start-end`) | Functions / Validators / Properties (`start-end`) | Module Constants (`line`) | Target Specification Doc |
 |---:|---|---:|---|---|---|---|
@@ -85,6 +87,28 @@ flowchart LR
 | 18 | `flat_device.py` | 27 | `FlatDevice(BaseModel)` (`8-27`) | *(none)* | *(none)* | [`auxiliary-and-safety-devices.md`](./auxiliary-and-safety-devices.md) |
 | 19 | `weather.py` | 48 | `Weather(BaseModel)` (`10-48`) | `Weather._derive_fields` (`33-48`) | *(none)* | [`auxiliary-and-safety-devices.md`](./auxiliary-and-safety-devices.md) |
 | 20 | `safety_monitor.py` | 19 | `SafetyMonitorDevice(BaseModel)` (`8-19`) | *(none)* | *(none)* | [`auxiliary-and-safety-devices.md`](./auxiliary-and-safety-devices.md) |
+| 21 | `connect.py` | 29 | `DeviceConnectResult(BaseModel)` (`6-16`), `ConnectEquipmentResult(BaseModel)` (`18-29`) | *(none)* | *(none)* | [This Document (§3.1)](#31-explicit-equipment-connect-result-models) |
+
+---
+
+### 3.1 Explicit Equipment Connect Result Models
+
+`models/connect.py` defines the structured outcomes returned by `connect_equipment`; neither model is re-exported from `models/__init__.py`.
+
+| Model | Field | Type | Default | Contract |
+|---|---|---|---|---|
+| `DeviceConnectResult` | `device` | `str` | required | N.I.N.A. device-map key for one reported device. |
+| `DeviceConnectResult` | `path` | `str` | required | Connection endpoint path used for the device. |
+| `DeviceConnectResult` | `attempted` | `bool` | required | Whether this batch attempted a connection. |
+| `DeviceConnectResult` | `success` | `bool` | required | Whether the individual connection outcome succeeded. |
+| `DeviceConnectResult` | `connected` | `bool \| None` | required | Observed connection state; `None` means it could not be verified. |
+| `DeviceConnectResult` | `error` | `str \| None` | `None` | Per-device connection failure details. |
+| `DeviceConnectResult` | `note` | `str \| None` | `None` | Additional outcome context, such as already connected. |
+| `ConnectEquipmentResult` | `results` | `list[DeviceConnectResult]` | required | Individual outcomes for reported, non-empty device sections. |
+| `ConnectEquipmentResult` | `attempted`, `succeeded`, `failed`, `already_connected`, `not_reported` | `list[str]` | required | Batch classifications by device-map key. |
+| `ConnectEquipmentResult` | `all_connected` | `bool` | required | Whether every returned device outcome is verified connected. |
+| `ConnectEquipmentResult` | `error` | `str \| None` | `None` | Aggregate initial equipment-read failure, when present. |
+| `ConnectEquipmentResult` | `warnings` | `list[str]` | `[]` | Non-fatal diagnostics from the batch. |
 
 ---
 
