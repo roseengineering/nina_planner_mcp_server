@@ -110,7 +110,7 @@ sequenceDiagram
    - Evaluates seven module-level constants once at import time:
      - `NINA_ENDPOINT = os.environ.get("NINA_ENDPOINT", "127.0.0.1:1888")` (`line 10`)
      - `NINA_API_URL = f"http://{NINA_ENDPOINT}/v2/api"` (`line 11`)
-     - `SEQUENCE_START_PATH = "/sequence/start"` (`line 12`)
+     - `SEQUENCE_START_PATH = "/sequence/start?skipValidation=true"` (`line 16`; validation is skipped so a validation issue cannot wedge N.I.N.A.)
      - `SEQUENCE_STATE_PATH = "/sequence/state"` (`line 13`)
      - `SEQUENCE_JSON_PATH = "/sequence/json"` (`line 14`)
      - `NINA_PLANNER_LOG = os.environ.get("NINA_PLANNER_LOG")` (`line 15`)

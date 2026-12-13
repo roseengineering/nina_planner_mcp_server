@@ -3798,7 +3798,9 @@ class McpToolDirectTest(unittest.IsolatedAsyncioTestCase):
             result = await start_sequence()
         self.assertEqual(result, "Sequence started.")
         paths = [call.args[0] for call in api_get.await_args_list]
-        self.assertEqual(paths[0], "/sequence/start")
+        # skipValidation=true is mandatory: a plain /sequence/start that hits a
+        # validation issue leaves N.I.N.A. wedged until restarted.
+        self.assertEqual(paths[0], "/sequence/start?skipValidation=true")
         self.assertIn("/sequence/json", paths, "the start is verified")
 
     async def test_start_sequence_raises_when_nothing_leaves_created(self):

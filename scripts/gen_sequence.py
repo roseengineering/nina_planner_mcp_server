@@ -399,7 +399,8 @@ async def _run(args: argparse.Namespace) -> int:
             raise ScriptError(f"N.I.N.A. refused the sequence: {exc}") from exc
         print(
             "✅ sequence accepted by N.I.N.A. — loaded, not started; call "
-            "start_sequence() (or GET /v2/api/sequence/start) to begin.",
+            "start_sequence() (or GET /v2/api/sequence/start?skipValidation=true"
+            " — the flag is required) to begin.",
             file=sys.stderr,
         )
     return 0
