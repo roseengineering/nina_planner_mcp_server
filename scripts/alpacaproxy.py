@@ -1,5 +1,5 @@
 #!/usr/bin/env -S uv run --no-project --isolated --with httpx python
-"exec/usr/bin/env-Suv run --no-project --isolated --with httpx python $0 $@"
+"exec" "/usr/bin/env" "-S" "uv run --no-project --isolated --with httpx python $0 $@"
 
 """
 alpaca proxy to stop NINA from hammering the Seestar
