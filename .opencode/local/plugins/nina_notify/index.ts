@@ -283,6 +283,19 @@ export default Plugin.define({
       );
     }
 
+    // The wake tail is deliberately volatile — `since=` comes from the wall
+    // clock and `N routine events waiting` from the socket counter — so the
+    // SAME event batch renders byte-different prompts a few seconds apart.
+    // Dedupe therefore keys on the body with the tail stripped: hashing the
+    // whole prompt let a re-triggered batch sail past the check, and the
+    // operator saw the identical jsonl block delivered twice. The socket
+    // carries event NAMES only (no timestamps), so an identical-looking
+    // reconnect churn batch cannot be told apart by its payload either.
+    function dedupeKey(text: string): string {
+      const tail = text.lastIndexOf("\n\n[get_events(since=");
+      return tail < 0 ? text : text.slice(0, tail);
+    }
+
     // Prompts are serialized through one chain so an immediate flush, the
     // interval timer and a watchdog wake can never interleave their
     // storage reads/writes.
@@ -389,10 +402,11 @@ export default Plugin.define({
       }
 
       const now = Date.now();
+      const key = dedupeKey(text);
 
       if (!opts.force) {
         // 1. In-memory deduplication (catches same-process duplicate triggers)
-        if (lastInjectedText === text && now - lastInjectedTime < 30_000) {
+        if (lastInjectedText === key && now - lastInjectedTime < 30_000) {
           log(
             `[${instanceId}] duplicate prompt suppressed (in-memory, ${now - lastInjectedTime}ms ago)`,
           );
@@ -402,10 +416,10 @@ export default Plugin.define({
         // 2. Storage-backed deduplication (catches cross-process / cross-server races)
         try {
           const last = (await ctx.storage.get("lastInjectedPrompt")) as
-            { text?: string; time?: number } | undefined;
+            { key?: string; time?: number } | undefined;
           if (
             last &&
-            last.text === text &&
+            last.key === key &&
             typeof last.time === "number" &&
             now - last.time < 30_000
           ) {
@@ -414,13 +428,13 @@ export default Plugin.define({
             );
             return;
           }
-          await ctx.storage.set("lastInjectedPrompt", { text, time: now });
+          await ctx.storage.set("lastInjectedPrompt", { key, time: now });
         } catch (err) {
           log(`[${instanceId}] storage dedupe error: ${err}`);
         }
       }
 
-      lastInjectedText = text;
+      lastInjectedText = key;
       lastInjectedTime = now;
 
       // The receiving session is logged with the event, not just when it is
@@ -436,7 +450,7 @@ export default Plugin.define({
         // Clear the dedupe record so the next attempt is not suppressed for
         // 30s by a prompt that never reached the agent.
         try {
-          await ctx.storage.set("lastInjectedPrompt", { text: "", time: 0 });
+          await ctx.storage.set("lastInjectedPrompt", { key: "", time: 0 });
         } catch {
           /* best effort */
         }
