@@ -34,6 +34,10 @@ class FakeNina:
     def __init__(self) -> None:
         """Start with nothing loaded, not running, and an empty request log."""
         self.requests: list[tuple[str, str]] = []
+        # Same paths as `requests` but with their query string kept, so a test
+        # can assert a flag actually crossed the wire (e.g. start's
+        # skipValidation=true).
+        self.raw_paths: list[str] = []
         self.loaded: dict[str, Any] | None = None
         self.running = False
 
@@ -44,6 +48,9 @@ class FakeNina:
         """Route a request to the sequence endpoints, recording it first."""
         path = request.url.path.removeprefix("/v2/api")
         self.requests.append((request.method, path))
+        self.raw_paths.append(
+            str(request.url.raw_path, "utf-8").removeprefix("/v2/api")
+        )
 
         if path == "/sequence/load" and request.method == "POST":
             if self.running:

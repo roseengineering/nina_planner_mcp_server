@@ -78,6 +78,12 @@ class FakeNinaTest(unittest.IsolatedAsyncioTestCase):
             ("GET", "/sequence/start"),
             fake.requests,
         )
+        # Validation is always skipped: a plain /sequence/start that trips a
+        # validation issue leaves N.I.N.A. wedged.
+        self.assertIn(
+            "/sequence/start?skipValidation=true",
+            fake.raw_paths,
+        )
 
     async def test_start_without_a_loaded_sequence_surfaces_ninas_error(self):
         """Starting with nothing loaded surfaces NINA's error message."""
