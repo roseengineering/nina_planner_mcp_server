@@ -1,31 +1,56 @@
+#!/bin/bash
 # Sample Script I use to install a background service for
 # OpenCode on macOS
 # This sets up a LaunchAgent plist for the service and ensures it runs at load
 # It also configures environment variables and program arguments for the service
 # WorkingDirectory sets where /new starts a new session
-# Run this script in the directory where you want the service to use as its working directory   
+# Run this script in the directory where you want the service to use as its working directory
 
 service=local.opencode
+plist="$HOME/Library/LaunchAgents/$service.plist"
+domain="gui/$(id -u)"
+
+list_services() {
+  launchctl list | grep 'local\.' | grep --color=always -E "$service|\$"
+}
+
+stop_service() {
+  # stop the job, then wait for it to leave the domain so a later
+  # bootstrap can't race a terminating job or a KeepAlive respawn
+  launchctl bootout "$domain/$service" 2>/dev/null || true
+  i=0
+  while launchctl print "$domain/$service" >/dev/null 2>&1 && [ "$i" -lt 50 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+}
+
+remove_service() {
+  stop_service
+  rm -f "$plist"
+  rm -f "/tmp/${service}.log"
+}
 
 if [ "$1" = "list" ]; then
-  launchctl list | grep 'local\.' | grep --color=always -E "$service|\$" 
+  list_services
 
 elif [ "$1" = "restart" ]; then
-  cat ~/Library/LaunchAgents/$service.plist
-  launchctl kickstart -k gui/$(id -u)/$service
-  launchctl list | grep 'local\.' | grep --color=always -E "$service|\$" 
+  cat "$plist"
+  launchctl kickstart -k "$domain/$service"
+  list_services
 
 elif [ "$1" = "uninstall" ]; then
-  launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/$service.plist
-  launchctl list | grep 'local\.' | grep --color=always -E "$service|\$" 
-  rm -f ~/Library/LaunchAgents/$service.plist
-  rm -f /tmp/$service.log
+  remove_service
+  list_services
 
 elif [ "$1" = "log" ]; then
-  cat /tmp/$service.log
+  cat "/tmp/${service}.log"
 
 elif [ "$1" = "install" ]; then
-  cat <<EOF > ~/Library/LaunchAgents/$service.plist
+  # uninstall any prior version first
+  remove_service
+
+  cat <<EOF > "$plist"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -37,7 +62,7 @@ elif [ "$1" = "install" ]; then
     <key>StandardErrorPath</key>
     <string>/tmp/${service}.log</string>
     <key>WorkingDirectory</key>
-    <string>$(pwd)</string> 
+    <string>$(pwd)</string>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
@@ -63,13 +88,10 @@ elif [ "$1" = "install" ]; then
 </dict>
 </plist>
 EOF
-  sudo rm -f /tmp/${service}.log
-  cat ~/Library/LaunchAgents/$service.plist
-  plutil -lint ~/Library/LaunchAgents/$service.plist
-  launchctl bootout   gui/$(id -u) ~/Library/LaunchAgents/$service.plist
-  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/$service.plist
-  launchctl list | grep 'local\.' | grep --color=always -E "$service|\$" 
+  cat "$plist"
+  plutil -lint "$plist"
+  launchctl bootstrap "$domain" "$plist"
+  list_services
 else
   echo 'accepts: list restart uninstall install log'
 fi
-

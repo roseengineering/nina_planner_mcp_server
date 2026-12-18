@@ -8,14 +8,11 @@ service=local.alpacaproxy
 plist="$HOME/Library/LaunchAgents/$service.plist"
 domain="gui/$(id -u)"
 
-if [ "$1" = "list" ]; then
+list_services() {
   launchctl list | grep 'local\.' | grep --color=always -E "$service|\$"
+}
 
-elif [ "$1" = "restart" ]; then
-  launchctl kickstart -k "$domain/$service"
-  launchctl list | grep 'local\.' | grep --color=always -E "$service|\$"
-
-elif [ "$1" = "uninstall" ]; then
+stop_service() {
   # stop the job, then wait for it to leave the domain so a later
   # bootstrap can't race a terminating job or a KeepAlive respawn
   launchctl bootout "$domain/$service" 2>/dev/null || true
@@ -24,25 +21,32 @@ elif [ "$1" = "uninstall" ]; then
     sleep 0.1
     i=$((i + 1))
   done
+}
+
+remove_service() {
+  stop_service
   rm -f "$plist"
   rm -rf "$HOME/.local/share/alpacaproxy"
   rm -f "/tmp/${service}.log"
-  launchctl list | grep 'local\.' | grep --color=always -E "$service|\$"
+}
+
+if [ "$1" = "list" ]; then
+  list_services
+
+elif [ "$1" = "restart" ]; then
+  launchctl kickstart -k "$domain/$service"
+  list_services
+
+elif [ "$1" = "uninstall" ]; then
+  remove_service
+  list_services
 
 elif [ "$1" = "log" ]; then
   cat "/tmp/${service}.log"
 
 elif [ "$1" = "install" ]; then
-  # uninstall any prior version first (same teardown as above)
-  launchctl bootout "$domain/$service" 2>/dev/null || true
-  i=0
-  while launchctl print "$domain/$service" >/dev/null 2>&1 && [ "$i" -lt 50 ]; do
-    sleep 0.1
-    i=$((i + 1))
-  done
-  rm -f "$plist"
-  rm -rf "$HOME/.local/share/alpacaproxy"
-  rm -f "/tmp/${service}.log"
+  # uninstall any prior version first
+  remove_service
 
   mkdir -p "$HOME/.local/share/alpacaproxy"
   cp alpacaproxy.py "$HOME/.local/share/alpacaproxy"
@@ -84,7 +88,7 @@ EOF
   cat "$plist"
   plutil -lint "$plist"
   launchctl bootstrap "$domain" "$plist"
-  launchctl list | grep 'local\.' | grep --color=always -E "$service|\$"
+  list_services
 else
   echo 'accepts: list restart uninstall install log'
 fi
