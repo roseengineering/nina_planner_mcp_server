@@ -549,21 +549,26 @@ def _eligibility_decision(
     existing_complete: bool | None,
     force: bool,
 ) -> str:
-    """Name the gate outcome independently from a plan's natural verdict.
+    """Return a gate outcome for archive handling.
 
-    ``skip_incomplete`` still precedes all existing-folder handling: neither
-    ``--force`` nor a stale folder can bypass "not done". ``rebuild_upgrade``
-    is the automatic rebuild of a folder archived while incomplete once its
-    plan is done; ``rebuild_with_force`` is the explicit rebuild.
+    The logic prioritises safety and explicit overrides.  The decision is
+    independent of the plan’s natural verdict, allowing callers to act
+    consistently based on the current state.
     """
+    # Skip incomplete plans unless an ``--all`` override is supplied.
     if not done and not all_override:
         return "skip_incomplete"
+    # Force rebuild ignores completeness state.
     if force and existing:
         return "rebuild_with_force"
-    if existing and existing_complete is True:
+    # Existing folder that already contains a complete archive
+    if existing and existing_complete:
         return "already_archived"
+    # An incomplete plan: either already archived (if the folder exists) or
+    # requires staging with an ``--all`` override.
     if not done:
         return "already_archived" if existing else "stage_with_all_override"
+    # All remaining cases involve a complete plan.
     if existing:
         return "rebuild_upgrade"
     return "stage"
