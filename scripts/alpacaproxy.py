@@ -612,7 +612,7 @@ def main():
     parser.add_argument(
         "--cooldown-ms",
         type=int,
-        default=200,
+        default=300,  # 200 caused a crash
         help="Minimum delay in ms between upstream requests. Paid only by the "
         "background worker, never by a cache hit",
     )
